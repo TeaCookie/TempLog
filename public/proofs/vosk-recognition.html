@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Vosk number recognition proof</title>
+    <style>
+      :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+      body { max-width: 48rem; margin: 2rem auto; padding: 0 1rem; }
+      button { min-height: 2.75rem; margin: .25rem; padding: .5rem .9rem; font: inherit; }
+      #status, #live { padding: .75rem; border: 1px solid currentColor; border-radius: .4rem; }
+      #expected { font-size: 1.4rem; font-weight: 700; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Vosk number recognition proof</h1>
+      <p>Recognition runs in this page. The first load downloads about 44 MB; no audio is uploaded.</p>
+      <p id="status" role="status">Not loaded.</p>
+      <button id="load">Load model</button>
+      <button id="start" disabled>Start listening</button>
+      <button id="stop" disabled>Stop listening</button>
+      <p><label><input id="grammar" type="checkbox" checked /> Limit to number words</label></p>
+      <h2>Say this, then pause</h2>
+      <p id="expected"></p>
+      <button id="next">Next phrase</button>
+      <h2>Live words</h2>
+      <p id="live">Nothing yet.</p>
+      <h2>Results: <span id="score">0 of 0 correct</span></h2>
+      <button id="copy">Copy log</button>
+      <ol id="log"></ol>
+    </main>
+    <script src="/vendor/vosk.js"></script>
+    <script>
+      (() => {
+        const phrases = ["sixteen four", "sixteen", "four", "twenty one", "twenty one five", "positive four",
+          "negative", "point", "negative sixteen four", "sixteen point four", "thirteen", "thirty"];
+        const units = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(" ");
+        const tens = ["twenty", "thirty", "forty", "fifty", "sixty"];
+        const grammar = JSON.stringify([...units, ...tens, "point", "negative", "positive", "[unk]"]);
+        const $ = (id) => document.getElementById(id);
+        let model, context, stream, source, node, recognizer;
+        let index = 0, correct = 0, total = 0;
+        $("expected").textContent = phrases[index];
+
+        function record(text) {
+          const passed = text === phrases[index];
+          total += 1;
+          if (passed) correct += 1;
+          $("score").textContent = `${correct} of ${total} correct`;
+          const item = document.createElement("li");
+          item.textContent = `${passed ? "Hit" : "Miss"}: expected “${phrases[index]}”, heard “${text}”${$("grammar").checked ? "" : " (open vocabulary)"}`;
+          $("log").append(item);
+        }
+
+        $("load").onclick = async () => {
+          if (!window.Vosk) { $("status").textContent = "Vosk files are missing from this deployment."; return; }
+          $("load").disabled = true;
+          $("status").textContent = "Loading model…";
+          const began = performance.now();
+          try {
+            model = await Vosk.createModel("/vendor/vosk-model-small-en-us-0.15.tar.gz");
+            if (!model.ready) throw new Error("model did not load");
+            $("status").textContent = `Ready in ${((performance.now() - began) / 1000).toFixed(1)} s.`;
+            $("start").disabled = false;
+          } catch (error) {
+            $("status").textContent = `Could not load: ${error.message || error}`;
+            $("load").disabled = false;
+          }
+        };
+
+        $("start").onclick = async () => {
+          $("start").disabled = true;
+          try {
+            context = new AudioContext();
+            stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+            recognizer = $("grammar").checked
+              ? new model.KaldiRecognizer(context.sampleRate, grammar)
+              : new model.KaldiRecognizer(context.sampleRate);
+            recognizer.on("partialresult", (message) => { if (message.result.partial) $("live").textContent = message.result.partial; });
+            recognizer.on("result", (message) => {
+              if (!message.result.text) return;
+              $("live").textContent = message.result.text;
+              record(message.result.text);
+            });
+            source = context.createMediaStreamSource(stream);
+            node = context.createScriptProcessor(4096, 1, 1);
+            node.onaudioprocess = (event) => recognizer.acceptWaveform(event.inputBuffer);
+            source.connect(node);
+            node.connect(context.destination);
+            $("stop").disabled = false;
+            $("grammar").disabled = true;
+            $("status").textContent = "Listening.";
+          } catch (error) {
+            $("status").textContent = `Could not start: ${error.message || error}`;
+            await shutDown();
+          }
+        };
+
+        async function shutDown() {
+          node?.disconnect();
+          source?.disconnect();
+          stream?.getTracks().forEach((track) => track.stop());
+          recognizer?.retrieveFinalResult();
+          const closing = recognizer;
+          setTimeout(() => closing?.remove(), 1000);
+          if (context && context.state !== "closed") await context.close();
+          node = source = stream = recognizer = undefined;
+          $("start").disabled = false;
+          $("stop").disabled = true;
+          $("grammar").disabled = false;
+        }
+
+        $("stop").onclick = async () => { await shutDown(); $("status").textContent = "Stopped."; };
+        $("next").onclick = () => { index = (index + 1) % phrases.length; $("expected").textContent = phrases[index]; $("live").textContent = "Nothing yet."; };
+        $("copy").onclick = () => navigator.clipboard.writeText([...$("log").children].map((item) => item.textContent).join("\n"));
+      })();
+    </script>
+  </body>
+</html>
