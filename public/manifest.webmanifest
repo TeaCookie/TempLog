@@ -1,0 +1,19 @@
+{
+  "id": "/",
+  "name": "TempLog Cooler Temperature Log",
+  "short_name": "TempLog",
+  "description": "Record and review cooler temperatures.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f7f8fa",
+  "theme_color": "#f7f8fa",
+  "icons": [
+    {
+      "src": "/icons/templog.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
