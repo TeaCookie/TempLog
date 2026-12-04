@@ -1,0 +1,72 @@
+:root {
+  font-family: system-ui, sans-serif;
+  color: #172033;
+  background: #f7f8fa;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+}
+
+main {
+  width: min(42rem, calc(100% - 2rem));
+  margin: 4rem auto;
+}
+
+h1 {
+  margin-bottom: 0.25rem;
+}
+
+output {
+  display: block;
+  margin-top: 2rem;
+  color: #536178;
+}
+
+.push-proof {
+  display: grid;
+  gap: 0.85rem;
+  margin-top: 2.5rem;
+  padding: 1.25rem;
+  background: #fff;
+  border: 1px solid #dce2e8;
+  border-radius: 0.75rem;
+}
+
+.push-proof h2,
+.push-proof p {
+  margin: 0;
+}
+
+.push-proof button,
+.push-proof input {
+  min-height: 2.75rem;
+  padding: 0.65rem 0.8rem;
+  font: inherit;
+}
+
+.push-proof button {
+  color: #fff;
+  background: #153d4b;
+  border: 0;
+  border-radius: 0.35rem;
+}
+
+.push-proof button:disabled {
+  opacity: 0.55;
+}
+
+.push-proof label {
+  display: grid;
+  gap: 0.35rem;
+}
+
+.push-help,
+.push-status {
+  color: #536178;
+  line-height: 1.45;
+}
