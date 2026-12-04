@@ -35,7 +35,7 @@ MB = 1,000,000 bytes. Compressed figures use gzip. Measured from the files, not 
 
 | Option | Model | Runtime | Approx. download | How measured |
 | --- | --- | --- | ---: | --- |
-| Browser built-in | fetched by Chrome | none in the app | 0 from the app; Chrome's own: **not yet measured** | see below |
+| Browser built-in | fetched by Chrome | none in the app | 0 from the app; Chrome's own: 236.3 on disk | Windows folder sizes, see below |
 | Vosk small + vosk-browser 0.0.8 | 41.2 (70.9 unpacked) | 5.8 raw, 2.4 gzip | 44 | model archive and `dist/vosk.js` |
 | Zipformer 20M int8 | 45.2 raw, 39.8 gzip | not measured | over 40 | files used by the benchmark |
 | Whisper tiny.en int8 | 103.6 raw, 60.9 gzip | not measured | over 61 | files used by the benchmark |
@@ -43,9 +43,19 @@ MB = 1,000,000 bytes. Compressed figures use gzip. Measured from the files, not 
 
 `@lichess-org/vosk-browser` 0.0.3 is a smaller fork (1.2 MB package, 3.0 MB wasm unpacked). It was not tested.
 
-### Measuring Chrome's component (Windows)
+### Chrome's component (Windows)
 
-After installing the language pack, run in PowerShell:
+Measured on the Windows desktop on 2026-12-04:
+
+| Folder | Size on disk |
+| --- | ---: |
+| `SODA` | 33.7 MB |
+| `SODALanguagePacks` | 202.6 MB |
+| Total | 236.3 MB |
+
+The folder contents were not listed, so other languages or older versions may be included.
+
+Measured after installing the language pack, with this PowerShell:
 
 ```powershell
 $root = "$env:LOCALAPPDATA\Google\Chrome\User Data"
