@@ -1,0 +1,146 @@
+import React from 'react';
+
+type InstallPrompt = Event & {
+  prompt(): Promise<void>;
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>;
+};
+
+function decodeBase64Url(value: string): Uint8Array {
+  const padded = (value + '='.repeat((4 - (value.length % 4)) % 4))
+    .replace(/-/g, '+')
+    .replace(/_/g, '/');
+  const raw = window.atob(padded);
+  return Uint8Array.from(raw, (character) => character.charCodeAt(0));
+}
+
+export function PushProof() {
+  const [serviceWorkerReady, setServiceWorkerReady] = React.useState(false);
+  const [subscription, setSubscription] = React.useState<PushSubscription | null>(null);
+  const [testToken, setTestToken] = React.useState('');
+  const [status, setStatus] = React.useState('Preparing the installable app…');
+  const [installPrompt, setInstallPrompt] = React.useState<InstallPrompt | null>(null);
+  const [busy, setBusy] = React.useState(false);
+
+  React.useEffect(() => {
+    const onInstallPrompt = (event: Event) => {
+      event.preventDefault();
+      setInstallPrompt(event as InstallPrompt);
+    };
+    window.addEventListener('beforeinstallprompt', onInstallPrompt);
+
+    if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+      setStatus('This browser does not support service worker push notifications.');
+      return () => window.removeEventListener('beforeinstallprompt', onInstallPrompt);
+    }
+    if (!window.isSecureContext) {
+      setStatus('Push requires HTTPS (localhost is allowed for development).');
+      return () => window.removeEventListener('beforeinstallprompt', onInstallPrompt);
+    }
+
+    navigator.serviceWorker.register('/service-worker.js')
+      .then(async (registration) => {
+        await navigator.serviceWorker.ready;
+        setServiceWorkerReady(true);
+        setSubscription(await registration.pushManager.getSubscription());
+        setStatus('App ready. Install it, then enable notifications on this device.');
+      })
+      .catch(() => setStatus('Could not register the service worker. Check the HTTPS deployment.'));
+
+    return () => window.removeEventListener('beforeinstallprompt', onInstallPrompt);
+  }, []);
+
+  async function installApp() {
+    if (!installPrompt) return;
+    await installPrompt.prompt();
+    const choice = await installPrompt.userChoice;
+    setStatus(choice.outcome === 'accepted' ? 'App installed.' : 'Install prompt dismissed.');
+    setInstallPrompt(null);
+  }
+
+  async function enablePush() {
+    setBusy(true);
+    setStatus('');
+    try {
+      if (!serviceWorkerReady) throw new Error('The service worker is not ready yet.');
+      const permission = await Notification.requestPermission();
+      if (permission !== 'granted') throw new Error('Notification permission was not granted.');
+
+      const keyResponse = await fetch('/api/push/public-key');
+      const keyResult: { publicKey?: string; error?: string } = await keyResponse.json();
+      if (!keyResponse.ok || !keyResult.publicKey) {
+        throw new Error(keyResult.error ?? 'The server has no VAPID public key configured.');
+      }
+
+      const registration = await navigator.serviceWorker.ready;
+      const current = await registration.pushManager.getSubscription();
+      const next = current ?? await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: decodeBase64Url(keyResult.publicKey),
+      });
+      const saveResponse = await fetch('/api/push/subscriptions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      });
+      const saveResult: { error?: string } = await saveResponse.json();
+      if (!saveResponse.ok) throw new Error(saveResult.error ?? 'Could not save this device subscription.');
+
+      setSubscription(next);
+      setStatus('This device is subscribed. Send a test push, then close the app to check delivery.');
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not enable push notifications.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function sendTestPush() {
+    setBusy(true);
+    setStatus('Sending test notification…');
+    try {
+      const response = await fetch('/api/push/test', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Push-Test-Token': testToken,
+        },
+        body: JSON.stringify({ title: 'TempLog push test', body: 'If this appears with TempLog closed, push is working.' }),
+      });
+      const result: { sent?: number; error?: string } = await response.json();
+      if (!response.ok) throw new Error(result.error ?? 'Could not send the test notification.');
+      setStatus(`Push service accepted ${result.sent ?? 0} notification(s). Close the app and wait for delivery.`);
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not send the test notification.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="push-proof" aria-labelledby="push-proof-title">
+      <h2 id="push-proof-title">Install and test push</h2>
+      {installPrompt ? (
+        <button type="button" onClick={installApp}>Install TempLog</button>
+      ) : (
+        <p className="push-help">On iPhone, open this page in Safari, tap Share, then Add to Home Screen. On Android, use the browser menu to install the app.</p>
+      )}
+      <button type="button" onClick={enablePush} disabled={busy || !serviceWorkerReady}>
+        {subscription ? 'Refresh this device subscription' : 'Enable notifications'}
+      </button>
+      <label>
+        Push test token
+        <input
+          type="password"
+          autoComplete="off"
+          value={testToken}
+          onChange={(event) => setTestToken(event.target.value)}
+          placeholder="Set PUSH_TEST_TOKEN on the API"
+        />
+      </label>
+      <button type="button" onClick={sendTestPush} disabled={busy || !subscription || !testToken}>
+        Send test notification
+      </button>
+      <p className="push-status" aria-live="polite">{status}</p>
+    </section>
+  );
+}
