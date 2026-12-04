@@ -1,0 +1,1925 @@
+[
+ {
+  "engine": "vosk-small + number grammar",
+  "condition": "clean",
+  "n": 280,
+  "exact": 258,
+  "merged": 0,
+  "empty": 0,
+  "false_accepts": 0,
+  "other": 60,
+  "seconds_per_clip": 0.033,
+  "per_phrase": {
+   "sixteen four": 20,
+   "sixteen": 20,
+   "four": 20,
+   "twenty one": 10,
+   "twenty one five": 8,
+   "positive four": 20,
+   "negative": 20,
+   "point": 20,
+   "negative sixteen four": 20,
+   "sixteen point four": 20,
+   "thirteen": 20,
+   "thirty": 20,
+   "nine": 20,
+   "negative four": 20
+  },
+  "samples": [
+   [
+    "twenty one",
+    "forty one"
+   ],
+   [
+    "twenty one five",
+    "one one five"
+   ],
+   [
+    "twenty one",
+    "forty one"
+   ],
+   [
+    "twenty one five",
+    "one one five"
+   ],
+   [
+    "twenty one five",
+    "forty one five"
+   ],
+   [
+    "twenty one",
+    "forty one"
+   ],
+   [
+    "twenty one",
+    "one one"
+   ],
+   [
+    "twenty one five",
+    "forty one five"
+   ],
+   [
+    "twenty one five",
+    "forty one five"
+   ],
+   [
+    "twenty one",
+    "forty one"
+   ],
+   [
+    "twenty one five",
+    "forty one five"
+   ],
+   [
+    "twenty one",
+    "one one"
+   ],
+   [
+    "twenty one five",
+    "forty one five"
+   ],
+   [
+    "twenty one",
+    "forty one"
+   ],
+   [
+    "twenty one five",
+    "forty one five"
+   ],
+   [
+    "twenty one",
+    "forty one"
+   ],
+   [
+    "twenty one five",
+    "forty one five"
+   ],
+   [
+    "twenty one",
+    "four one"
+   ],
+   [
+    "twenty one five",
+    "one one five"
+   ],
+   [
+    "twenty one five",
+    "forty one five"
+   ],
+   [
+    "twenty one",
+    "forty one"
+   ],
+   [
+    "twenty one five",
+    "forty one five"
+   ]
+  ]
+ },
+ {
+  "engine": "vosk-small open vocabulary",
+  "condition": "clean",
+  "n": 280,
+  "exact": 122,
+  "merged": 0,
+  "empty": 0,
+  "false_accepts": 0,
+  "other": 60,
+  "seconds_per_clip": 0.412,
+  "per_phrase": {
+   "sixteen four": 0,
+   "sixteen": 19,
+   "four": 0,
+   "twenty one": 1,
+   "twenty one five": 0,
+   "positive four": 0,
+   "negative": 11,
+   "point": 15,
+   "negative sixteen four": 1,
+   "sixteen point four": 19,
+   "thirteen": 20,
+   "thirty": 20,
+   "nine": 16,
+   "negative four": 0
+  },
+  "samples": [
+   [
+    "sixteen four",
+    "sixteen for"
+   ],
+   [
+    "four",
+    "for"
+   ],
+   [
+    "twenty one",
+    "what he won"
+   ],
+   [
+    "twenty one five",
+    "when you when five"
+   ],
+   [
+    "positive four",
+    "positive for"
+   ],
+   [
+    "point",
+    "hoyt"
+   ],
+   [
+    "negative sixteen four",
+    "the good of sixteen for"
+   ],
+   [
+    "negative four",
+    "they get a for"
+   ],
+   [
+    "sixteen four",
+    "sixteen for"
+   ],
+   [
+    "four",
+    "or"
+   ],
+   [
+    "twenty one",
+    "why do you one"
+   ],
+   [
+    "twenty one five",
+    "when he won five"
+   ],
+   [
+    "positive four",
+    "positive for"
+   ],
+   [
+    "point",
+    "wait"
+   ],
+   [
+    "negative sixteen four",
+    "he get of sixteen for"
+   ],
+   [
+    "negative four",
+    "negative for"
+   ],
+   [
+    "sixteen four",
+    "sixteen for"
+   ],
+   [
+    "four",
+    "for"
+   ],
+   [
+    "twenty one",
+    "when he won"
+   ],
+   [
+    "twenty one five",
+    "when he won five"
+   ],
+   [
+    "positive four",
+    "positive for"
+   ],
+   [
+    "negative sixteen four",
+    "i get a sixteen for"
+   ],
+   [
+    "negative four",
+    "a good for"
+   ],
+   [
+    "sixteen four",
+    "sixteen for"
+   ],
+   [
+    "four",
+    "for"
+   ]
+  ]
+ },
+ {
+  "engine": "zipformer-20M int8",
+  "condition": "clean",
+  "n": 280,
+  "exact": 0,
+  "merged": 0,
+  "empty": 210,
+  "false_accepts": 0,
+  "other": 60,
+  "seconds_per_clip": 0.044,
+  "per_phrase": {
+   "sixteen four": 0,
+   "sixteen": 0,
+   "four": 0,
+   "twenty one": 0,
+   "twenty one five": 0,
+   "positive four": 0,
+   "negative": 0,
+   "point": 0,
+   "negative sixteen four": 0,
+   "sixteen point four": 0,
+   "thirteen": 0,
+   "thirty": 0,
+   "nine": 0,
+   "negative four": 0
+  },
+  "samples": [
+   [
+    "sixteen four",
+    ""
+   ],
+   [
+    "sixteen",
+    ""
+   ],
+   [
+    "four",
+    ""
+   ],
+   [
+    "twenty one",
+    ""
+   ],
+   [
+    "twenty one five",
+    "UD FIVE"
+   ],
+   [
+    "positive four",
+    ""
+   ],
+   [
+    "negative",
+    ""
+   ],
+   [
+    "point",
+    "IT"
+   ],
+   [
+    "negative sixteen four",
+    ""
+   ],
+   [
+    "sixteen point four",
+    "IN FOUR"
+   ],
+   [
+    "thirteen",
+    ""
+   ],
+   [
+    "thirty",
+    ""
+   ],
+   [
+    "nine",
+    ""
+   ],
+   [
+    "negative four",
+    "IT OF FOUR"
+   ],
+   [
+    "sixteen four",
+    ""
+   ],
+   [
+    "sixteen",
+    ""
+   ],
+   [
+    "four",
+    "URE"
+   ],
+   [
+    "twenty one",
+    ""
+   ],
+   [
+    "twenty one five",
+    ""
+   ],
+   [
+    "positive four",
+    ""
+   ],
+   [
+    "negative",
+    ""
+   ],
+   [
+    "point",
+    "IT"
+   ],
+   [
+    "negative sixteen four",
+    ""
+   ],
+   [
+    "sixteen point four",
+    "IN FOUR"
+   ],
+   [
+    "thirteen",
+    ""
+   ]
+  ]
+ },
+ {
+  "engine": "moonshine-tiny int8",
+  "condition": "clean",
+  "n": 280,
+  "exact": 156,
+  "merged": 0,
+  "empty": 8,
+  "false_accepts": 0,
+  "other": 60,
+  "seconds_per_clip": 0.022,
+  "per_phrase": {
+   "sixteen four": 12,
+   "sixteen": 17,
+   "four": 15,
+   "twenty one": 7,
+   "twenty one five": 1,
+   "positive four": 7,
+   "negative": 7,
+   "point": 16,
+   "negative sixteen four": 4,
+   "sixteen point four": 18,
+   "thirteen": 18,
+   "thirty": 16,
+   "nine": 15,
+   "negative four": 3
+  },
+  "samples": [
+   [
+    "sixteen four",
+    ""
+   ],
+   [
+    "twenty one",
+    " What do you want"
+   ],
+   [
+    "twenty one five",
+    " What do you win five?"
+   ],
+   [
+    "negative",
+    " Egiduf."
+   ],
+   [
+    "negative sixteen four",
+    " They get up 16:"
+   ],
+   [
+    "negative four",
+    " They get a four."
+   ],
+   [
+    "four",
+    " Or,"
+   ],
+   [
+    "twenty one",
+    " One, two, one"
+   ],
+   [
+    "twenty one five",
+    ""
+   ],
+   [
+    "point",
+    " Wait,"
+   ],
+   [
+    "negative sixteen four",
+    " They get up sixteen four."
+   ],
+   [
+    "thirty",
+    " Bertie."
+   ],
+   [
+    "twenty one five",
+    " What do you win five?"
+   ],
+   [
+    "positive four",
+    " Positive for."
+   ],
+   [
+    "negative sixteen four",
+    " I get a sixteen four."
+   ],
+   [
+    "negative four",
+    " A. G. D"
+   ],
+   [
+    "twenty one",
+    " What do you want"
+   ],
+   [
+    "twenty one five",
+    " When he won five."
+   ],
+   [
+    "positive four",
+    " Positive for."
+   ],
+   [
+    "negative",
+    " Agathive,"
+   ],
+   [
+    "point",
+    " White."
+   ],
+   [
+    "negative sixteen four",
+    " Egg it at sixteen four"
+   ],
+   [
+    "nine",
+    " Mine."
+   ],
+   [
+    "negative four",
+    " I get a four."
+   ],
+   [
+    "sixteen four",
+    " Extreme four."
+   ]
+  ]
+ },
+ {
+  "engine": "whisper-tiny.en int8",
+  "condition": "clean",
+  "n": 280,
+  "exact": 198,
+  "merged": 1,
+  "empty": 0,
+  "false_accepts": 0,
+  "other": 60,
+  "seconds_per_clip": 0.155,
+  "per_phrase": {
+   "sixteen four": 18,
+   "sixteen": 14,
+   "four": 17,
+   "twenty one": 10,
+   "twenty one five": 12,
+   "positive four": 15,
+   "negative": 12,
+   "point": 13,
+   "negative sixteen four": 10,
+   "sixteen point four": 12,
+   "thirteen": 20,
+   "thirty": 20,
+   "nine": 11,
+   "negative four": 14
+  },
+  "samples": [
+   [
+    "sixteen four",
+    " 16-4 16-4"
+   ],
+   [
+    "twenty one",
+    " What do you want?"
+   ],
+   [
+    "twenty one five",
+    " What do you want 5?"
+   ],
+   [
+    "negative four",
+    " A get a 4."
+   ],
+   [
+    "sixteen",
+    " 16 16 16 16 16 16 16 16 16 16"
+   ],
+   [
+    "four",
+    " Or..."
+   ],
+   [
+    "twenty one",
+    " What do you want?"
+   ],
+   [
+    "positive four",
+    " How's it at 4?"
+   ],
+   [
+    "point",
+    " wait"
+   ],
+   [
+    "point",
+    " White."
+   ],
+   [
+    "negative sixteen four",
+    " I get a 16-4."
+   ],
+   [
+    "sixteen point four",
+    " 16.4 16.4"
+   ],
+   [
+    "sixteen four",
+    " 16th 4"
+   ],
+   [
+    "twenty one",
+    " What do you want?"
+   ],
+   [
+    "point",
+    " Wait."
+   ],
+   [
+    "nine",
+    " Bye"
+   ],
+   [
+    "negative four",
+    " I get a 4."
+   ],
+   [
+    "nine",
+    " Nang."
+   ],
+   [
+    "sixteen",
+    " 16 16 16 16 16 16 16 16 16 16"
+   ],
+   [
+    "twenty one five",
+    " 41.5."
+   ],
+   [
+    "positive four",
+    " How's the floor?"
+   ],
+   [
+    "negative",
+    " - -"
+   ],
+   [
+    "sixteen point four",
+    " 16. .4 16. .4 16. .4 16. .4 16."
+   ],
+   [
+    "nine",
+    " 9 9"
+   ],
+   [
+    "twenty one",
+    " What do you want?"
+   ]
+  ]
+ },
+ {
+  "engine": "vosk-small + number grammar",
+  "condition": "noise 10 dB",
+  "n": 280,
+  "exact": 216,
+  "merged": 0,
+  "empty": 14,
+  "false_accepts": 7,
+  "other": 60,
+  "seconds_per_clip": 0.033,
+  "per_phrase": {
+   "sixteen four": 16,
+   "sixteen": 18,
+   "four": 13,
+   "twenty one": 4,
+   "twenty one five": 6,
+   "positive four": 14,
+   "negative": 19,
+   "point": 19,
+   "negative sixteen four": 18,
+   "sixteen point four": 17,
+   "thirteen": 20,
+   "thirty": 18,
+   "nine": 18,
+   "negative four": 16
+  },
+  "samples": [
+   [
+    "sixteen four",
+    "sixty four"
+   ],
+   [
+    "twenty one",
+    "forty one"
+   ],
+   [
+    "twenty one five",
+    "one five"
+   ],
+   [
+    "twenty one",
+    "forty one"
+   ],
+   [
+    "twenty one five",
+    "forty one five"
+   ],
+   [
+    "negative sixteen four",
+    "negative sixty four"
+   ],
+   [
+    "sixteen point four",
+    "six two point four"
+   ],
+   [
+    "twenty one",
+    "forty one"
+   ],
+   [
+    "twenty one five",
+    "one one five"
+   ],
+   [
+    "positive four",
+    "positive point"
+   ],
+   [
+    "nine",
+    ""
+   ],
+   [
+    "four",
+    ""
+   ],
+   [
+    "twenty one",
+    "one one"
+   ],
+   [
+    "sixteen four",
+    "fifteen four"
+   ],
+   [
+    "four",
+    ""
+   ],
+   [
+    "twenty one",
+    "twenty"
+   ],
+   [
+    "twenty one five",
+    "forty one five"
+   ],
+   [
+    "positive four",
+    "four"
+   ],
+   [
+    "twenty one",
+    "forty one"
+   ],
+   [
+    "twenty one five",
+    "forty one five"
+   ],
+   [
+    "sixteen point four",
+    "sixty point four"
+   ],
+   [
+    "thirty",
+    ""
+   ],
+   [
+    "twenty one",
+    "one"
+   ],
+   [
+    "twenty one five",
+    "forty one five"
+   ],
+   [
+    "twenty one",
+    "one one"
+   ]
+  ]
+ },
+ {
+  "engine": "vosk-small open vocabulary",
+  "condition": "noise 10 dB",
+  "n": 280,
+  "exact": 84,
+  "merged": 0,
+  "empty": 2,
+  "false_accepts": 0,
+  "other": 60,
+  "seconds_per_clip": 0.419,
+  "per_phrase": {
+   "sixteen four": 3,
+   "sixteen": 17,
+   "four": 0,
+   "twenty one": 2,
+   "twenty one five": 0,
+   "positive four": 0,
+   "negative": 5,
+   "point": 18,
+   "negative sixteen four": 0,
+   "sixteen point four": 16,
+   "thirteen": 2,
+   "thirty": 9,
+   "nine": 12,
+   "negative four": 0
+  },
+  "samples": [
+   [
+    "sixteen four",
+    "sixty four"
+   ],
+   [
+    "four",
+    "for"
+   ],
+   [
+    "twenty one",
+    "what he won"
+   ],
+   [
+    "twenty one five",
+    "when you went five"
+   ],
+   [
+    "positive four",
+    "positive for"
+   ],
+   [
+    "negative",
+    "eg either"
+   ],
+   [
+    "negative sixteen four",
+    "the get of sixteen four"
+   ],
+   [
+    "thirteen",
+    "their team"
+   ],
+   [
+    "thirty",
+    "there"
+   ],
+   [
+    "negative four",
+    "they get a for"
+   ],
+   [
+    "sixteen four",
+    "extreme for"
+   ],
+   [
+    "four",
+    "for"
+   ],
+   [
+    "twenty one",
+    "what do you want"
+   ],
+   [
+    "twenty one five",
+    "when you went by"
+   ],
+   [
+    "positive four",
+    "positive for"
+   ],
+   [
+    "negative",
+    "they get it"
+   ],
+   [
+    "point",
+    "wait"
+   ],
+   [
+    "negative sixteen four",
+    "they get of sixteen four"
+   ],
+   [
+    "thirteen",
+    "there too"
+   ],
+   [
+    "thirty",
+    "there"
+   ],
+   [
+    "negative four",
+    "they get of for"
+   ],
+   [
+    "sixteen four",
+    "exchange for"
+   ],
+   [
+    "four",
+    "for"
+   ],
+   [
+    "twenty one",
+    "when he won"
+   ],
+   [
+    "twenty one five",
+    "when you when hi"
+   ]
+  ]
+ },
+ {
+  "engine": "zipformer-20M int8",
+  "condition": "noise 10 dB",
+  "n": 280,
+  "exact": 0,
+  "merged": 0,
+  "empty": 244,
+  "false_accepts": 0,
+  "other": 60,
+  "seconds_per_clip": 0.045,
+  "per_phrase": {
+   "sixteen four": 0,
+   "sixteen": 0,
+   "four": 0,
+   "twenty one": 0,
+   "twenty one five": 0,
+   "positive four": 0,
+   "negative": 0,
+   "point": 0,
+   "negative sixteen four": 0,
+   "sixteen point four": 0,
+   "thirteen": 0,
+   "thirty": 0,
+   "nine": 0,
+   "negative four": 0
+  },
+  "samples": [
+   [
+    "sixteen four",
+    ""
+   ],
+   [
+    "sixteen",
+    ""
+   ],
+   [
+    "four",
+    ""
+   ],
+   [
+    "twenty one",
+    ""
+   ],
+   [
+    "twenty one five",
+    "UD FIVE"
+   ],
+   [
+    "positive four",
+    ""
+   ],
+   [
+    "negative",
+    ""
+   ],
+   [
+    "point",
+    ""
+   ],
+   [
+    "negative sixteen four",
+    ""
+   ],
+   [
+    "sixteen point four",
+    ""
+   ],
+   [
+    "thirteen",
+    ""
+   ],
+   [
+    "thirty",
+    ""
+   ],
+   [
+    "nine",
+    ""
+   ],
+   [
+    "negative four",
+    "IT OF FOUR"
+   ],
+   [
+    "sixteen four",
+    ""
+   ],
+   [
+    "sixteen",
+    ""
+   ],
+   [
+    "four",
+    ""
+   ],
+   [
+    "twenty one",
+    ""
+   ],
+   [
+    "twenty one five",
+    ""
+   ],
+   [
+    "positive four",
+    ""
+   ],
+   [
+    "negative",
+    ""
+   ],
+   [
+    "point",
+    ""
+   ],
+   [
+    "negative sixteen four",
+    ""
+   ],
+   [
+    "sixteen point four",
+    "IN FOUR"
+   ],
+   [
+    "thirteen",
+    ""
+   ]
+  ]
+ },
+ {
+  "engine": "moonshine-tiny int8",
+  "condition": "noise 10 dB",
+  "n": 280,
+  "exact": 84,
+  "merged": 0,
+  "empty": 18,
+  "false_accepts": 0,
+  "other": 60,
+  "seconds_per_clip": 0.022,
+  "per_phrase": {
+   "sixteen four": 11,
+   "sixteen": 16,
+   "four": 5,
+   "twenty one": 4,
+   "twenty one five": 5,
+   "positive four": 2,
+   "negative": 6,
+   "point": 1,
+   "negative sixteen four": 1,
+   "sixteen point four": 6,
+   "thirteen": 14,
+   "thirty": 10,
+   "nine": 3,
+   "negative four": 0
+  },
+  "samples": [
+   [
+    "twenty one",
+    " What do you want"
+   ],
+   [
+    "twenty one five",
+    " What do you want? five"
+   ],
+   [
+    "negative",
+    " Edgar,"
+   ],
+   [
+    "point",
+    ""
+   ],
+   [
+    "negative sixteen four",
+    " They did of sixteen four."
+   ],
+   [
+    "thirty",
+    " Thirty thirty"
+   ],
+   [
+    "nine",
+    " Bye."
+   ],
+   [
+    "negative four",
+    " They get a four."
+   ],
+   [
+    "four",
+    " Or like"
+   ],
+   [
+    "twenty one",
+    " What do you want?"
+   ],
+   [
+    "twenty one five",
+    ""
+   ],
+   [
+    "positive four",
+    " Positive for,"
+   ],
+   [
+    "point",
+    " Wait, wait"
+   ],
+   [
+    "negative sixteen four",
+    " They get up sixteen four."
+   ],
+   [
+    "sixteen point four",
+    " Xt, point four."
+   ],
+   [
+    "thirteen",
+    " Your team."
+   ],
+   [
+    "thirty",
+    ""
+   ],
+   [
+    "negative four",
+    " Negative form."
+   ],
+   [
+    "twenty one five",
+    " Three, one, five."
+   ],
+   [
+    "positive four",
+    " Huzzah de Four"
+   ],
+   [
+    "negative",
+    " Iggy did"
+   ],
+   [
+    "point",
+    " White."
+   ],
+   [
+    "negative sixteen four",
+    " I get a sixteen four."
+   ],
+   [
+    "sixteen point four",
+    " Sixteen, one four."
+   ],
+   [
+    "thirty",
+    " Third."
+   ]
+  ]
+ },
+ {
+  "engine": "whisper-tiny.en int8",
+  "condition": "noise 10 dB",
+  "n": 280,
+  "exact": 110,
+  "merged": 0,
+  "empty": 0,
+  "false_accepts": 0,
+  "other": 60,
+  "seconds_per_clip": 0.157,
+  "per_phrase": {
+   "sixteen four": 11,
+   "sixteen": 18,
+   "four": 6,
+   "twenty one": 3,
+   "twenty one five": 6,
+   "positive four": 2,
+   "negative": 1,
+   "point": 11,
+   "negative sixteen four": 3,
+   "sixteen point four": 14,
+   "thirteen": 17,
+   "thirty": 13,
+   "nine": 1,
+   "negative four": 4
+  },
+  "samples": [
+   [
+    "four",
+    " What?"
+   ],
+   [
+    "twenty one",
+    " What do you want?"
+   ],
+   [
+    "twenty one five",
+    " When you went five."
+   ],
+   [
+    "negative",
+    " Thank you dude"
+   ],
+   [
+    "point",
+    " wait"
+   ],
+   [
+    "negative sixteen four",
+    " Think it up 16 4"
+   ],
+   [
+    "thirteen",
+    " 13 13 13 13 13 13 13 13 13 13"
+   ],
+   [
+    "nine",
+    " Bye"
+   ],
+   [
+    "negative four",
+    " They get a 4"
+   ],
+   [
+    "sixteen four",
+    " 16 form"
+   ],
+   [
+    "four",
+    " What?"
+   ],
+   [
+    "twenty one",
+    " What do you want?"
+   ],
+   [
+    "positive four",
+    " positive 4 positive 4 positive 4 positive 4 positive 4 positive"
+   ],
+   [
+    "negative",
+    " it get it"
+   ],
+   [
+    "point",
+    " wait"
+   ],
+   [
+    "negative sixteen four",
+    " They get f 16 4"
+   ],
+   [
+    "negative four",
+    " they get a form"
+   ],
+   [
+    "sixteen four",
+    " Exteen 4."
+   ],
+   [
+    "twenty one five",
+    " What do you want to find?"
+   ],
+   [
+    "positive four",
+    " How's it at 4?"
+   ],
+   [
+    "negative",
+    " Thank you, dude."
+   ],
+   [
+    "negative sixteen four",
+    " I get it's 16-4."
+   ],
+   [
+    "thirteen",
+    " 13 13 13 13 13 13 13 13 13 13"
+   ],
+   [
+    "nine",
+    " Don't"
+   ],
+   [
+    "negative four",
+    " I get it full."
+   ]
+  ]
+ },
+ {
+  "engine": "vosk-small + number grammar",
+  "condition": "noise 0 dB",
+  "n": 280,
+  "exact": 6,
+  "merged": 0,
+  "empty": 256,
+  "false_accepts": 0,
+  "other": 60,
+  "seconds_per_clip": 0.031,
+  "per_phrase": {
+   "sixteen four": 0,
+   "sixteen": 4,
+   "four": 0,
+   "twenty one": 0,
+   "twenty one five": 0,
+   "positive four": 0,
+   "negative": 0,
+   "point": 1,
+   "negative sixteen four": 0,
+   "sixteen point four": 0,
+   "thirteen": 0,
+   "thirty": 0,
+   "nine": 1,
+   "negative four": 0
+  },
+  "samples": [
+   [
+    "sixteen four",
+    "sixty"
+   ],
+   [
+    "sixteen",
+    ""
+   ],
+   [
+    "four",
+    ""
+   ],
+   [
+    "twenty one",
+    ""
+   ],
+   [
+    "twenty one five",
+    ""
+   ],
+   [
+    "positive four",
+    ""
+   ],
+   [
+    "negative",
+    ""
+   ],
+   [
+    "point",
+    ""
+   ],
+   [
+    "negative sixteen four",
+    "negative sixty"
+   ],
+   [
+    "sixteen point four",
+    ""
+   ],
+   [
+    "thirteen",
+    "thirty"
+   ],
+   [
+    "thirty",
+    ""
+   ],
+   [
+    "nine",
+    ""
+   ],
+   [
+    "negative four",
+    ""
+   ],
+   [
+    "sixteen four",
+    ""
+   ],
+   [
+    "sixteen",
+    ""
+   ],
+   [
+    "four",
+    ""
+   ],
+   [
+    "twenty one",
+    ""
+   ],
+   [
+    "twenty one five",
+    ""
+   ],
+   [
+    "positive four",
+    ""
+   ],
+   [
+    "negative",
+    ""
+   ],
+   [
+    "point",
+    ""
+   ],
+   [
+    "negative sixteen four",
+    "sixty"
+   ],
+   [
+    "sixteen point four",
+    "point"
+   ],
+   [
+    "thirteen",
+    ""
+   ]
+  ]
+ },
+ {
+  "engine": "vosk-small open vocabulary",
+  "condition": "noise 0 dB",
+  "n": 280,
+  "exact": 6,
+  "merged": 0,
+  "empty": 143,
+  "false_accepts": 0,
+  "other": 60,
+  "seconds_per_clip": 0.355,
+  "per_phrase": {
+   "sixteen four": 0,
+   "sixteen": 4,
+   "four": 0,
+   "twenty one": 0,
+   "twenty one five": 0,
+   "positive four": 0,
+   "negative": 0,
+   "point": 1,
+   "negative sixteen four": 0,
+   "sixteen point four": 0,
+   "thirteen": 0,
+   "thirty": 0,
+   "nine": 1,
+   "negative four": 0
+  },
+  "samples": [
+   [
+    "sixteen four",
+    "it's time for"
+   ],
+   [
+    "sixteen",
+    "the"
+   ],
+   [
+    "four",
+    ""
+   ],
+   [
+    "twenty one",
+    ""
+   ],
+   [
+    "twenty one five",
+    "when you"
+   ],
+   [
+    "positive four",
+    "as"
+   ],
+   [
+    "negative",
+    "and"
+   ],
+   [
+    "point",
+    ""
+   ],
+   [
+    "negative sixteen four",
+    "and sixteen"
+   ],
+   [
+    "sixteen point four",
+    "xd"
+   ],
+   [
+    "thirteen",
+    "there too"
+   ],
+   [
+    "thirty",
+    "there"
+   ],
+   [
+    "nine",
+    "time"
+   ],
+   [
+    "negative four",
+    ""
+   ],
+   [
+    "sixteen four",
+    "it's too"
+   ],
+   [
+    "sixteen",
+    "it's"
+   ],
+   [
+    "four",
+    ""
+   ],
+   [
+    "twenty one",
+    ""
+   ],
+   [
+    "twenty one five",
+    "when are"
+   ],
+   [
+    "positive four",
+    "it"
+   ],
+   [
+    "negative",
+    ""
+   ],
+   [
+    "point",
+    ""
+   ],
+   [
+    "negative sixteen four",
+    "the sixty"
+   ],
+   [
+    "sixteen point four",
+    "the"
+   ],
+   [
+    "thirteen",
+    ""
+   ]
+  ]
+ },
+ {
+  "engine": "zipformer-20M int8",
+  "condition": "noise 0 dB",
+  "n": 280,
+  "exact": 0,
+  "merged": 0,
+  "empty": 275,
+  "false_accepts": 0,
+  "other": 60,
+  "seconds_per_clip": 0.043,
+  "per_phrase": {
+   "sixteen four": 0,
+   "sixteen": 0,
+   "four": 0,
+   "twenty one": 0,
+   "twenty one five": 0,
+   "positive four": 0,
+   "negative": 0,
+   "point": 0,
+   "negative sixteen four": 0,
+   "sixteen point four": 0,
+   "thirteen": 0,
+   "thirty": 0,
+   "nine": 0,
+   "negative four": 0
+  },
+  "samples": [
+   [
+    "sixteen four",
+    ""
+   ],
+   [
+    "sixteen",
+    ""
+   ],
+   [
+    "four",
+    ""
+   ],
+   [
+    "twenty one",
+    ""
+   ],
+   [
+    "twenty one five",
+    ""
+   ],
+   [
+    "positive four",
+    ""
+   ],
+   [
+    "negative",
+    ""
+   ],
+   [
+    "point",
+    ""
+   ],
+   [
+    "negative sixteen four",
+    ""
+   ],
+   [
+    "sixteen point four",
+    ""
+   ],
+   [
+    "thirteen",
+    ""
+   ],
+   [
+    "thirty",
+    ""
+   ],
+   [
+    "nine",
+    ""
+   ],
+   [
+    "negative four",
+    ""
+   ],
+   [
+    "sixteen four",
+    ""
+   ],
+   [
+    "sixteen",
+    ""
+   ],
+   [
+    "four",
+    ""
+   ],
+   [
+    "twenty one",
+    ""
+   ],
+   [
+    "twenty one five",
+    ""
+   ],
+   [
+    "positive four",
+    ""
+   ],
+   [
+    "negative",
+    ""
+   ],
+   [
+    "point",
+    ""
+   ],
+   [
+    "negative sixteen four",
+    ""
+   ],
+   [
+    "sixteen point four",
+    ""
+   ],
+   [
+    "thirteen",
+    ""
+   ]
+  ]
+ },
+ {
+  "engine": "moonshine-tiny int8",
+  "condition": "noise 0 dB",
+  "n": 280,
+  "exact": 6,
+  "merged": 0,
+  "empty": 112,
+  "false_accepts": 0,
+  "other": 60,
+  "seconds_per_clip": 0.018,
+  "per_phrase": {
+   "sixteen four": 0,
+   "sixteen": 2,
+   "four": 0,
+   "twenty one": 0,
+   "twenty one five": 0,
+   "positive four": 0,
+   "negative": 1,
+   "point": 0,
+   "negative sixteen four": 1,
+   "sixteen point four": 0,
+   "thirteen": 2,
+   "thirty": 0,
+   "nine": 0,
+   "negative four": 0
+  },
+  "samples": [
+   [
+    "sixteen four",
+    " It's key four."
+   ],
+   [
+    "sixteen",
+    " Excuse me"
+   ],
+   [
+    "four",
+    " Yeah"
+   ],
+   [
+    "twenty one",
+    " What do you want"
+   ],
+   [
+    "twenty one five",
+    " I'm going to do"
+   ],
+   [
+    "positive four",
+    ""
+   ],
+   [
+    "negative",
+    " I get it."
+   ],
+   [
+    "point",
+    ""
+   ],
+   [
+    "negative sixteen four",
+    " I did it of 16"
+   ],
+   [
+    "sixteen point four",
+    " It's in 24."
+   ],
+   [
+    "thirty",
+    " Third, third"
+   ],
+   [
+    "nine",
+    " Bye."
+   ],
+   [
+    "negative four",
+    " They did a call."
+   ],
+   [
+    "sixteen four",
+    " It's game four."
+   ],
+   [
+    "sixteen",
+    " Which thing"
+   ],
+   [
+    "four",
+    ""
+   ],
+   [
+    "twenty one",
+    ""
+   ],
+   [
+    "twenty one five",
+    ""
+   ],
+   [
+    "positive four",
+    " How does it work?"
+   ],
+   [
+    "negative",
+    " Maybe they're"
+   ],
+   [
+    "point",
+    ""
+   ],
+   [
+    "negative sixteen four",
+    " They did it 60."
+   ],
+   [
+    "sixteen point four",
+    " 18.24."
+   ],
+   [
+    "thirteen",
+    ""
+   ],
+   [
+    "thirty",
+    ""
+   ]
+  ]
+ },
+ {
+  "engine": "whisper-tiny.en int8",
+  "condition": "noise 0 dB",
+  "n": 280,
+  "exact": 28,
+  "merged": 0,
+  "empty": 0,
+  "false_accepts": 0,
+  "other": 60,
+  "seconds_per_clip": 0.16,
+  "per_phrase": {
+   "sixteen four": 2,
+   "sixteen": 10,
+   "four": 2,
+   "twenty one": 2,
+   "twenty one five": 0,
+   "positive four": 0,
+   "negative": 1,
+   "point": 1,
+   "negative sixteen four": 0,
+   "sixteen point four": 3,
+   "thirteen": 6,
+   "thirty": 1,
+   "nine": 0,
+   "negative four": 0
+  },
+  "samples": [
+   [
+    "sixteen four",
+    " 64"
+   ],
+   [
+    "four",
+    " What?"
+   ],
+   [
+    "twenty one",
+    " What do you want?"
+   ],
+   [
+    "twenty one five",
+    " What do you want to buy?"
+   ],
+   [
+    "positive four",
+    " How's it going to go forward?"
+   ],
+   [
+    "negative",
+    " Thank you."
+   ],
+   [
+    "point",
+    " Oh, oh."
+   ],
+   [
+    "negative sixteen four",
+    " We did it 16th."
+   ],
+   [
+    "sixteen point four",
+    " 16. 0.1"
+   ],
+   [
+    "thirty",
+    " Third."
+   ],
+   [
+    "nine",
+    " It's fine."
+   ],
+   [
+    "negative four",
+    " Pick it before."
+   ],
+   [
+    "sixteen",
+    " Next team"
+   ],
+   [
+    "four",
+    " What?"
+   ],
+   [
+    "twenty one",
+    " We'll be well."
+   ],
+   [
+    "twenty one five",
+    " What do you work on?"
+   ],
+   [
+    "positive four",
+    " How to be cool"
+   ],
+   [
+    "negative",
+    " Thank you."
+   ],
+   [
+    "point",
+    " Wait."
+   ],
+   [
+    "negative sixteen four",
+    " I did it 60"
+   ],
+   [
+    "sixteen point four",
+    " Next to 0.4 Next to 0.4 Next to 0."
+   ],
+   [
+    "thirteen",
+    " Okay"
+   ],
+   [
+    "thirty",
+    " Good."
+   ],
+   [
+    "nine",
+    " Right"
+   ],
+   [
+    "negative four",
+    " Thank you just for it."
+   ]
+  ]
+ }
+]
