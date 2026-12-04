@@ -1,8 +1,8 @@
 # Speech recognition proof
 
-Serve `on-device-number-recognition.html` from HTTPS or `localhost`, then open it on a
-physical iPhone and Android phone. The page requires `SpeechRecognition.processLocally`
-and never switches to a remote recognizer. If local recognition or the English language
+Open `/proofs/on-device-number-recognition.html` on the deployed app (the file is in
+`public/proofs/`) on a physical iPhone and Android phone. The page requires `SpeechRecognition.processLocally`
+and never switches to a remote recognizer. If local recognition or the English (`en-US`) language
 pack is unavailable, the page reports that and leaves the microphone stopped.
 
 ## Device check
@@ -36,6 +36,15 @@ been performed as part of this code change.
 | iPhone: pending | Beside cooler | — | Manual device run required |
 | Android: pending | Quiet room | — | Manual device run required |
 | Android: pending | Beside cooler | — | Manual device run required |
+
+## Desktop observations
+
+Windows, Chrome 158, `en-US`, informal runs without repeated counts per phrase.
+
+- The language pack installed from a click with `processLocally: true`.
+- Isolated "four" and "point" often returned no result. "Four degrees" was recognized.
+- Final results sometimes merged digits ("215", "-164") where live text kept them apart.
+- Phrase boosting coincided with long repeated output, so it was removed.
 
 ## Decision
 

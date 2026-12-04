@@ -37,10 +37,11 @@
       <section aria-labelledby="phrase-heading">
         <h2 id="phrase-heading">Phrase to speak</h2>
         <p id="expected">sixteen four</p>
+        <button id="install" type="button" hidden>Install language pack</button>
         <button id="next" type="button">Next phrase</button>
         <button id="start" type="button" disabled>Start listening</button>
         <button id="stop" type="button" disabled>Stop listening</button>
-        <p class="hint">A phrase is scored when the recognizer returns a final result. Exact words count as a hit.</p>
+        <p class="hint">Short words may not register alone: try adding “degrees”. Words and digits count as the same, and “degrees”, “flat” and “point zero” are ignored. If no final result arrives, press Stop and the last live words are scored.</p>
       </section>
 
       <section aria-labelledby="live-heading">
@@ -52,6 +53,7 @@
         <h2 id="score-heading">Results</h2>
         <div class="counts">
           <p>Hits<br /><strong id="hits">0</strong></p>
+          <p>Merged<br /><strong id="merged">0</strong></p>
           <p>Misses<br /><strong id="misses">0</strong></p>
           <p>Attempts<br /><strong id="attempts">0</strong></p>
         </div>
@@ -82,6 +84,7 @@
         const transcript = document.querySelector("#transcript");
         const start = document.querySelector("#start");
         const stop = document.querySelector("#stop");
+        const installButton = document.querySelector("#install");
         const next = document.querySelector("#next");
         const log = document.querySelector("#events");
         let phraseIndex = 0;
@@ -90,24 +93,48 @@
         let scoredThisAttempt = false;
         let hits = 0;
         let misses = 0;
+        let merged = 0;
+        let live = [];
+        let lastError = "";
 
         function updateScore() {
           document.querySelector("#hits").textContent = hits;
           document.querySelector("#misses").textContent = misses;
-          document.querySelector("#attempts").textContent = hits + misses;
+          document.querySelector("#merged").textContent = merged;
+          document.querySelector("#attempts").textContent = hits + merged + misses;
         }
 
+        const numbers = { four: "4", five: "5", sixteen: "16", twenty: "20", one: "1" };
+
         function normalize(words) {
-          return words.toLocaleLowerCase("en-CA").replace(/[^a-z0-9 ]/g, " ").trim().replace(/\s+/g, " ");
+          return words.toLowerCase()
+            .replace(/\u00b0|\bdegrees?\b/g, " ")
+            .replace(/^\s*(just|temp)\b/, "")
+            .replace(/(\d|four|five|sixteen|one)\s*(\.0|point zero|flat)\s*$/, "$1")
+            .replace(/(^|\s)[-\u2212](?=\s*\d)/g, "$1negative ")
+            .replace(/(\d)\s*[-.](?=\s*\d)/g, "$1 ")
+            .replace(/^\s*\.\s*$/, "point")
+            .replace(/\bminus\b/g, "negative")
+            .replace(/[^a-z0-9 ]/g, " ")
+            .replace(/\b(four|five|sixteen|twenty|one)\b/g, (word) => numbers[word])
+            .replace(/\b20 ([1-9])\b/g, "2$1")
+            .trim().replace(/\s+/g, " ");
         }
 
         function recordAttempt(words) {
-          const passed = normalize(words) === normalize(phrases[phraseIndex]);
-          if (passed) hits += 1;
+          const target = normalize(phrases[phraseIndex]);
+          const heard = normalize(words);
+          let outcome = "Miss";
+          if (heard === target) outcome = "Hit";
+          else if (heard.replace(/ /g, "") === target.replace(/ /g, "")) outcome = "Merged";
+          if (outcome === "Hit") hits += 1;
+          else if (outcome === "Merged") merged += 1;
           else misses += 1;
           updateScore();
           const item = document.createElement("li");
-          item.textContent = `${passed ? "Hit" : "Miss"}: expected “${phrases[phraseIndex]}”, heard “${words || "(empty result)"}”`;
+          const history = live.length ? ` (live: ${live.map((text) => `\u201c${text}\u201d`).join(" \u2192 ")})` : "";
+          const error = !words && lastError ? ` [${lastError}]` : "";
+          item.textContent = `${outcome}: expected \u201c${phrases[phraseIndex]}\u201d, heard \u201c${words || "(no result)"}\u201d${history}${error}`;
           log.prepend(item);
         }
 
@@ -125,7 +152,7 @@
         }
 
         recognition = new Recognition();
-        recognition.lang = "en-CA";
+        recognition.lang = "en-US";
         recognition.continuous = true;
         recognition.interimResults = true;
         recognition.maxAlternatives = 1;
@@ -141,12 +168,15 @@
 
         recognition.onstart = () => {
           scoredThisAttempt = false;
+          live = [];
+          lastError = "";
           setListening(true);
           status.textContent = "Listening with on-device recognition. Speak the phrase shown above.";
         };
         recognition.onresult = (event) => {
           const result = event.results[event.results.length - 1];
-          const words = result[0]?.transcript ?? "";
+          const words = (result[0]?.transcript ?? "").trim();
+          if (words && live[live.length - 1] !== words) live.push(words);
           transcript.textContent = words || "(No words recognized)";
           if (result.isFinal && !scoredThisAttempt) {
             scoredThisAttempt = true;
@@ -155,9 +185,14 @@
           }
         };
         recognition.onerror = (event) => {
+          lastError = event.error;
           status.textContent = `Recognition error: ${event.error}. This page will not switch to remote recognition.`;
         };
         recognition.onend = () => {
+          if (!scoredThisAttempt) {
+            scoredThisAttempt = true;
+            recordAttempt(live[live.length - 1] ?? "");
+          }
           setListening(false);
           if (status.textContent.startsWith("Listening")) status.textContent = "Stopped. Start again when ready.";
         };
@@ -173,13 +208,10 @@
                 status.textContent = `Unavailable: no on-device ${recognition.lang} language pack is supported.`;
                 return;
               }
-              if (availability !== "available" && typeof Recognition.install === "function") {
-                status.textContent = `Installing the on-device ${recognition.lang} language pack…`;
-                const installed = await Recognition.install({ langs: [recognition.lang] });
-                if (!installed) {
-                  status.textContent = "Unavailable: the on-device language pack could not be installed.";
-                  return;
-                }
+              if (availability !== "available") {
+                status.textContent = "Click \u201cInstall language pack\u201d to continue.";
+                installButton.hidden = false;
+                return;
               }
             }
             status.textContent = "Ready. Start listening to test on-device recognition.";
@@ -189,9 +221,26 @@
           }
         }
 
+        installButton.addEventListener("click", async () => {
+          status.textContent = `Installing the on-device ${recognition.lang} language pack\u2026`;
+          try {
+            const installed = await Recognition.install({ langs: [recognition.lang], processLocally: true });
+            if (!installed) {
+              status.textContent = "Unavailable: the on-device language pack could not be installed.";
+              return;
+            }
+            installButton.hidden = true;
+            await prepareLocalLanguage();
+          } catch (error) {
+            status.textContent = `Install failed: ${error.name}`;
+          }
+        });
+
         start.addEventListener("click", () => {
           transcript.textContent = "Listening…";
-          try { recognition.start(); }
+          try {
+            recognition.start();
+          }
           catch (error) { status.textContent = `Could not start: ${error.message}`; }
         });
         stop.addEventListener("click", () => recognition.stop());
@@ -203,6 +252,7 @@
         document.querySelector("#reset").addEventListener("click", () => {
           hits = 0;
           misses = 0;
+          merged = 0;
           log.replaceChildren();
           transcript.textContent = "Nothing recognized yet.";
           updateScore();
