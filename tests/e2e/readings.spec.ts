@@ -36,6 +36,7 @@ test('a typed reading is encrypted in the browser before it is stored', async ({
       request.url().endsWith('/api/readings') && request.method() === 'GET',
     );
     await page.getByRole('button', { name: 'Load readings' }).click();
+    await expect(page.getByRole('button', { name: 'Loading...' })).toBeDisabled();
     const fetchRequest = await fetchReadings;
     expect(fetchRequest.postData()).toBeNull();
     const fetchResponse = await fetchRequest.response();
