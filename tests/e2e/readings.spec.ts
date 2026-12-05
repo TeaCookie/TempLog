@@ -1,3 +1,4 @@
+import { constants, privateDecrypt } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import pg from 'pg';
 
@@ -22,13 +23,36 @@ test('a typed reading is encrypted in the browser before it is stored', async ({
   expect(id).toBeTruthy();
 
   try {
-    const stored = await database.query<{ ciphertext: string; uploaded_at: Date }>(
-      'SELECT ciphertext, uploaded_at FROM readings WHERE id = $1', [id],
+    const stored = await database.query<{ id: string; ciphertext: string; uploaded_at: Date }>(
+      'SELECT * FROM readings WHERE id = $1', [id],
     );
     expect(stored.rowCount).toBe(1);
+    expect(Object.keys(stored.rows[0]).sort()).toEqual(['ciphertext', 'id', 'uploaded_at']);
     expect(stored.rows[0].ciphertext).toBe(requestBody.ciphertext);
     expect(stored.rows[0].uploaded_at).toBeInstanceOf(Date);
+    const privateKey = process.env.TEST_ADMIN_PRIVATE_KEY;
+    if (!privateKey) throw new Error('The browser test admin key was not generated');
+    const decrypted = JSON.parse(privateDecrypt({
+      key: privateKey,
+      padding: constants.RSA_PKCS1_OAEP_PADDING,
+      oaepHash: 'sha256',
+    }, Buffer.from(stored.rows[0].ciphertext, 'base64url')).toString('utf8')) as {
+      value: number;
+      recordedAt: string;
+    };
+    expect(decrypted.value).toBe(-16.4);
+    expect(Number.isNaN(Date.parse(decrypted.recordedAt))).toBe(false);
 
+    await page.getByLabel('Admin private key (PEM)').fill(privateKey);
+    const fetchReadings = page.waitForRequest((request) =>
+      request.url().endsWith('/api/readings') && request.method() === 'GET',
+    );
+    await page.getByRole('button', { name: 'Load readings' }).click();
+    const fetchRequest = await fetchReadings;
+    expect(fetchRequest.postData()).toBeNull();
+    await expect(page.getByTestId('decrypted-value')).toHaveText('-16.4 °C');
+    await expect(page.getByTestId('decrypted-recorded-at')).toHaveAttribute('datetime', decrypted.recordedAt);
+    await expect(page.getByLabel('Admin private key (PEM)')).toHaveValue('');
   } finally {
     await database.query('DELETE FROM readings WHERE id = $1', [id]);
   }

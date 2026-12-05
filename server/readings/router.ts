@@ -40,5 +40,16 @@ export function createReadingsRouter(pool: Pool): Router {
     }
   });
 
+  router.get('/', async (_request, response) => {
+    try {
+      const result = await pool.query<{ id: string; ciphertext: string }>(
+        'SELECT id, ciphertext FROM readings ORDER BY uploaded_at DESC, id DESC',
+      );
+      response.json({ readings: result.rows });
+    } catch {
+      response.status(503).json({ error: 'Could not load encrypted readings' });
+    }
+  });
+
   return router;
 }
