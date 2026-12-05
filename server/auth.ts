@@ -8,6 +8,7 @@ export type AuthUser = {
   uid: string;
   email: string;
   role: UserRole;
+  sessionExpiresAt: number;
 };
 
 export type AuthService = {
@@ -45,9 +46,10 @@ export function createFakeAuthService(options: {
         candidate.email.toLowerCase() === email.trim().toLowerCase() && equalSecret(candidate.password, password));
       if (!account) throw new Error('Invalid email or password');
 
-      const user = { uid: account.email.toLowerCase(), email: account.email, role: account.role };
+      const expiresAt = now() + SESSION_LIFETIME_MS;
+      const user = { uid: account.email.toLowerCase(), email: account.email, role: account.role, sessionExpiresAt: expiresAt };
       const token = randomBytes(32).toString('base64url');
-      sessions.set(token, { user, expiresAt: now() + SESSION_LIFETIME_MS });
+      sessions.set(token, { user, expiresAt });
       return { token, user };
     },
     async verify(token) {
@@ -83,11 +85,19 @@ export function createFirebaseAuthService(options: {
     async verify(token) {
       try {
         const decoded = await getAuth(app).verifyIdToken(token);
-        if (!decoded.email || Date.now() / 1000 - decoded.auth_time > FIREBASE_SESSION_LIFETIME_SECONDS) return null;
+        const nowSeconds = Date.now() / 1000;
+        const ageSeconds = nowSeconds - decoded.auth_time;
+        if (
+          !decoded.email ||
+          decoded.firebase?.sign_in_second_factor !== 'phone' ||
+          ageSeconds < 0 ||
+          ageSeconds > FIREBASE_SESSION_LIFETIME_SECONDS
+        ) return null;
         return {
           uid: decoded.uid,
           email: decoded.email,
           role: adminUid && decoded.uid === adminUid ? 'admin' : 'recorder',
+          sessionExpiresAt: (decoded.auth_time + FIREBASE_SESSION_LIFETIME_SECONDS) * 1000,
         };
       } catch {
         return null;

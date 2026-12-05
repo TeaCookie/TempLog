@@ -2,8 +2,8 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 import { PushProof } from './push/PushProof';
+import { getApiToken, observeUser, signIn, signOutUser, SmsSecondFactorRequired, type SignedInUser } from './auth';
 import { ReadingForm } from './readings/ReadingForm';
-import { getApiToken, observeUser, signIn, signOutUser, type SignedInUser } from './auth';
 
 function App() {
   const [status, setStatus] = React.useState('Checking local services…');
@@ -13,6 +13,9 @@ function App() {
   const [email, setEmail] = React.useState('');
   const [password, setPassword] = React.useState('');
   const [authError, setAuthError] = React.useState('');
+  const [smsRequired, setSmsRequired] = React.useState(false);
+  const [smsCode, setSmsCode] = React.useState('');
+  const [smsPhone, setSmsPhone] = React.useState('');
   const [sessionStatus, setSessionStatus] = React.useState('');
 
   React.useEffect(() => {
@@ -56,14 +59,33 @@ function App() {
     return () => { active = false; };
   }, [user]);
 
+  React.useEffect(() => {
+    if (!user) return;
+    const remaining = user.sessionExpiresAt - Date.now();
+    if (remaining <= 0) {
+      void submitSignOut();
+      return;
+    }
+    const timer = window.setTimeout(() => { void submitSignOut(); }, remaining);
+    return () => window.clearTimeout(timer);
+  }, [user]);
+
   async function submitSignIn(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setAuthError('');
     try {
-      setUser(await signIn(email, password));
+      setUser(await signIn(email, password, smsRequired ? smsCode : undefined));
       setPassword('');
+      setSmsRequired(false);
+      setSmsCode('');
     } catch (error) {
-      setAuthError(error instanceof Error ? error.message : 'Sign-in failed');
+      if (error instanceof SmsSecondFactorRequired) {
+        setSmsRequired(true);
+        setSmsPhone(error.phoneNumber);
+        setSmsCode('');
+      } else {
+        setAuthError(error instanceof Error ? error.message : 'Sign-in failed');
+      }
     }
   }
 
@@ -110,10 +132,15 @@ function App() {
           </label>
           <label>
             Password
-            <input autoComplete="current-password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} required />
+            <input autoComplete="current-password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} required disabled={smsRequired} />
           </label>
+          {smsRequired && <label>
+            SMS code sent to {smsPhone}
+            <input autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]*" value={smsCode} onChange={(event) => setSmsCode(event.target.value)} required />
+          </label>}
+          <div id="sms-recaptcha" aria-hidden="true" />
           {authError && <p role="alert">{authError}</p>}
-          <button type="submit">Sign in</button>
+          <button type="submit">{smsRequired ? 'Verify code' : 'Sign in'}</button>
         </form>
       )}
     </main>

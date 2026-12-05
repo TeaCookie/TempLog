@@ -1,7 +1,28 @@
 import { getApp, getApps, initializeApp } from 'firebase/app';
-import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut } from 'firebase/auth';
+import {
+  getAuth,
+  getMultiFactorResolver,
+  onAuthStateChanged,
+  PhoneAuthProvider,
+  PhoneMultiFactorGenerator,
+  RecaptchaVerifier,
+  signInWithEmailAndPassword,
+  signOut,
+} from 'firebase/auth';
 
-export type SignedInUser = { uid: string; email: string; role: 'admin' | 'recorder' };
+export type SignedInUser = { uid: string; email: string; role: 'admin' | 'recorder'; sessionExpiresAt: number };
+
+export class SmsSecondFactorRequired extends Error {
+  constructor(readonly phoneNumber: string) {
+    super(`Enter the SMS code sent to ${phoneNumber}`);
+  }
+}
+
+let pendingSmsSignIn: {
+  email: string;
+  resolver: ReturnType<typeof getMultiFactorResolver>;
+  verificationId: string;
+} | undefined;
 
 const useFakeProvider = import.meta.env.VITE_AUTH_PROVIDER !== 'firebase';
 const fakeTokenKey = 'templog.fake-auth-token';
@@ -28,7 +49,18 @@ async function currentFakeUser(): Promise<SignedInUser | null> {
   return (await response.json() as { user: SignedInUser }).user;
 }
 
-export async function signIn(email: string, password: string): Promise<SignedInUser> {
+async function verifyFirebaseSignIn(): Promise<SignedInUser> {
+  const token = await firebaseAuth().currentUser?.getIdToken();
+  if (!token) throw new Error('The API could not verify your sign-in');
+  const response = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });
+  if (!response.ok) {
+    await signOut(firebaseAuth());
+    throw new Error('A valid SMS second factor is required');
+  }
+  return (await response.json() as { user: SignedInUser }).user;
+}
+
+export async function signIn(email: string, password: string, smsCode?: string): Promise<SignedInUser> {
   if (useFakeProvider) {
     const response = await fetch('/api/auth/login', {
       method: 'POST',
@@ -41,14 +73,47 @@ export async function signIn(email: string, password: string): Promise<SignedInU
     return result.user;
   }
 
-  const credential = await signInWithEmailAndPassword(firebaseAuth(), email, password);
-  const token = await credential.user.getIdToken();
-  const response = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });
-  if (!response.ok) throw new Error('The API could not verify your sign-in');
-  return (await response.json() as { user: SignedInUser }).user;
+  const auth = firebaseAuth();
+  if (pendingSmsSignIn && pendingSmsSignIn.email === email.trim().toLowerCase()) {
+    if (!smsCode) throw new SmsSecondFactorRequired('your registered phone');
+    const credential = PhoneAuthProvider.credential(pendingSmsSignIn.verificationId, smsCode);
+    const assertion = PhoneMultiFactorGenerator.assertion(credential);
+    await pendingSmsSignIn.resolver.resolveSignIn(assertion);
+    pendingSmsSignIn = undefined;
+    return verifyFirebaseSignIn();
+  }
+  pendingSmsSignIn = undefined;
+
+  try {
+    await signInWithEmailAndPassword(auth, email, password);
+    return await verifyFirebaseSignIn();
+  } catch (error) {
+    if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'auth/multi-factor-auth-required') {
+      throw error;
+    }
+
+    const resolver = getMultiFactorResolver(auth, error as Parameters<typeof getMultiFactorResolver>[1]);
+    const phoneHint = resolver.hints.find((hint) => hint.factorId === PhoneMultiFactorGenerator.FACTOR_ID);
+    if (!phoneHint || !('phoneNumber' in phoneHint)) {
+      throw new Error('Your account has no enrolled SMS second factor. Ask an admin to set one up.');
+    }
+
+    const recaptcha = new RecaptchaVerifier(auth, 'sms-recaptcha', { size: 'invisible' });
+    try {
+      const verificationId = await new PhoneAuthProvider(auth).verifyPhoneNumber(
+        { multiFactorHint: phoneHint, session: resolver.session },
+        recaptcha,
+      );
+      pendingSmsSignIn = { email: email.trim().toLowerCase(), resolver, verificationId };
+      throw new SmsSecondFactorRequired(phoneHint.phoneNumber);
+    } finally {
+      recaptcha.clear();
+    }
+  }
 }
 
 export async function signOutUser(): Promise<void> {
+  pendingSmsSignIn = undefined;
   if (useFakeProvider) {
     localStorage.removeItem(fakeTokenKey);
     return;
@@ -74,6 +139,7 @@ export function observeUser(callback: (user: SignedInUser | null) => void): () =
       const token = await firebaseUser.getIdToken();
       const response = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });
       if (!response.ok) {
+        await signOut(firebaseAuth());
         callback(null);
         return;
       }
