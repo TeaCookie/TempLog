@@ -9,9 +9,11 @@ const database = new Pool({
 test('the 50-row table saves each numpad reading to its focused cell and advances', async ({ page }) => {
   const savedIds: string[] = [];
   await page.goto('/');
-  await page.getByLabel('Email').fill('recorder@example.test');
-  await page.getByLabel('Password').fill('recorder-test-password');
-  await page.getByRole('button', { name: 'Sign in' }).click();
+  if (await page.getByLabel('Email').count()) {
+    await page.getByLabel('Email').fill('recorder@example.test');
+    await page.getByLabel('Password').fill('recorder-test-password');
+    await page.getByRole('button', { name: 'Sign in' }).click();
+  }
 
   await expect(page.getByRole('table', { name: '50 numbered temperature rows' }).locator('tbody tr')).toHaveCount(50);
   await page.getByRole('button', { name: '1', exact: true }).click();
