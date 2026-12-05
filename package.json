@@ -9,6 +9,7 @@
     "dev:web": "vite --host 0.0.0.0",
     "build": "tsc -b && vite build",
     "start": "tsx server/index.ts",
+    "test:e2e": "playwright test",
     "prebuild": "node scripts/fetch-vosk.mjs"
   },
   "dependencies": {
@@ -25,6 +26,7 @@
     "@types/react": "^19.1.10",
     "@types/react-dom": "^19.1.7",
     "@types/web-push": "^3.6.4",
+    "@playwright/test": "^1.55.0",
     "@vitejs/plugin-react": "^5.0.2",
     "concurrently": "^9.2.1",
     "tsx": "^4.20.5",

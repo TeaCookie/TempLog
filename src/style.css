@@ -27,6 +27,26 @@ output {
   color: #536178;
 }
 
+.empty-state {
+  margin-top: 1.25rem;
+  padding: 1.25rem;
+  background: #fff;
+  border: 1px solid #dce2e8;
+  border-radius: 0.75rem;
+}
+
+.empty-state h2,
+.empty-state p {
+  margin: 0;
+}
+
+.empty-state p,
+.empty-state time {
+  display: block;
+  margin-top: 0.65rem;
+  color: #536178;
+}
+
 .push-proof {
   display: grid;
   gap: 0.85rem;
