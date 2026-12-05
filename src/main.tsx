@@ -14,6 +14,10 @@ function App() {
   const [password, setPassword] = React.useState('');
   const [authError, setAuthError] = React.useState('');
   const [sessionStatus, setSessionStatus] = React.useState('');
+  const [recorderEmail, setRecorderEmail] = React.useState('');
+  const [recorderPassword, setRecorderPassword] = React.useState('');
+  const [recorderPhone, setRecorderPhone] = React.useState('');
+  const [recorderStatus, setRecorderStatus] = React.useState('');
 
   React.useEffect(() => {
     const stopObserving = observeUser((signedInUser) => {
@@ -73,6 +77,28 @@ function App() {
     setSessionStatus('');
   }
 
+  async function submitCreateRecorder(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setRecorderStatus('');
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Your sign-in has expired');
+      const response = await fetch('/api/recorders', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: recorderEmail, password: recorderPassword, phoneNumber: recorderPhone }),
+      });
+      const result = await response.json() as { error?: string; user?: { email: string } };
+      if (!response.ok) throw new Error(result.error ?? 'Could not create recorder account');
+      setRecorderStatus(`Recorder account created for ${result.user?.email ?? recorderEmail}`);
+      setRecorderEmail('');
+      setRecorderPassword('');
+      setRecorderPhone('');
+    } catch (error) {
+      setRecorderStatus(error instanceof Error ? error.message : 'Could not create recorder account');
+    }
+  }
+
   return (
     <main>
       <h1>TempLog</h1>
@@ -85,6 +111,23 @@ function App() {
             <section aria-label="Admin dashboard">
               <h2>Admin dashboard</h2>
               <output aria-live="polite">{sessionStatus || 'Loading sessions…'}</output>
+              <form aria-label="Create recorder account" onSubmit={(event) => void submitCreateRecorder(event)}>
+                <h3>Create recorder account</h3>
+                <label>
+                  Email
+                  <input autoComplete="email" type="email" value={recorderEmail} onChange={(event) => setRecorderEmail(event.target.value)} required />
+                </label>
+                <label>
+                  Temporary password
+                  <input autoComplete="new-password" type="password" minLength={6} value={recorderPassword} onChange={(event) => setRecorderPassword(event.target.value)} required />
+                </label>
+                <label>
+                  Phone number (E.164)
+                  <input autoComplete="tel" type="tel" placeholder="+14155550123" value={recorderPhone} onChange={(event) => setRecorderPhone(event.target.value)} required />
+                </label>
+                {recorderStatus && <p role="status">{recorderStatus}</p>}
+                <button type="submit">Create recorder</button>
+              </form>
               <section className="empty-state" aria-label="Temperature log">
                 <h3>No readings yet</h3>
                 <p>Your temperature log is ready for its first session.</p>

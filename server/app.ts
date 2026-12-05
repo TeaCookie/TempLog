@@ -91,6 +91,34 @@ export function createApp(auth: AuthService, database = pool) {
     response.json({ user: request.authUser });
   });
 
+  app.post('/api/recorders', requireAdmin(auth), async (request, response) => {
+    if (!auth.createRecorder) {
+      response.status(501).json({ error: 'Recorder account creation is not available' });
+      return;
+    }
+    const body = request.body as { email?: unknown; password?: unknown; phoneNumber?: unknown } | undefined;
+    if (typeof body?.email !== 'string' || !/^\S+@\S+\.\S+$/.test(body.email.trim()) ||
+        typeof body.password !== 'string' || body.password.length < 6 ||
+        typeof body.phoneNumber !== 'string' || !/^\+[1-9]\d{7,14}$/.test(body.phoneNumber.trim())) {
+      response.status(400).json({ error: 'Enter a valid email, a password of at least 6 characters, and a phone number in E.164 format' });
+      return;
+    }
+    try {
+      const user = await auth.createRecorder(body.email, body.password, body.phoneNumber.trim());
+      response.status(201).json({ user });
+    } catch (error) {
+      if ((error as { reason?: string })?.reason === 'already-exists') {
+        response.status(409).json({ error: 'An account already uses that email or phone number' });
+        return;
+      }
+      if ((error as { reason?: string })?.reason === 'invalid') {
+        response.status(400).json({ error: 'Firebase rejected the account details' });
+        return;
+      }
+      response.status(500).json({ error: 'Could not create recorder account' });
+    }
+  });
+
   app.get('/api/sessions', requireAdmin(auth), (_request, response) => {
     response.json({ sessions: [] });
   });
