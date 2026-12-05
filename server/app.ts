@@ -2,6 +2,7 @@ import express from 'express';
 import pg from 'pg';
 import type { Request, Response, NextFunction } from 'express';
 import { createPushRouter } from './push/router.js';
+import { createReadingsRouter } from './readings/router.js';
 import { createAuthService, type AuthService, type AuthUser } from './auth.js';
 
 const { Pool } = pg;
@@ -67,6 +68,7 @@ export function createApp(auth: AuthService, database = pool) {
 
   app.use(express.json());
   app.use('/api/push', createPushRouter(database));
+  app.use('/api/readings', createReadingsRouter(database));
 
   app.post('/api/auth/login', async (request, response) => {
     if (!auth.signIn) {
