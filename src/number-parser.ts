@@ -34,10 +34,12 @@ const tens: Record<string, number> = {
 
 function parseInteger(words: string[]): number | null {
   if (words.length === 1) {
-    return smallNumbers[words[0]] ?? tens[words[0]] ?? null;
+    if (Object.hasOwn(smallNumbers, words[0])) return smallNumbers[words[0]];
+    if (Object.hasOwn(tens, words[0])) return tens[words[0]];
+    return null;
   }
 
-  if (words.length === 2 && words[0] in tens) {
+  if (words.length === 2 && Object.hasOwn(tens, words[0])) {
     const ones = smallNumbers[words[1]];
     if (ones !== undefined && ones > 0 && ones < 10) {
       return tens[words[0]] + ones;
@@ -48,6 +50,7 @@ function parseInteger(words: string[]): number | null {
 }
 
 function parseDigit(word: string): number | null {
+  if (!Object.hasOwn(smallNumbers, word)) return null;
   const value = smallNumbers[word];
   return value !== undefined && value < 10 ? value : null;
 }
