@@ -28,7 +28,7 @@ test('the 50-row table saves each numpad reading to its focused cell and advance
   await expect(page.getByText('Row 1 · Product')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Row 1 temperature: -1.6 degrees' })).toBeVisible();
 
-  await page.getByRole('button', { name: 'Row 4 product: empty' }).focus();
+  await page.getByRole('button', { name: 'Row 4 product: empty' }).click();
   await page.keyboard.press('ArrowUp');
   await expect(page.getByText('Row 3 · Product')).toBeVisible();
   await page.getByRole('button', { name: 'Negative: On' }).click();
