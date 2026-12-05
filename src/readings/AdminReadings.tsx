@@ -37,8 +37,7 @@ export function AdminReadings() {
   const [status, setStatus] = React.useState('');
   const [loading, setLoading] = React.useState(false);
 
-  async function loadReadings(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
+  async function loadReadings() {
     setLoading(true);
     setStatus('');
     setReadings([]);
@@ -64,11 +63,13 @@ export function AdminReadings() {
     <section className="admin-readings" aria-labelledby="admin-readings-title">
       <h2 id="admin-readings-title">Admin readings</h2>
       <p>Readings are fetched as ciphertext and decrypted in this browser. Your private key is not sent to the server.</p>
-      <form onSubmit={loadReadings}>
+      <form onSubmit={(event) => { event.preventDefault(); void loadReadings(); }}>
         <label htmlFor="admin-private-key">Admin private key (PEM)</label>
         <textarea id="admin-private-key" autoComplete="off" spellCheck={false} required
           value={privateKey} onChange={(event) => setPrivateKey(event.target.value)} />
-        <button type="submit" disabled={loading}>{loading ? 'Loading...' : 'Load readings'}</button>
+        <button type="button" disabled={loading} onClick={() => void loadReadings()}>
+          {loading ? 'Loading...' : 'Load readings'}
+        </button>
       </form>
       <p role="status">{status}</p>
       {readings.length > 0 && (
