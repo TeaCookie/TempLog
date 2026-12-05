@@ -90,3 +90,147 @@ output {
   color: #536178;
   line-height: 1.45;
 }
+
+.recorder {
+  display: grid;
+  gap: 1rem;
+  margin-top: 2rem;
+  padding: 1.25rem;
+  background: #fff;
+  border: 1px solid #dce2e8;
+  border-radius: 0.75rem;
+}
+
+.recorder h2 {
+  margin: 0;
+}
+
+.recorder-table-wrap {
+  max-height: 31rem;
+  overflow: auto;
+  border: 1px solid #dce2e8;
+  border-radius: 0.45rem;
+}
+
+.recorder-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.recorder-table th,
+.recorder-table td {
+  height: 2.75rem;
+  padding: 0.2rem 0.4rem;
+  border-bottom: 1px solid #e8edf1;
+  text-align: center;
+}
+
+.recorder-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #eef3f5;
+}
+
+.recorder-table th:first-child {
+  width: 3rem;
+}
+
+.recorder-table tbody th {
+  color: #536178;
+  font-weight: 600;
+}
+
+.recorder-cell {
+  width: 100%;
+  min-height: 2.25rem;
+  color: #172033;
+  background: transparent;
+  border: 2px solid transparent;
+  border-radius: 0.3rem;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.recorder-cell.is-focused {
+  border-color: #16758a;
+  background: #e7f5f7;
+  outline: 2px solid #16758a;
+  outline-offset: 1px;
+}
+
+.recorder-controls {
+  display: grid;
+  justify-items: center;
+  gap: 0.75rem;
+}
+
+.focused-cell,
+.recorder-controls [role="status"] {
+  margin: 0;
+  color: #536178;
+}
+
+.numpad-display {
+  width: min(100%, 18rem);
+  min-height: 3.25rem;
+  padding: 0.5rem 0.8rem;
+  border: 1px solid #cbd5df;
+  border-radius: 0.35rem;
+  background: #f7f8fa;
+  font-size: 1.5rem;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.recorder button {
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  padding: 0.5rem 0.75rem;
+  color: #172033;
+  background: #f7f8fa;
+  border: 1px solid #cbd5df;
+  border-radius: 0.35rem;
+  font: inherit;
+  touch-action: manipulation;
+}
+
+.recorder button:focus-visible {
+  outline: 3px solid #16758a;
+  outline-offset: 2px;
+}
+
+.recorder .sign-toggle {
+  color: #153d4b;
+  background: #e7f5f7;
+}
+
+.numpad {
+  display: grid;
+  width: min(100%, 18rem);
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0.5rem;
+}
+
+.numpad button {
+  min-height: 3.5rem;
+  font-size: 1.2rem;
+}
+
+.recorder-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.5rem;
+}
+
+.recorder-actions button:last-child {
+  color: #fff;
+  background: #153d4b;
+  border-color: #153d4b;
+}
+
+.recorder-actions button:disabled {
+  opacity: 0.55;
+}

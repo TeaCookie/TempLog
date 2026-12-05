@@ -1,6 +1,13 @@
 import React from 'react';
 import { adminPublicKey } from './adminPublicKey';
 
+type ReadingField = 'temp' | 'product';
+type FocusedCell = { row: number; field: ReadingField };
+type RecordedCell = { value: number; readingId: string };
+
+const ROW_COUNT = 50;
+const FIELDS: ReadingField[] = ['temp', 'product'];
+
 function pemToBytes(pem: string): Uint8Array<ArrayBuffer> {
   const base64 = pem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s/g, '');
   const binary = atob(base64);
@@ -13,38 +20,80 @@ function toBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-async function encryptReading(value: number): Promise<string> {
+async function encryptReading(value: number, cell: FocusedCell): Promise<string> {
   if (!adminPublicKey) throw new Error('The admin public key is not configured.');
   const key = await crypto.subtle.importKey(
     'spki', pemToBytes(adminPublicKey), { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt'],
   );
-  const payload = JSON.stringify({ value, recordedAt: new Date().toISOString() });
+  const payload = JSON.stringify({
+    value,
+    recordedAt: new Date().toISOString(),
+    row: cell.row + 1,
+    field: cell.field,
+  });
   const ciphertext = await crypto.subtle.encrypt(
     { name: 'RSA-OAEP' }, key, new TextEncoder().encode(payload),
   );
   return toBase64Url(new Uint8Array(ciphertext));
 }
 
+function fieldIndex(field: ReadingField) {
+  return FIELDS.indexOf(field);
+}
+
+function cellAt(index: number): FocusedCell {
+  const bounded = Math.max(0, Math.min(ROW_COUNT * FIELDS.length - 1, index));
+  return { row: Math.floor(bounded / FIELDS.length), field: FIELDS[bounded % FIELDS.length] };
+}
+
 export function ReadingForm() {
+  const [cells, setCells] = React.useState<Array<Partial<Record<ReadingField, RecordedCell>>>>(
+    () => Array.from({ length: ROW_COUNT }, () => ({})),
+  );
+  const [focused, setFocused] = React.useState<FocusedCell>({ row: 0, field: 'temp' });
   const [value, setValue] = React.useState('');
+  const [negative, setNegative] = React.useState(true);
   const [status, setStatus] = React.useState('');
-  const [readingId, setReadingId] = React.useState('');
   const [saving, setSaving] = React.useState(false);
 
-  async function saveReading(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const reading = Number(value);
-    if (!value.trim() || !Number.isFinite(reading)) {
+  function focusCell(next: FocusedCell) {
+    setFocused(next);
+    setValue(cells[next.row][next.field] ? String(Math.abs(cells[next.row][next.field]!.value)) : '');
+  }
+
+  function moveFocus(rowDelta: number, fieldDelta: number) {
+    const index = focused.row * FIELDS.length + fieldIndex(focused.field);
+    focusCell(cellAt(index + rowDelta * FIELDS.length + fieldDelta));
+  }
+
+  function handleKeyDown(event: React.KeyboardEvent<HTMLElement>) {
+    const moves: Record<string, [number, number]> = {
+      ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1],
+    };
+    const movement = moves[event.key];
+    if (movement) {
+      event.preventDefault();
+      moveFocus(...movement);
+    }
+  }
+
+  function enterDigit(digit: string) {
+    setValue((current) => `${current}${digit}`);
+    setStatus('');
+  }
+
+  async function saveReading() {
+    const entered = value.trim();
+    const reading = Number(entered) * (negative ? -1 : 1);
+    if (!entered || !Number.isFinite(reading)) {
       setStatus('Enter a valid temperature.');
-      setReadingId('');
       return;
     }
 
     setSaving(true);
     setStatus('');
-    setReadingId('');
     try {
-      const ciphertext = await encryptReading(reading);
+      const ciphertext = await encryptReading(reading, focused);
       const response = await fetch('/api/readings', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -52,9 +101,18 @@ export function ReadingForm() {
       });
       const result: { id?: string; error?: string } = await response.json();
       if (!response.ok || !result.id) throw new Error(result.error ?? 'Could not save reading');
+
+      setCells((current) => current.map((row, index) => index === focused.row
+        ? { ...row, [focused.field]: { value: reading, readingId: result.id! } }
+        : row));
       setValue('');
-      setReadingId(result.id);
-      setStatus('Reading saved.');
+      const index = focused.row * FIELDS.length + fieldIndex(focused.field);
+      if (index < ROW_COUNT * FIELDS.length - 1) {
+        setFocused(cellAt(index + 1));
+        setStatus('Reading saved. Next cell selected.');
+      } else {
+        setStatus('Reading saved. All 50 rows are complete.');
+      }
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not save reading.');
     } finally {
@@ -63,15 +121,64 @@ export function ReadingForm() {
   }
 
   return (
-    <section aria-labelledby="reading-title">
-      <h2 id="reading-title">Record a temperature</h2>
-      <form onSubmit={saveReading}>
-        <label htmlFor="reading-value">Reading in Celsius</label>
-        <input id="reading-value" name="reading" type="number" step="0.1" inputMode="decimal"
-          value={value} onChange={(event) => setValue(event.target.value)} required />
-        <button type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save reading'}</button>
-      </form>
-      <p role="status" data-reading-id={readingId || undefined}>{status}</p>
+    <section className="recorder" aria-labelledby="reading-title" onKeyDown={handleKeyDown}>
+      <h2 id="reading-title">Record a session</h2>
+      <div className="recorder-table-wrap">
+        <table className="recorder-table" aria-label="50 numbered temperature rows">
+          <thead>
+            <tr><th scope="col">#</th><th scope="col">Temp</th><th scope="col">Product</th></tr>
+          </thead>
+          <tbody>
+            {cells.map((row, rowIndex) => (
+              <tr key={rowIndex}>
+                <th scope="row">{rowIndex + 1}</th>
+                {FIELDS.map((field) => {
+                  const selected = focused.row === rowIndex && focused.field === field;
+                  const recorded = row[field];
+                  return (
+                    <td key={field}>
+                      <button
+                        type="button"
+                        className={`recorder-cell${selected ? ' is-focused' : ''}`}
+                        aria-label={`Row ${rowIndex + 1} ${field === 'temp' ? 'temperature' : 'product'}${recorded ? `: ${recorded.value} degrees` : ': empty'}`}
+                        aria-pressed={selected}
+                        onClick={() => focusCell({ row: rowIndex, field })}
+                      >
+                        {recorded ? `${recorded.value.toFixed(1)}°` : '—'}
+                      </button>
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <div className="recorder-controls" aria-label="Reading controls">
+        <p className="focused-cell">Row {focused.row + 1} · {focused.field === 'temp' ? 'Temp' : 'Product'}</p>
+        <output className="numpad-display" aria-label="Temperature entry">{value || '0.0'}</output>
+        <button type="button" className="sign-toggle" aria-pressed={negative} onClick={() => setNegative((current) => !current)}>
+          Negative: {negative ? 'On' : 'Off'}
+        </button>
+        <div className="numpad" aria-label="Number pad">
+          {['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', '⌫'].map((key) => (
+            <button key={key} type="button" aria-label={key === '⌫' ? 'Backspace' : key}
+              onClick={() => key === '⌫' ? setValue((current) => current.slice(0, -1)) : enterDigit(key)}>
+              {key}
+            </button>
+          ))}
+        </div>
+        <div className="recorder-actions">
+          <button type="button" onClick={() => moveFocus(0, -1)} aria-label="Previous cell">←</button>
+          <button type="button" onClick={() => moveFocus(-1, 0)} aria-label="Previous row">↑</button>
+          <button type="button" onClick={() => moveFocus(1, 0)} aria-label="Next row">↓</button>
+          <button type="button" onClick={() => moveFocus(0, 1)} aria-label="Next cell">→</button>
+          <button type="button" onClick={() => setValue('')}>Clear</button>
+          <button type="button" disabled={saving} onClick={saveReading}>{saving ? 'Saving…' : 'Save & next'}</button>
+        </div>
+        <p role="status">{status}</p>
+      </div>
     </section>
   );
 }
