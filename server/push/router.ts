@@ -1,4 +1,4 @@
-import { constants, publicEncrypt, timingSafeEqual } from 'node:crypto';
+import { constants, createPublicKey, publicEncrypt, timingSafeEqual } from 'node:crypto';
 import { Router } from 'express';
 import type { Pool } from 'pg';
 import webpush from 'web-push';
@@ -113,7 +113,7 @@ export function createPushRouter(pool: Pool): Router {
         return;
       }
       const publicKey = Buffer.from(encodedKey.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
-      const ciphertext = publicEncrypt({ key: publicKey, format: 'der', type: 'spki', padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+      const ciphertext = publicEncrypt({ key: createPublicKey({ key: publicKey, format: 'der', type: 'spki' }), padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
         Buffer.from(JSON.stringify({ sampleCount: 50 })));
       response.json({ ciphertext: ciphertext.toString('base64url') });
     } catch {
