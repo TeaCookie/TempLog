@@ -8,6 +8,9 @@ const database = new Pool({
 
 test('a typed reading is encrypted in the browser before it is stored', async ({ page }) => {
   await page.goto('/');
+  await page.getByLabel('Email').fill('recorder@example.test');
+  await page.getByLabel('Password').fill('recorder-test-password');
+  await page.getByRole('button', { name: 'Sign in' }).click();
   await page.getByLabel('Reading in Celsius').fill('-16.4');
   const upload = page.waitForRequest((request) => request.url().endsWith('/api/readings'));
   await page.getByRole('button', { name: 'Save reading' }).click();
