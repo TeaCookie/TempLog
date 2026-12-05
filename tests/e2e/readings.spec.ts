@@ -39,7 +39,7 @@ test('the 50-row table saves each numpad reading to its focused cell and advance
   const secondResult = await secondResponse.json() as { id: string };
   savedIds.push(secondResult.id);
   await expect(page.getByText('Row 4 · Temp')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Row 3 product: 2.0 degrees' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Row 3 product: 2 degrees' })).toBeVisible();
 
   try {
     for (const [id, expected] of [[firstResult.id, { value: -1.6, row: 1, field: 'temp' }], [secondResult.id, { value: 2, row: 3, field: 'product' }]] as const) {
