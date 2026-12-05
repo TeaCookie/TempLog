@@ -3,12 +3,23 @@ import { createRoot } from 'react-dom/client';
 import './style.css';
 import { PushProof } from './push/PushProof';
 import { ReadingForm } from './readings/ReadingForm';
+import { getApiToken, observeUser, signIn, signOutUser, type SignedInUser } from './auth';
 
 function App() {
   const [status, setStatus] = React.useState('Checking local services…');
   const [currentTime, setCurrentTime] = React.useState<string>();
+  const [user, setUser] = React.useState<SignedInUser | null>(null);
+  const [authReady, setAuthReady] = React.useState(false);
+  const [email, setEmail] = React.useState('');
+  const [password, setPassword] = React.useState('');
+  const [authError, setAuthError] = React.useState('');
+  const [sessionStatus, setSessionStatus] = React.useState('');
 
   React.useEffect(() => {
+    const stopObserving = observeUser((signedInUser) => {
+      setUser(signedInUser);
+      setAuthReady(true);
+    });
     let active = true;
     fetch('/api/health')
       .then(async (response) => {
@@ -23,21 +34,88 @@ function App() {
       });
     return () => {
       active = false;
+      stopObserving();
     };
   }, []);
+
+  React.useEffect(() => {
+    if (user?.role !== 'admin') {
+      setSessionStatus('');
+      return;
+    }
+    let active = true;
+    void getApiToken().then(async (token) => {
+      if (!token) throw new Error('Your sign-in has expired');
+      const response = await fetch('/api/sessions', { headers: { Authorization: `Bearer ${token}` } });
+      if (!response.ok) throw new Error('Could not load sessions');
+      const result = await response.json() as { sessions: unknown[] };
+      if (active) setSessionStatus(`${result.sessions.length} sessions`);
+    }).catch((error: unknown) => {
+      if (active) setSessionStatus(error instanceof Error ? error.message : 'Could not load sessions');
+    });
+    return () => { active = false; };
+  }, [user]);
+
+  async function submitSignIn(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setAuthError('');
+    try {
+      setUser(await signIn(email, password));
+      setPassword('');
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : 'Sign-in failed');
+    }
+  }
+
+  async function submitSignOut() {
+    await signOutUser();
+    setUser(null);
+    setSessionStatus('');
+  }
 
   return (
     <main>
       <h1>TempLog</h1>
       <p>Cooler temperature logging</p>
       <output aria-live="polite">{status}</output>
-      <section className="empty-state" aria-label="Temperature log">
-        <h2>No readings yet</h2>
-        <p>Your temperature log is ready for its first session.</p>
-        {currentTime && <time data-testid="api-time" dateTime={currentTime}>API time: {new Date(currentTime).toLocaleString()}</time>}
-      </section>
-      <ReadingForm />
-      <PushProof />
+      {!authReady ? <p>Checking sign-in…</p> : user ? (
+        <section aria-label="Signed-in account">
+          <p>Signed in as {user.email} ({user.role})</p>
+          {user.role === 'admin' ? (
+            <section aria-label="Admin dashboard">
+              <h2>Admin dashboard</h2>
+              <output aria-live="polite">{sessionStatus || 'Loading sessions…'}</output>
+              <section className="empty-state" aria-label="Temperature log">
+                <h3>No readings yet</h3>
+                <p>Your temperature log is ready for its first session.</p>
+                {currentTime && <time data-testid="api-time" dateTime={currentTime}>API time: {new Date(currentTime).toLocaleString()}</time>}
+              </section>
+              <ReadingForm />
+              <PushProof />
+            </section>
+          ) : (
+            <>
+              <p>Your recorder account cannot open the admin dashboard.</p>
+              <ReadingForm />
+            </>
+          )}
+          <button type="button" onClick={() => void submitSignOut()}>Sign out</button>
+        </section>
+      ) : (
+        <form aria-label="Sign in" onSubmit={(event) => void submitSignIn(event)}>
+          <h2>Sign in</h2>
+          <label>
+            Email
+            <input autoComplete="username" type="email" value={email} onChange={(event) => setEmail(event.target.value)} required />
+          </label>
+          <label>
+            Password
+            <input autoComplete="current-password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} required />
+          </label>
+          {authError && <p role="alert">{authError}</p>}
+          <button type="submit">Sign in</button>
+        </form>
+      )}
     </main>
   );
 }
