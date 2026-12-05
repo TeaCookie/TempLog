@@ -17,7 +17,7 @@ test('a typed reading is encrypted in the browser before it is stored', async ({
   expect(Object.keys(requestBody)).toEqual(['ciphertext']);
   expect(requestBody.ciphertext).toMatch(/^[A-Za-z0-9_-]+$/);
 
-  const result = page.getByRole('status');
+  const result = page.locator('[data-reading-id]');
   await expect(result).toContainText('Reading saved');
   const id = await result.getAttribute('data-reading-id');
   expect(id).toBeTruthy();
