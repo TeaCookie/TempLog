@@ -2,6 +2,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 import { PushProof } from './push/PushProof';
+import { ReadingForm } from './readings/ReadingForm';
 import { getApiToken, observeUser, signIn, signOutUser, type SignedInUser } from './auth';
 
 function App() {
@@ -89,10 +90,12 @@ function App() {
                 <p>Your temperature log is ready for its first session.</p>
                 {currentTime && <time data-testid="api-time" dateTime={currentTime}>API time: {new Date(currentTime).toLocaleString()}</time>}
               </section>
+              <ReadingForm />
               <PushProof />
             </section>
           ) : (
             <p>Your recorder account cannot open the admin dashboard.</p>
+            <ReadingForm />
           )}
           <button type="button" onClick={() => void submitSignOut()}>Sign out</button>
         </section>
