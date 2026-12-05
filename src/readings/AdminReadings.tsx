@@ -48,8 +48,10 @@ export function AdminReadings() {
       if (!response.ok || !Array.isArray(result.readings)) {
         throw new Error(result.error ?? 'Could not load stored readings.');
       }
-      setReadings(await decryptReadings(privateKey, result.readings));
-      setStatus(result.readings.length ? '' : 'No readings stored yet.');
+      const decryptedReadings = await decryptReadings(privateKey, result.readings);
+      setReadings(decryptedReadings);
+      const count = decryptedReadings.length;
+      setStatus(count === 0 ? 'No readings stored yet.' : `${count} reading${count === 1 ? '' : 's'} loaded.`);
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not decrypt stored readings.');
     } finally {
