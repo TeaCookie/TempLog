@@ -44,6 +44,9 @@ test('rejects incomplete, unknown, or malformed phrases', () => {
     'negative positive four',
     'four degrees',
     'temperature sixteen',
+    'constructor',
+    'toString',
+    '__proto__',
   ];
 
   for (const spoken of cases) {
