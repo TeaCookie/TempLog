@@ -94,7 +94,7 @@ export async function signIn(email: string, password: string, smsCode?: string):
 
     const resolver = getMultiFactorResolver(auth, error as Parameters<typeof getMultiFactorResolver>[1]);
     const phoneHint = resolver.hints.find((hint) => hint.factorId === PhoneMultiFactorGenerator.FACTOR_ID);
-    if (!phoneHint || !('phoneNumber' in phoneHint)) {
+    if (!phoneHint || !('phoneNumber' in phoneHint) || typeof phoneHint.phoneNumber !== 'string') {
       throw new Error('Your account has no enrolled SMS second factor. Ask an admin to set one up.');
     }
 
