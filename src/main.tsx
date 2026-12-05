@@ -2,6 +2,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 import { PushProof } from './push/PushProof';
+import { ReadingForm } from './readings/ReadingForm';
 
 function App() {
   const [status, setStatus] = React.useState('Checking local services…');
@@ -35,6 +36,7 @@ function App() {
         <p>Your temperature log is ready for its first session.</p>
         {currentTime && <time data-testid="api-time" dateTime={currentTime}>API time: {new Date(currentTime).toLocaleString()}</time>}
       </section>
+      <ReadingForm />
       <PushProof />
     </main>
   );
