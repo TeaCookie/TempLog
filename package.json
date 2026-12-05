@@ -10,7 +10,8 @@
     "build": "tsc -b && vite build",
     "start": "tsx server/index.ts",
     "test:e2e": "playwright test",
-    "prebuild": "node scripts/fetch-vosk.mjs"
+    "prebuild": "node scripts/fetch-vosk.mjs",
+    "test": "tsx --test src/number-parser.test.ts"
   },
   "dependencies": {
     "express": "^5.1.0",
