@@ -94,8 +94,10 @@ function App() {
               <PushProof />
             </section>
           ) : (
-            <p>Your recorder account cannot open the admin dashboard.</p>
-            <ReadingForm />
+            <>
+              <p>Your recorder account cannot open the admin dashboard.</p>
+              <ReadingForm />
+            </>
           )}
           <button type="button" onClick={() => void submitSignOut()}>Sign out</button>
         </section>
