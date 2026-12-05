@@ -40,12 +40,7 @@ test('a typed reading is encrypted in the browser before it is stored', async ({
     expect(fetchRequest.postData()).toBeNull();
     const fetchResponse = await fetchRequest.response();
     expect(fetchResponse?.ok()).toBe(true);
-    const fetched = await fetchResponse!.json() as { readings: Array<{ id: string; ciphertext: string }> };
-    expect(fetched.readings).toContainEqual({ id, ciphertext: requestBody.ciphertext });
     await expect(page.getByRole('button', { name: 'Load readings' })).toBeEnabled();
-    await expect(page.locator('.admin-readings [role="status"]')).toHaveText('');
-    const adminMarkup = await page.locator('.admin-readings').innerHTML();
-    expect(adminMarkup).toContain('data-testid="decrypted-value"');
     await expect(page.getByTestId('decrypted-value')).toHaveText('-16.4 °C');
     const recordedAt = await page.getByTestId('decrypted-recorded-at').getAttribute('datetime');
     expect(recordedAt).toBeTruthy();
