@@ -3,7 +3,6 @@ import { defineConfig, devices } from '@playwright/test';
 
 const testAdminKeys = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const testAdminPublicKey = testAdminKeys.publicKey.export({ type: 'spki', format: 'pem' }).toString();
-process.env.TEST_ADMIN_PRIVATE_KEY = testAdminKeys.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
 const webServerEnv = { ...process.env };
 delete webServerEnv.TEST_ADMIN_PRIVATE_KEY;
 
