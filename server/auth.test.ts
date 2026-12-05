@@ -3,7 +3,7 @@ import { after, before, test } from 'node:test';
 import type { Server } from 'node:http';
 import type { Pool } from 'pg';
 import { createApp } from './app.js';
-import { createFakeAuthService } from './auth.js';
+import { createFakeAuthService, dailySmsSessionExpiresAt, isValidDailySmsSession } from './auth.js';
 
 const auth = createFakeAuthService({
   accounts: [
@@ -79,4 +79,37 @@ test('fake sign-in expires after 16 hours', async () => {
   assert.ok(await localAuth.verify(token));
   now += 16 * 60 * 60 * 1000 + 1;
   assert.equal(await localAuth.verify(token), null);
+});
+
+test('fake sign-in expires at UTC midnight when its mocked second factor is from the prior day', async () => {
+  let now = Date.parse('2026-12-05T23:55:00Z');
+  const localAuth = createFakeAuthService({
+    accounts: [{ email: 'recorder@example.test', password: 'password', role: 'recorder' }],
+    now: () => now,
+  });
+  const { token, user } = await localAuth.signIn!('recorder@example.test', 'password');
+  assert.equal(user.sessionExpiresAt, Date.parse('2026-12-06T00:00:00Z'));
+  assert.ok(await localAuth.verify(token));
+
+  now = Date.parse('2026-12-06T00:01:00Z');
+  assert.equal(await localAuth.verify(token), null);
+});
+
+test('daily SMS sessions require a phone factor from the current UTC date', () => {
+  const now = Date.parse('2026-12-05T00:10:00Z');
+  const today = Date.parse('2026-12-05T00:00:00Z') / 1000;
+  const yesterday = Date.parse('2026-12-04T23:59:00Z') / 1000;
+
+  assert.equal(isValidDailySmsSession(today, 'phone', now), true);
+  assert.equal(isValidDailySmsSession(today, undefined, now), false);
+  assert.equal(isValidDailySmsSession(yesterday, 'phone', now), false);
+  assert.equal(isValidDailySmsSession(today - 16 * 60 * 60 - 1, 'phone', now), false);
+});
+
+test('daily SMS session expiry is capped by both UTC midnight and 16 hours', () => {
+  const lateSignIn = Date.parse('2026-12-05T23:50:00Z') / 1000;
+  const earlySignIn = Date.parse('2026-12-05T02:00:00Z') / 1000;
+
+  assert.equal(dailySmsSessionExpiresAt(lateSignIn), Date.parse('2026-12-06T00:00:00Z'));
+  assert.equal(dailySmsSessionExpiresAt(earlySignIn), Date.parse('2026-12-05T18:00:00Z'));
 });

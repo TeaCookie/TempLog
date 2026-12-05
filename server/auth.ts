@@ -24,7 +24,20 @@ type FakeAccount = {
 };
 
 const SESSION_LIFETIME_MS = 16 * 60 * 60 * 1000;
-const FIREBASE_SESSION_LIFETIME_SECONDS = 16 * 60 * 60;
+
+export function isValidDailySmsSession(authTimeSeconds: number, secondFactor: string | undefined, nowMs = Date.now()): boolean {
+  const ageMs = nowMs - authTimeSeconds * 1000;
+  if (secondFactor !== 'phone' || ageMs < 0 || ageMs > SESSION_LIFETIME_MS) return false;
+
+  // A second factor is valid through its UTC calendar day, even when its 16-hour session ends sooner.
+  return new Date(authTimeSeconds * 1000).toISOString().slice(0, 10) === new Date(nowMs).toISOString().slice(0, 10);
+}
+
+export function dailySmsSessionExpiresAt(authTimeSeconds: number): number {
+  const signedInAt = new Date(authTimeSeconds * 1000);
+  const nextUtcDay = Date.UTC(signedInAt.getUTCFullYear(), signedInAt.getUTCMonth(), signedInAt.getUTCDate() + 1);
+  return Math.min(authTimeSeconds * 1000 + SESSION_LIFETIME_MS, nextUtcDay);
+}
 
 function equalSecret(expected: string, provided: string): boolean {
   const expectedBytes = Buffer.from(expected);
@@ -46,7 +59,9 @@ export function createFakeAuthService(options: {
         candidate.email.toLowerCase() === email.trim().toLowerCase() && equalSecret(candidate.password, password));
       if (!account) throw new Error('Invalid email or password');
 
-      const expiresAt = now() + SESSION_LIFETIME_MS;
+      // The fake provider represents a completed local sign-in, including its mocked second factor.
+      const signedInAt = now();
+      const expiresAt = Math.min(signedInAt + SESSION_LIFETIME_MS, dailySmsSessionExpiresAt(signedInAt / 1000));
       const user = { uid: account.email.toLowerCase(), email: account.email, role: account.role, sessionExpiresAt: expiresAt };
       const token = randomBytes(32).toString('base64url');
       sessions.set(token, { user, expiresAt });
@@ -85,19 +100,15 @@ export function createFirebaseAuthService(options: {
     async verify(token) {
       try {
         const decoded = await getAuth(app).verifyIdToken(token);
-        const nowSeconds = Date.now() / 1000;
-        const ageSeconds = nowSeconds - decoded.auth_time;
         if (
           !decoded.email ||
-          decoded.firebase?.sign_in_second_factor !== 'phone' ||
-          ageSeconds < 0 ||
-          ageSeconds > FIREBASE_SESSION_LIFETIME_SECONDS
+          !isValidDailySmsSession(decoded.auth_time, decoded.firebase?.sign_in_second_factor)
         ) return null;
         return {
           uid: decoded.uid,
           email: decoded.email,
           role: adminUid && decoded.uid === adminUid ? 'admin' : 'recorder',
-          sessionExpiresAt: (decoded.auth_time + FIREBASE_SESSION_LIFETIME_SECONDS) * 1000,
+          sessionExpiresAt: dailySmsSessionExpiresAt(decoded.auth_time),
         };
       } catch {
         return null;
