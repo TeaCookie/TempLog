@@ -1,4 +1,4 @@
-const CACHE_NAME = 'templog-push-v1';
+const CACHE_NAME = 'templog-push-v2';
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -33,15 +33,49 @@ self.addEventListener('push', (event) => {
     message = { body: event.data?.text() ?? '' };
   }
 
-  const title = typeof message.title === 'string' ? message.title : 'TempLog';
-  const options = {
-    body: typeof message.body === 'string' ? message.body : 'A new notification is available.',
-    icon: '/icons/templog.svg',
-    badge: '/icons/templog.svg',
-    tag: 'templog-push-test',
-    data: { url: typeof message.url === 'string' && message.url.startsWith('/') ? message.url : '/' },
-  };
-  event.waitUntil(self.registration.showNotification(title, options));
+  event.waitUntil((async () => {
+    let body = typeof message.body === 'string' ? message.body : 'A new notification is available.';
+    try {
+      const subscription = await self.registration.pushManager.getSubscription();
+      if (subscription) {
+        const response = await fetch('/api/push/sample', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ endpoint: subscription.endpoint }),
+        });
+        if (!response.ok) throw new Error('Encrypted sample fetch failed');
+        const { ciphertext } = await response.json();
+        const keyDb = await new Promise((resolve, reject) => {
+          const request = indexedDB.open('templog-push-proof', 1);
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        const pair = await new Promise((resolve, reject) => {
+          const request = keyDb.transaction('keys').objectStore('keys').get('proof-key');
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        keyDb.close();
+        if (!pair?.privateKey || pair.privateKey.extractable) throw new Error('Non-exportable proof key is unavailable');
+        const binary = atob(ciphertext.replace(/-/g, '+').replace(/_/g, '/'));
+        const encrypted = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+        const plaintext = await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, pair.privateKey, encrypted);
+        const sample = JSON.parse(new TextDecoder().decode(plaintext));
+        body = `Background proof decrypted ${sample.sampleCount} readings.`;
+      } else {
+        body = 'Background proof could not find this device subscription.';
+      }
+    } catch {
+      body = 'Background decryption proof failed; open TempLog to check the subscription and key.';
+    }
+    await self.registration.showNotification(typeof message.title === 'string' ? message.title : 'TempLog', {
+      body,
+      icon: '/icons/templog.svg',
+      badge: '/icons/templog.svg',
+      tag: 'templog-push-test',
+      data: { url: typeof message.url === 'string' && message.url.startsWith('/') ? message.url : '/' },
+    });
+  })());
 });
 
 self.addEventListener('notificationclick', (event) => {

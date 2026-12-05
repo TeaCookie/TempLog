@@ -13,6 +13,49 @@ function decodeBase64Url(value: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(raw, (character) => character.charCodeAt(0));
 }
 
+const PUSH_KEY_DB = 'templog-push-proof';
+const PUSH_KEY_STORE = 'keys';
+
+function openPushKeyDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(PUSH_KEY_DB, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore(PUSH_KEY_STORE);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function getOrCreatePushKey(): Promise<CryptoKeyPair> {
+  const db = await openPushKeyDb();
+  try {
+    const existing = await new Promise<CryptoKeyPair | undefined>((resolve, reject) => {
+      const request = db.transaction(PUSH_KEY_STORE).objectStore(PUSH_KEY_STORE).get('proof-key');
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    if (existing) return existing;
+    const pair = await crypto.subtle.generateKey({
+      name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256',
+    }, false, ['encrypt', 'decrypt']) as CryptoKeyPair;
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction(PUSH_KEY_STORE, 'readwrite');
+      transaction.objectStore(PUSH_KEY_STORE).put(pair, 'proof-key');
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error);
+    });
+    return pair;
+  } finally {
+    db.close();
+  }
+}
+
+function encodeBase64Url(bytes: ArrayBuffer): string {
+  const array = new Uint8Array(bytes);
+  let binary = '';
+  array.forEach((byte) => { binary += String.fromCharCode(byte); });
+  return window.btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
 export function PushProof() {
   const [serviceWorkerReady, setServiceWorkerReady] = React.useState(false);
   const [subscription, setSubscription] = React.useState<PushSubscription | null>(null);
@@ -77,10 +120,12 @@ export function PushProof() {
         userVisibleOnly: true,
         applicationServerKey: decodeBase64Url(keyResult.publicKey),
       });
+      const keyPair = await getOrCreatePushKey();
+      const publicKey = encodeBase64Url(await crypto.subtle.exportKey('spki', keyPair.publicKey));
       const saveResponse = await fetch('/api/push/subscriptions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(next),
+        body: JSON.stringify({ ...next.toJSON(), proofPublicKey: publicKey }),
       });
       const saveResult: { error?: string } = await saveResponse.json();
       if (!saveResponse.ok) throw new Error(saveResult.error ?? 'Could not save this device subscription.');

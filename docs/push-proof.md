@@ -1,6 +1,6 @@
 # Closed-app push proof
 
-The app shell is installable through `public/manifest.webmanifest` and registers `public/service-worker.js`. The worker displays a Web Push payload as an operating-system notification even when no page is open. The API stores device subscriptions in Postgres and sends a one-off test notification using VAPID.
+The app shell is installable through `public/manifest.webmanifest` and registers `public/service-worker.js`. The API stores device subscriptions in Postgres and sends a one-off test notification using VAPID. When the worker wakes for that push, it fetches a fixed encrypted 50-reading sample and decrypts it before showing the count. The proof uses a per-device RSA-OAEP key pair: the private `CryptoKey` is non-exportable and stored in IndexedDB, while only its public key is sent to the API. This is a proof path, not yet the production alert or reading-delivery flow.
 
 ## API configuration
 
@@ -20,9 +20,9 @@ The app and API must be deployed on HTTPS. The test endpoint is `POST /api/push/
 Use a publicly reachable HTTPS deployment, not a LAN HTTP address. Push service delivery is controlled by the browser vendor and can be delayed.
 
 1. On an iPhone, open the HTTPS URL in Safari, use **Share → Add to Home Screen**, and launch the installed TempLog icon. On Android, install TempLog from the browser's install prompt or menu.
-2. Tap **Enable notifications** and accept the permission prompt. Confirm the page reports that the device is subscribed.
+2. Tap **Enable notifications** and accept the permission prompt. This registers the push subscription and background proof public key. Confirm the page reports that the device is subscribed.
 3. Enter the configured `PUSH_TEST_TOKEN` and tap **Send test notification**.
 4. Close the app (on iPhone, leave the installed app and dismiss it from the app switcher; on Android, close its window). Wait for the system notification and record the device model, OS/browser version, install state, and delivery time.
 5. Repeat with the other phone type. Reopen the app from the notification and confirm it returns to TempLog.
 
-Record each result in the issue: **works**, **fails**, or **not tested**, including OS/browser versions and any delivery delay. A successful server response only means the push service accepted the request; it does not prove that the operating system displayed it. Real iPhone and Android checks remain manual acceptance criteria.
+Record each result in the issue: **works**, **fails**, or **not tested**, including OS/browser versions and any delivery delay. A successful server response only means the push service accepted the request; it does not prove that the operating system displayed it or that the worker completed background decryption. Real iPhone and Android checks remain manual acceptance criteria.
