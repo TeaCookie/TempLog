@@ -10,17 +10,17 @@
     "build": "tsc -b && vite build",
     "start": "tsx server/index.ts",
     "test:e2e": "playwright test",
-    "test": "tsx --test server/*.test.ts",
-    "prebuild": "node scripts/fetch-vosk.mjs"
+    "prebuild": "node scripts/fetch-vosk.mjs",
+    "test": "tsx --test src/number-parser.test.ts server/*.test.ts"
   },
   "dependencies": {
     "express": "^5.1.0",
-    "firebase": "^12.17.0",
-    "firebase-admin": "^14.5.1",
     "pg": "^8.16.3",
     "react": "^19.1.1",
     "react-dom": "^19.1.1",
-    "web-push": "^3.6.7"
+    "web-push": "^3.6.7",
+    "firebase": "^12.17.0",
+    "firebase-admin": "^14.5.1"
   },
   "devDependencies": {
     "@types/express": "^5.0.3",
