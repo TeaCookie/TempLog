@@ -1,5 +1,6 @@
 import React from 'react';
 import { adminPublicKey } from './adminPublicKey';
+import { getApiToken } from '../auth';
 
 type ReadingField = 'temp' | 'product';
 type FocusedCell = { row: number; field: ReadingField };
@@ -98,10 +99,12 @@ export function ReadingForm() {
     setSaving(true);
     setStatus('');
     try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Sign-in is required to submit a reading.');
       const ciphertext = await encryptReading(reading, cell);
       const response = await fetch('/api/readings', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ ciphertext }),
       });
       const result: { id?: string; error?: string } = await response.json();

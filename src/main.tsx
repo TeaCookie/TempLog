@@ -232,7 +232,7 @@ function App() {
             </section>
           ) : (
             <>
-              <p>Your recorder account cannot open the admin dashboard.</p>
+              <p>Your recorder account cannot open the manager dashboard.</p>
               <ReadingForm />
             </>
           )}
