@@ -5,8 +5,8 @@ import { createFirebaseAuthService, type FirebaseAdminAuth } from './auth.js';
 test('Firebase recorder creation provisions an enrollment custom token for the client MFA step', async () => {
   const calls: string[] = [];
   const adminAuth = {
-    async createUser(input: { email: string; password: string; phoneNumber: string }) {
-      calls.push(`createUser:${input.email}:${input.phoneNumber}`);
+    async createUser(input: { email: string; password: string; phoneNumber?: string }) {
+      calls.push(`createUser:${input.email}:phoneNumber=${String(input.phoneNumber)}`);
       return { uid: 'recorder-uid', email: input.email };
     },
     async createCustomToken(uid: string) {
@@ -29,7 +29,7 @@ test('Firebase recorder creation provisions an enrollment custom token for the c
     enrollmentToken: 'firebase-custom-enrollment-token',
   });
   assert.deepEqual(calls, [
-    'createUser:recorder@example.test:+14155550123',
+    'createUser:recorder@example.test:phoneNumber=undefined',
     'createCustomToken:recorder-uid',
   ]);
 });
