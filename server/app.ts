@@ -99,9 +99,9 @@ export function createApp(auth: AuthService, database: pg.Pool = pool) {
   app.post('/api/recorders', requireManagerUser, async (request, response) => {
     if (!auth.createRecorder) { response.status(501).json({ error: 'Recorder account creation is not available' }); return; }
     const body = request.body as { email?: unknown; password?: unknown; phoneNumber?: unknown } | undefined;
-    if (typeof body?.email !== 'string' || !/^\\S+@\\S+\\.\\S+$/.test(body.email.trim()) ||
+    if (typeof body?.email !== 'string' || !/^\S+@\S+\.\S+$/.test(body.email.trim()) ||
       typeof body.password !== 'string' || body.password.length < 6 ||
-      typeof body.phoneNumber !== 'string' || !/^\\+[1-9]\\d{7,14}$/.test(body.phoneNumber.trim())) {
+      typeof body.phoneNumber !== 'string' || !/^\+[1-9]\d{7,14}$/.test(body.phoneNumber.trim())) {
       response.status(400).json({ error: 'Enter a valid email, a password of at least 6 characters, and a phone number in E.164 format' }); return;
     }
     try {
