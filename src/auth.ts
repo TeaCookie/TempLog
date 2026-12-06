@@ -17,7 +17,7 @@ import {
   signOut,
 } from 'firebase/auth';
 
-export type SignedInUser = { uid: string; email: string; role: 'admin' | 'recorder'; sessionExpiresAt: number };
+export type SignedInUser = { uid: string; email: string; role: 'manager' | 'recorder'; sessionExpiresAt: number };
 
 export class SmsSecondFactorRequired extends Error {
   constructor(readonly phoneNumber: string) {

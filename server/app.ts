@@ -1,149 +1,142 @@
 import express from 'express';
 import pg from 'pg';
-import type { Request, Response, NextFunction } from 'express';
+import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { createPushRouter } from './push/router.js';
 import { createReadingsRouter } from './readings/router.js';
-import { createAuthService, type AuthService, type AuthUser } from './auth.js';
+import { createAuthService, type AuthService, type AuthUser, type UserRole } from './auth.js';
 
 const { Pool } = pg;
 export const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 let fixedTime: Date | undefined;
-const clock = {
-  now() {
-    return new Date(fixedTime ?? Date.now());
-  },
-  set(value: string) {
-    fixedTime = new Date(value);
-  },
-};
-
-declare global {
-  namespace Express {
-    interface Request {
-      authUser?: AuthUser;
-    }
-  }
-}
-
+const clock = { now: () => new Date(fixedTime ?? Date.now()), set: (value: string) => { fixedTime = new Date(value); } };
+declare global { namespace Express { interface Request { authUser?: AuthUser } } }
 function bearerToken(request: Request): string | undefined {
-  const authorization = request.get('authorization');
-  if (!authorization?.startsWith('Bearer ')) return undefined;
-  return authorization.slice('Bearer '.length).trim() || undefined;
+  const value = request.get('authorization');
+  if (!value?.startsWith('Bearer ')) return undefined;
+  return value.slice(7).trim() || undefined;
 }
-
-export function requireUser(auth: AuthService) {
-  return async (request: Request, response: Response, next: NextFunction) => {
-    const token = bearerToken(request);
-    if (!token) {
-      response.status(401).json({ error: 'Sign-in is required' });
-      return;
-    }
-    const user = await auth.verify(token);
-    if (!user) {
-      response.status(401).json({ error: 'Your sign-in has expired or is invalid' });
-      return;
-    }
-    request.authUser = user;
-    next();
+function ensureRoleSchema(database: pg.Pool) {
+  let ready: Promise<unknown> | undefined;
+  return async (_request: Request, response: Response, next: NextFunction) => {
+    ready ??= database.query(`
+      CREATE TABLE IF NOT EXISTS app_users (
+        firebase_uid TEXT PRIMARY KEY,
+        email TEXT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('manager', 'recorder')),
+        active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `);
+    try { await ready; next(); }
+    catch { ready = undefined; response.status(503).json({ error: 'Authorization storage is unavailable' }); }
   };
 }
-
-export function requireAdmin(auth: AuthService) {
-  const requireAuthenticatedUser = requireUser(auth);
-  return async (request: Request, response: Response, next: NextFunction) => {
-    await requireAuthenticatedUser(request, response, (error?: unknown) => {
+export function requireUser(auth: AuthService, database: pg.Pool): RequestHandler {
+  const schema = ensureRoleSchema(database);
+  return async (request, response, next) => {
+    await schema(request, response, async error => {
       if (error) return next(error);
-      if (request.authUser?.role !== 'admin') {
-        response.status(403).json({ error: 'Admin access is required' });
-        return;
-      }
-      next();
+      const token = bearerToken(request);
+      if (!token) { response.status(401).json({ error: 'Sign-in is required' }); return; }
+      const identity = await auth.verify(token);
+      if (!identity) { response.status(401).json({ error: 'Your sign-in has expired or is invalid' }); return; }
+      try {
+        const result = await database.query<{ role: UserRole }>(
+          'SELECT role FROM app_users WHERE firebase_uid = $1 AND active = TRUE', [identity.uid],
+        );
+        const role = result.rows[0]?.role;
+        if (!role) { response.status(403).json({ error: 'This account has no active TempLog role' }); return; }
+        request.authUser = { ...identity, role };
+        next();
+      } catch { response.status(503).json({ error: 'Authorization storage is unavailable' }); }
     });
   };
 }
-
-export function createApp(auth: AuthService, database = pool) {
+export function requireRole(auth: AuthService, database: pg.Pool, role: UserRole): RequestHandler {
+  const authenticated = requireUser(auth, database);
+  return (request, response, next) => authenticated(request, response, error => {
+    if (error) return next(error);
+    if (!request.authUser) return;
+    if (request.authUser.role !== role) {
+      response.status(403).json({ error: role === 'manager' ? 'Manager access is required' : 'Recorder access is required' });
+      return;
+    }
+    next();
+  });
+}
+export function requireManager(auth: AuthService, database: pg.Pool): RequestHandler {
+  const authenticated = requireUser(auth, database);
+  return (request, response, next) => authenticated(request, response, error => {
+    if (error) return next(error);
+    if (request.authUser?.role !== 'manager') { response.status(403).json({ error: 'Manager access is required' }); return; }
+    next();
+  });
+}
+export function createApp(auth: AuthService, database: pg.Pool = pool) {
   const app = express();
-  const requireAuthenticatedUser = requireUser(auth);
-
+  const requireAuthenticatedUser = requireUser(auth, database);
+  const requireManagerUser = requireManager(auth, database);
   app.use(express.json());
   app.use('/api/push', createPushRouter(database));
-  app.use('/api/readings', createReadingsRouter(database, requireAdmin(auth)));
-
+  app.use('/api/readings', createReadingsRouter(database, requireManagerUser, requireRole(auth, database, 'recorder')));
   app.post('/api/auth/login', async (request, response) => {
-    if (!auth.signIn) {
-      response.status(404).json({ error: 'Use Firebase Auth to sign in' });
-      return;
-    }
+    if (!auth.signIn) { response.status(404).json({ error: 'Use Firebase Auth to sign in' }); return; }
     const body = request.body as { email?: unknown; password?: unknown } | undefined;
-    if (typeof body?.email !== 'string' || typeof body.password !== 'string') {
-      response.status(400).json({ error: 'Email and password are required' });
-      return;
-    }
+    if (typeof body?.email !== 'string' || typeof body.password !== 'string') { response.status(400).json({ error: 'Email and password are required' }); return; }
     try {
-      response.json(await auth.signIn(body.email, body.password));
-    } catch {
-      response.status(401).json({ error: 'Invalid email or password' });
-    }
+      const result = await auth.signIn(body.email, body.password);
+      if (auth.provider === 'fake' && result.user.role) {
+        await database.query(`INSERT INTO app_users (firebase_uid, email, role, active) VALUES ($1,$2,$3,TRUE)
+          ON CONFLICT (firebase_uid) DO UPDATE SET email=EXCLUDED.email, role=EXCLUDED.role, active=TRUE, updated_at=NOW()`,
+          [result.user.uid, result.user.email, result.user.role]);
+      }
+      response.set('Cache-Control', 'no-store').json(result);
+    } catch { response.status(401).json({ error: 'Invalid email or password' }); }
   });
-
-  app.get('/api/auth/me', requireAuthenticatedUser, (request, response) => {
-    response.json({ user: request.authUser });
-  });
-
-  app.post('/api/recorders', requireAdmin(auth), async (request, response) => {
-    if (!auth.createRecorder) {
-      response.status(501).json({ error: 'Recorder account creation is not available' });
-      return;
-    }
+  app.get('/api/auth/me', requireAuthenticatedUser, (request, response) => response.set('Cache-Control', 'no-store').json({ user: request.authUser }));
+  app.post('/api/recorders', requireManagerUser, async (request, response) => {
+    if (!auth.createRecorder) { response.status(501).json({ error: 'Recorder account creation is not available' }); return; }
     const body = request.body as { email?: unknown; password?: unknown; phoneNumber?: unknown } | undefined;
-    if (typeof body?.email !== 'string' || !/^\S+@\S+\.\S+$/.test(body.email.trim()) ||
-        typeof body.password !== 'string' || body.password.length < 6 ||
-        typeof body.phoneNumber !== 'string' || !/^\+[1-9]\d{7,14}$/.test(body.phoneNumber.trim())) {
-      response.status(400).json({ error: 'Enter a valid email, a password of at least 6 characters, and a phone number in E.164 format' });
-      return;
+    if (typeof body?.email !== 'string' || !/^\\S+@\\S+\\.\\S+$/.test(body.email.trim()) ||
+      typeof body.password !== 'string' || body.password.length < 6 ||
+      typeof body.phoneNumber !== 'string' || !/^\\+[1-9]\\d{7,14}$/.test(body.phoneNumber.trim())) {
+      response.status(400).json({ error: 'Enter a valid email, a password of at least 6 characters, and a phone number in E.164 format' }); return;
     }
     try {
       const result = await auth.createRecorder(body.email, body.password, body.phoneNumber.trim());
+      try {
+        await database.query(`INSERT INTO app_users (firebase_uid,email,role,active) VALUES ($1,$2,'recorder',TRUE)`,
+          [result.user.uid, result.user.email]);
+      } catch (error) { await auth.deleteRecorder?.(result.user.uid).catch(() => undefined); throw error; }
       response.set('Cache-Control', 'no-store').status(201).json(result);
     } catch (error) {
-      if ((error as { reason?: string })?.reason === 'already-exists') {
-        response.status(409).json({ error: 'An account already uses that email or phone number' });
-        return;
-      }
-      if ((error as { reason?: string })?.reason === 'invalid') {
-        response.status(400).json({ error: 'Firebase rejected the account details' });
-        return;
-      }
+      const reason = (error as { reason?: string }).reason;
+      if (reason === 'already-exists') { response.status(409).json({ error: 'An account already uses that email or phone number' }); return; }
+      if (reason === 'invalid') { response.status(400).json({ error: 'Firebase rejected the account details' }); return; }
       response.status(500).json({ error: 'Could not create recorder account' });
     }
   });
-
-  app.get('/api/sessions', requireAdmin(auth), (_request, response) => {
-    response.json({ sessions: [] });
-  });
-
-  app.get('/api/health', async (_request, response) => {
+  app.post('/api/recorders/:uid/disable', requireManagerUser, async (request, response) => {
+    const uid = request.params.uid;
     try {
-      await database.query('SELECT 1');
-      response.json({ status: 'ok', database: 'Postgres', currentTime: clock.now().toISOString() });
-    } catch {
-      response.status(503).json({ status: 'unavailable', database: 'Postgres' });
-    }
+      const result = await database.query(`UPDATE app_users SET active=FALSE, updated_at=NOW()
+        WHERE firebase_uid=$1 AND role='recorder' AND active=TRUE RETURNING firebase_uid`, [uid]);
+      if (!result.rowCount) { response.status(404).json({ error: 'Active recorder account not found' }); return; }
+      await auth.disableRecorder?.(uid);
+      response.status(204).end();
+    } catch { response.status(503).json({ error: 'Could not disable recorder account' }); }
   });
-
-  if (process.env.NODE_ENV === 'test') {
-    app.put('/api/test/clock', (request, response) => {
-      const value = request.body?.currentTime;
-      if (typeof value !== 'string' || Number.isNaN(Date.parse(value))) {
-        response.status(400).json({ error: 'currentTime must be a valid date string' });
-        return;
-      }
-      clock.set(value);
-      response.json({ currentTime: clock.now().toISOString() });
-    });
-  }
+  app.get('/api/sessions', requireManagerUser, (_request, response) => response.json({ sessions: [] }));
+  app.get('/api/health', async (_request, response) => {
+    try { await database.query('SELECT 1'); response.json({ status: 'ok', database: 'Postgres', currentTime: clock.now().toISOString() }); }
+    catch { response.status(503).json({ status: 'unavailable', database: 'Postgres' }); }
+  });
+  if (process.env.NODE_ENV === 'test') app.put('/api/test/clock', (request, response) => {
+    const value = request.body?.currentTime;
+    if (typeof value !== 'string' || Number.isNaN(Date.parse(value))) { response.status(400).json({ error: 'currentTime must be a valid date string' }); return; }
+    clock.set(value); response.json({ currentTime: clock.now().toISOString() });
+  });
   return app;
 }
-
 export const app = createApp(createAuthService());

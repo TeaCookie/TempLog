@@ -50,7 +50,7 @@ function App() {
   }, []);
 
   React.useEffect(() => {
-    if (user?.role !== 'admin') {
+    if (user?.role !== 'manager') {
       setSessionStatus('');
       return;
     }
@@ -185,8 +185,8 @@ function App() {
       {!authReady ? <p>Checking sign-in…</p> : user ? (
         <section aria-label="Signed-in account">
           <p>Signed in as {user.email} ({user.role})</p>
-          {user.role === 'admin' ? (
-            <section aria-label="Admin dashboard">
+          {user.role === 'manager' ? (
+            <section aria-label="Manager dashboard">
               <h2>Admin dashboard</h2>
               <output aria-live="polite">{sessionStatus || 'Loading sessions…'}</output>
               <form aria-label="Create recorder account" onSubmit={(event) => void (

@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 
-test('admin dashboard reaches Postgres through the API using the controllable test clock', async ({ page, request }) => {
+test('manager dashboard reaches Postgres through the API using the controllable test clock', async ({ page, request }) => {
   const expectedTime = '2030-04-05T06:07:08.000Z';
   const clockResponse = await request.put('/api/test/clock', {
     data: { currentTime: expectedTime },
@@ -8,8 +8,8 @@ test('admin dashboard reaches Postgres through the API using the controllable te
   expect(clockResponse.ok()).toBeTruthy();
 
   await page.goto('/');
-  await page.getByLabel('Email').fill('admin@example.test');
-  await page.getByLabel('Password').fill('admin-test-password');
+  await page.getByLabel('Email').fill('manager@example.test');
+  await page.getByLabel('Password').fill('manager-test-password');
   await page.getByRole('button', { name: 'Sign in' }).click();
 
   await expect(page.getByRole('heading', { name: 'TempLog' })).toBeVisible();
