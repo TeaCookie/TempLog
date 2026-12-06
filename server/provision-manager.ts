@@ -1,6 +1,7 @@
 import pg from 'pg';
 import { getApps, initializeApp, cert } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
+import { provisionManager, revokeManager } from './manager-provisioning.js';
 
 const { Pool } = pg;
 const [action, uid] = process.argv.slice(2);
@@ -25,16 +26,10 @@ try {
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`);
   if (action === 'provision') {
-    const identity = await auth.getUser(uid);
-    if (!identity.email || identity.disabled) throw new Error('Firebase identity must have an email and be enabled');
-    await database.query(`INSERT INTO app_users (firebase_uid,email,role,active) VALUES ($1,$2,'manager',TRUE)
-      ON CONFLICT (firebase_uid) DO UPDATE SET email=EXCLUDED.email, role='manager', active=TRUE, updated_at=NOW()`,
-      [identity.uid, identity.email]);
-    console.log(`Provisioned manager role for ${identity.email} (${identity.uid})`);
+    const manager = await provisionManager(auth, database, uid);
+    console.log(`Provisioned manager role for ${manager.email} (${manager.uid})`);
   } else {
-    const result = await database.query(`UPDATE app_users SET active=FALSE, updated_at=NOW()
-      WHERE firebase_uid=$1 AND role='manager' AND active=TRUE RETURNING email`, [uid]);
-    if (!result.rowCount) throw new Error('No active manager assignment found for this UID');
-    console.log(`Revoked manager role for ${result.rows[0].email} (${uid})`);
+    const manager = await revokeManager(database, uid);
+    console.log(`Revoked manager role for ${manager.email} (${manager.uid})`);
   }
 } finally { await database.end(); }
