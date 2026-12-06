@@ -69,6 +69,45 @@ test('fake local accounts reject incorrect credentials', async () => {
   assert.equal(response.status, 401);
 });
 
+test('an admin can create a recorder who can then sign in', async () => {
+  const adminToken = await login('admin@example.test', 'admin-password');
+  const response = await fetch(`${baseUrl}/api/recorders`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'new-recorder@example.test', password: 'new-password', phoneNumber: '+14155550123' }),
+  });
+  assert.equal(response.status, 201);
+  assert.deepEqual((await response.json() as { user: { email: string; role: string } }).user, {
+    uid: 'new-recorder@example.test', email: 'new-recorder@example.test', role: 'recorder',
+  });
+
+  const token = await login('new-recorder@example.test', 'new-password');
+  const me = await fetch(`${baseUrl}/api/auth/me`, { headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(me.status, 200);
+  assert.equal((await me.json() as { user: { role: string } }).user.role, 'recorder');
+});
+
+test('a recorder cannot create recorder accounts', async () => {
+  const recorderToken = await login('recorder@example.test', 'recorder-password');
+  const response = await fetch(`${baseUrl}/api/recorders`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${recorderToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'another@example.test', password: 'password', phoneNumber: '+14155550124' }),
+  });
+  assert.equal(response.status, 403);
+});
+
+test('recorder creation rejects invalid details and duplicate accounts', async () => {
+  const adminToken = await login('admin@example.test', 'admin-password');
+  const request = (body: object) => fetch(`${baseUrl}/api/recorders`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  assert.equal((await request({ email: 'broken', password: 'short', phoneNumber: '555' })).status, 400);
+  assert.equal((await request({ email: 'recorder@example.test', password: 'new-password', phoneNumber: '+14155550123' })).status, 409);
+});
+
 test('fake sign-in expires after 16 hours', async () => {
   let now = 0;
   const localAuth = createFakeAuthService({

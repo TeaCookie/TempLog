@@ -9,20 +9,26 @@ export type AuthUser = {
   uid: string;
   email: string;
   role: UserRole;
-  sessionExpiresAt: number;
+  sessionExpiresAt?: number;
 };
 
 export type AuthService = {
   readonly provider: 'fake' | 'firebase';
   signIn?(email: string, password: string): Promise<{ token: string; user: AuthUser }>;
+  createRecorder?(email: string, password: string, phoneNumber: string): Promise<AuthUser>;
   verify(token: string): Promise<AuthUser | null>;
 };
 
 type FakeAccount = {
   email: string;
   password: string;
+  phoneNumber?: string;
   role: UserRole;
 };
+
+class RecorderAccountError extends Error {
+  constructor(readonly reason: 'already-exists' | 'invalid') { super(reason); }
+}
 
 function equalSecret(expected: string, provided: string): boolean {
   const expectedBytes = Buffer.from(expected);
@@ -34,13 +40,14 @@ export function createFakeAuthService(options: {
   accounts: FakeAccount[];
   now?: () => number;
 }): AuthService {
+  const accounts = [...options.accounts];
   const sessions = new Map<string, { user: AuthUser; expiresAt: number }>();
   const now = options.now ?? Date.now;
 
   return {
     provider: 'fake',
     async signIn(email, password) {
-      const account = options.accounts.find((candidate) =>
+      const account = accounts.find((candidate) =>
         candidate.email.toLowerCase() === email.trim().toLowerCase() && equalSecret(candidate.password, password));
       if (!account) throw new Error('Invalid email or password');
 
@@ -51,6 +58,15 @@ export function createFakeAuthService(options: {
       const token = randomBytes(32).toString('base64url');
       sessions.set(token, { user, expiresAt });
       return { token, user };
+    },
+    async createRecorder(email, password, phoneNumber) {
+      const normalizedEmail = email.trim().toLowerCase();
+      if (accounts.some((account) => account.email.toLowerCase() === normalizedEmail || account.phoneNumber === phoneNumber)) {
+        throw new RecorderAccountError('already-exists');
+      }
+      const account = { email: normalizedEmail, password, phoneNumber, role: 'recorder' as const };
+      accounts.push(account);
+      return { uid: normalizedEmail, email: normalizedEmail, role: account.role };
     },
     async verify(token) {
       const session = sessions.get(token);
@@ -82,6 +98,19 @@ export function createFirebaseAuthService(options: {
 
   return {
     provider: 'firebase',
+    async createRecorder(email, password, phoneNumber) {
+      try {
+        const user = await getAuth(app).createUser({ email: email.trim().toLowerCase(), password, phoneNumber });
+        return { uid: user.uid, email: user.email!, role: 'recorder' };
+      } catch (error) {
+        if ((error as { code?: string })?.code === 'auth/email-already-exists' ||
+            (error as { code?: string })?.code === 'auth/phone-number-already-exists') throw new RecorderAccountError('already-exists');
+        if ((error as { code?: string })?.code === 'auth/invalid-phone-number' ||
+            (error as { code?: string })?.code === 'auth/invalid-password' ||
+            (error as { code?: string })?.code === 'auth/invalid-email') throw new RecorderAccountError('invalid');
+        throw error;
+      }
+    },
     async verify(token) {
       try {
         const decoded = await getAuth(app).verifyIdToken(token);
