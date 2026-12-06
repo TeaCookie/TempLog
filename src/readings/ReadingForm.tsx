@@ -9,7 +9,7 @@ const ROW_COUNT = 50;
 const FIELDS: ReadingField[] = ['temp', 'product'];
 
 function pemToBytes(pem: string): Uint8Array<ArrayBuffer> {
-  const base64 = pem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\\s/g, '');
+  const base64 = pem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s/g, '');
   const binary = atob(base64);
   return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
@@ -17,7 +17,7 @@ function pemToBytes(pem: string): Uint8Array<ArrayBuffer> {
 function toBase64Url(bytes: Uint8Array): string {
   let binary = '';
   for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 async function encryptReading(value: number, cell: FocusedCell): Promise<string> {
@@ -82,7 +82,7 @@ export function ReadingForm() {
   }
 
   function enterDigit(digit: string) {
-    setValue((current) => digit === '.' && current.includes('.') ? current : `${current}${digit}`);
+    setValue((current) => digit === '.' && current.includes('.') ? current : current + digit);
     setStatus('');
   }
 
@@ -145,12 +145,12 @@ export function ReadingForm() {
                       <button
                         type="button"
                         disabled={saving}
-                        className={`recorder-cell${selected ? ' is-focused' : ''}`}
-                        aria-label={`Row ${rowIndex + 1} ${field === 'temp' ? 'temperature' : 'product'}${recorded ? `: ${recorded.value} degrees` : ': empty'}`}
+                        className={'recorder-cell' + (selected ? ' is-focused' : '')}
+                        aria-label={'Row ' + (rowIndex + 1) + ' ' + (field === 'temp' ? 'temperature' : 'product') + (recorded ? ': ' + recorded.value + ' degrees' : ': empty')}
                         aria-pressed={selected}
                         onClick={() => focusCell({ row: rowIndex, field })}
                       >
-                        {recorded ? `${recorded.value.toFixed(1)}°` : '—'}
+                        {recorded ? recorded.value.toFixed(1) + '°' : '—'}
                       </button>
                     </td>
                   );
@@ -162,10 +162,10 @@ export function ReadingForm() {
       </div>
 
       <div className="recorder-controls" aria-label="Reading controls">
-        <p className="focused-cell">Row {focused.row + 1} · {focused.field === 'temp' ? 'Temp' : 'Product'}</p>
+        <p className="focused-cell">{'Row ' + (focused.row + 1) + ' · ' + (focused.field === 'temp' ? 'Temp' : 'Product')}</p>
         <output className="numpad-display" aria-label="Temperature entry">{value || '0.0'}</output>
         <button type="button" className="sign-toggle" disabled={saving} aria-pressed={negative} onClick={() => setNegative((current) => !current)}>
-          Negative: {negative ? 'On' : 'Off'}
+          {'Negative: ' + (negative ? 'On' : 'Off')}
         </button>
         <div className="numpad" aria-label="Number pad">
           {['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', '⌫'].map((key) => (
