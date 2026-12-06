@@ -18,6 +18,12 @@ const app = getApps()[0] ?? initializeApp({
 const auth = getAuth(app);
 const database = new Pool({ connectionString: DATABASE_URL });
 try {
+  await database.query(`CREATE TABLE IF NOT EXISTS app_users (
+    firebase_uid TEXT PRIMARY KEY, email TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('manager','recorder')),
+    active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`);
   if (action === 'provision') {
     const identity = await auth.getUser(uid);
     if (!identity.email || identity.disabled) throw new Error('Firebase identity must have an email and be enabled');
