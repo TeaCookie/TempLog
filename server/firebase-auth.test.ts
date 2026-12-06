@@ -29,3 +29,24 @@ test('Firebase recorder creation rolls back if enrollment-token provisioning fai
   await assert.rejects(auth.createRecorder!('recorder@example.test', 'password', '+14155550123'), /Custom token generation failed/);
   assert.deepEqual(calls, ['incomplete-recorder']);
 });
+
+test('Firebase verification rejects first-factor-only tokens and accepts an enrolled daily SMS factor', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  let secondFactor: string | undefined;
+  const adminAuth = {
+    async createUser() { throw new Error('Not used'); },
+    async createCustomToken() { throw new Error('Not used'); },
+    async deleteUser() {},
+    async updateUser() {},
+    async verifyIdToken() {
+      return { uid: 'manager-uid', email: 'manager@example.test', auth_time: now, firebase: { sign_in_second_factor: secondFactor } };
+    },
+  } as unknown as FirebaseAdminAuth;
+  const auth = createFirebaseAuthService({ adminAuth });
+  assert.equal(await auth.verify('first-factor-token'), null);
+  secondFactor = 'phone';
+  const user = await auth.verify('mfa-token');
+  assert.equal(user?.uid, 'manager-uid');
+  assert.equal(user?.email, 'manager@example.test');
+  assert.equal(user?.role, undefined);
+});
