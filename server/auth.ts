@@ -104,9 +104,9 @@ export function createFirebaseAuthService(options: {
 
   return {
     provider: 'firebase',
-    async createRecorder(email, password, phoneNumber) {
+    async createRecorder(email, password, _phoneNumber) {
       try {
-        const user = await adminAuth!.createUser({ email: email.trim().toLowerCase(), password, phoneNumber });
+        const user = await adminAuth!.createUser({ email: email.trim().toLowerCase(), password });
         try {
           const enrollmentToken = await adminAuth!.createCustomToken(user.uid);
           return {
