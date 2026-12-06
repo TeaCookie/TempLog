@@ -175,6 +175,7 @@ export async function cancelRecorderSmsEnrollment(): Promise<void> {
 
 export async function signOutUser(): Promise<void> {
   pendingSmsSignIn = undefined;
+  await recorderMfaEnrollment.cancel();
   if (useFakeProvider) {
     localStorage.removeItem(fakeTokenKey);
     return;
