@@ -101,6 +101,10 @@ function App() {
     await signOutUser();
     setUser(null);
     setSessionStatus('');
+    setRecorderEnrollmentPending(false);
+    setRecorderEnrollmentStep(null);
+    setRecorderEnrollmentCode('');
+    setRecorderStatus('');
   }
 
   async function submitCreateRecorder(event: React.FormEvent<HTMLFormElement>) {
