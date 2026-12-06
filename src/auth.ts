@@ -1,11 +1,13 @@
-import { getApp, getApps, initializeApp } from 'firebase/app';
+import { deleteApp, getApp, getApps, initializeApp } from 'firebase/app';
 import {
   getAuth,
   getMultiFactorResolver,
+  multiFactor,
   onAuthStateChanged,
   PhoneAuthProvider,
   PhoneMultiFactorGenerator,
   RecaptchaVerifier,
+  signInWithCustomToken,
   signInWithEmailAndPassword,
   signOut,
 } from 'firebase/auth';
@@ -23,6 +25,10 @@ let pendingSmsSignIn: {
   resolver: ReturnType<typeof getMultiFactorResolver>;
   verificationId: string;
 } | undefined;
+
+let recorderEnrollmentApp: ReturnType<typeof initializeApp> | undefined;
+let recorderEnrollmentAuth: ReturnType<typeof getAuth> | undefined;
+let recorderEnrollmentVerificationId: string | undefined;
 
 const useFakeProvider = import.meta.env.VITE_AUTH_PROVIDER !== 'firebase';
 const fakeTokenKey = 'templog.fake-auth-token';
@@ -110,6 +116,53 @@ export async function signIn(email: string, password: string, smsCode?: string):
       recaptcha.clear();
     }
   }
+}
+
+export async function beginRecorderSmsEnrollment(customToken: string, phoneNumber: string): Promise<void> {
+  await cancelRecorderSmsEnrollment();
+  const app = initializeApp(firebaseAuth().app.options, 'templog-recorder-enrollment');
+  const auth = getAuth(app);
+  recorderEnrollmentApp = app;
+  recorderEnrollmentAuth = auth;
+
+  try {
+    const credential = await signInWithCustomToken(auth, customToken);
+    const session = await multiFactor(credential.user).getSession();
+    const recaptcha = new RecaptchaVerifier(auth, 'recorder-mfa-recaptcha', { size: 'invisible' });
+    try {
+      recorderEnrollmentVerificationId = await new PhoneAuthProvider(auth).verifyPhoneNumber(
+        { phoneNumber, session },
+        recaptcha,
+      );
+    } finally {
+      recaptcha.clear();
+    }
+  } catch (error) {
+    await cancelRecorderSmsEnrollment();
+    throw error;
+  }
+}
+
+export async function completeRecorderSmsEnrollment(code: string): Promise<void> {
+  const auth = recorderEnrollmentAuth;
+  const verificationId = recorderEnrollmentVerificationId;
+  const user = auth?.currentUser;
+  if (!auth || !user || !verificationId) throw new Error('Start SMS enrollment before verifying the code.');
+
+  const credential = PhoneAuthProvider.credential(verificationId, code);
+  const assertion = PhoneMultiFactorGenerator.assertion(credential);
+  await multiFactor(user).enroll(assertion, 'Recorder phone');
+  await cancelRecorderSmsEnrollment();
+}
+
+export async function cancelRecorderSmsEnrollment(): Promise<void> {
+  const app = recorderEnrollmentApp;
+  const auth = recorderEnrollmentAuth;
+  recorderEnrollmentApp = undefined;
+  recorderEnrollmentAuth = undefined;
+  recorderEnrollmentVerificationId = undefined;
+  if (auth) await signOut(auth).catch(() => undefined);
+  if (app) await deleteApp(app).catch(() => undefined);
 }
 
 export async function signOutUser(): Promise<void> {
