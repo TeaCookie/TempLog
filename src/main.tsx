@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import './style.css';
 import { PushProof } from './push/PushProof';
 import { AdminReadings } from './readings/AdminReadings';
-import { beginRecorderSmsEnrollment, completeRecorderSmsEnrollment, getApiToken, observeUser, signIn, signOutUser, SmsSecondFactorRequired, type SignedInUser } from './auth';
+import { beginRecorderSmsEnrollment, completeRecorderSmsEnrollment, getApiToken, sendRecorderSmsEnrollment, observeUser, signIn, signOutUser, SmsSecondFactorRequired, type SignedInUser } from './auth';
 import { ReadingForm } from './readings/ReadingForm';
 
 function App() {
@@ -23,6 +23,7 @@ function App() {
   const [recorderPhone, setRecorderPhone] = React.useState('');
   const [recorderStatus, setRecorderStatus] = React.useState('');
   const [recorderEnrollmentPending, setRecorderEnrollmentPending] = React.useState(false);
+  const [recorderEnrollmentStep, setRecorderEnrollmentStep] = React.useState<'email' | 'sms' | null>(null);
   const [recorderEnrollmentCode, setRecorderEnrollmentCode] = React.useState('');
 
   React.useEffect(() => {
@@ -120,9 +121,12 @@ function App() {
       };
       if (!response.ok) throw new Error(result.error ?? 'Could not create recorder account');
       if (result.enrollmentToken) {
-        await beginRecorderSmsEnrollment(result.enrollmentToken, recorderPhone);
         setRecorderEnrollmentPending(true);
-        setRecorderStatus(`SMS verification code sent to ${recorderPhone}. Verify it to finish setting up this recorder.`);
+        const step = await beginRecorderSmsEnrollment(result.enrollmentToken, recorderPhone);
+        setRecorderEnrollmentStep(step === 'email-verification-required' ? 'email' : 'sms');
+        setRecorderStatus(step === 'email-verification-required'
+          ? `Verify the email sent to ${recorderEmail}, then return here and continue SMS setup.`
+          : `SMS verification code sent to ${recorderPhone}. Verify it to finish setting up this recorder.`);
         return;
       }
       setRecorderStatus(`Recorder account created for ${result.user?.email ?? recorderEmail}`);
@@ -131,6 +135,18 @@ function App() {
       setRecorderPhone('');
     } catch (error) {
       setRecorderStatus(error instanceof Error ? error.message : 'Could not create recorder account');
+    }
+  }
+
+  async function submitContinueRecorderEnrollment(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setRecorderStatus('');
+    try {
+      await sendRecorderSmsEnrollment(recorderPhone);
+      setRecorderEnrollmentStep('sms');
+      setRecorderStatus(`SMS verification code sent to ${recorderPhone}. Verify it to finish setting up this recorder.`);
+    } catch (error) {
+      setRecorderStatus(error instanceof Error ? error.message : 'Email verification is still required before SMS enrollment can continue.');
     }
   }
 
@@ -145,6 +161,7 @@ function App() {
       setRecorderPhone('');
       setRecorderEnrollmentCode('');
       setRecorderEnrollmentPending(false);
+      setRecorderEnrollmentStep(null);
     } catch (error) {
       setRecorderStatus(error instanceof Error ? error.message : 'SMS enrollment could not be completed. The recorder account is not ready to sign in.');
     }
@@ -162,7 +179,11 @@ function App() {
             <section aria-label="Admin dashboard">
               <h2>Admin dashboard</h2>
               <output aria-live="polite">{sessionStatus || 'Loading sessions…'}</output>
-              <form aria-label="Create recorder account" onSubmit={(event) => void (recorderEnrollmentPending ? submitVerifyRecorderEnrollment(event) : submitCreateRecorder(event))}>
+              <form aria-label="Create recorder account" onSubmit={(event) => void (
+                !recorderEnrollmentPending ? submitCreateRecorder(event)
+                  : recorderEnrollmentStep === 'email' ? submitContinueRecorderEnrollment(event)
+                  : submitVerifyRecorderEnrollment(event)
+              )}>
                 <h3>Create recorder account</h3>
                 {!recorderEnrollmentPending ? (
                   <>
@@ -179,6 +200,8 @@ function App() {
                       <input autoComplete="tel" type="tel" placeholder="+14155550123" value={recorderPhone} onChange={(event) => setRecorderPhone(event.target.value)} required />
                     </label>
                   </>
+                ) : recorderEnrollmentStep === 'email' ? (
+                  <p>Firebase requires a verified email before SMS MFA enrollment. Open the verification email sent to {recorderEmail}, then return and continue.</p>
                 ) : (
                   <label>
                     SMS verification code sent to {recorderPhone}
@@ -187,7 +210,7 @@ function App() {
                 )}
                 <div id="recorder-mfa-recaptcha" aria-hidden="true" />
                 {recorderStatus && <p role="status">{recorderStatus}</p>}
-                <button type="submit">{recorderEnrollmentPending ? 'Verify SMS and finish setup' : 'Create recorder'}</button>
+                <button type="submit">{!recorderEnrollmentPending ? 'Create recorder' : recorderEnrollmentStep === 'email' ? "I've verified email, continue" : 'Verify SMS and finish setup'}</button>
               </form>
               <section className="empty-state" aria-label="Temperature log">
                 <h3>No readings yet</h3>
