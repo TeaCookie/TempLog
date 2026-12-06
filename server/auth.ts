@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { getApps, initializeApp, cert } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
+import { dailySmsSessionExpiresAt, isValidDailySmsSession, SESSION_LIFETIME_MS } from './session-policy.js';
 
 export type UserRole = 'admin' | 'recorder';
 
@@ -8,6 +9,7 @@ export type AuthUser = {
   uid: string;
   email: string;
   role: UserRole;
+  sessionExpiresAt?: number;
 };
 
 export type AuthService = {
@@ -24,14 +26,9 @@ type FakeAccount = {
   role: UserRole;
 };
 
-export class RecorderAccountError extends Error {
-  constructor(readonly reason: 'already-exists' | 'invalid') {
-    super(reason);
-  }
+class RecorderAccountError extends Error {
+  constructor(readonly reason: 'already-exists' | 'invalid') { super(reason); }
 }
-
-const SESSION_LIFETIME_MS = 16 * 60 * 60 * 1000;
-const FIREBASE_SESSION_LIFETIME_SECONDS = 16 * 60 * 60;
 
 function equalSecret(expected: string, provided: string): boolean {
   const expectedBytes = Buffer.from(expected);
@@ -54,9 +51,12 @@ export function createFakeAuthService(options: {
         candidate.email.toLowerCase() === email.trim().toLowerCase() && equalSecret(candidate.password, password));
       if (!account) throw new Error('Invalid email or password');
 
-      const user = { uid: account.email.toLowerCase(), email: account.email, role: account.role };
+      // The fake provider represents a completed local sign-in, including its mocked second factor.
+      const signedInAt = now();
+      const expiresAt = Math.min(signedInAt + SESSION_LIFETIME_MS, dailySmsSessionExpiresAt(signedInAt / 1000));
+      const user = { uid: account.email.toLowerCase(), email: account.email, role: account.role, sessionExpiresAt: expiresAt };
       const token = randomBytes(32).toString('base64url');
-      sessions.set(token, { user, expiresAt: now() + SESSION_LIFETIME_MS });
+      sessions.set(token, { user, expiresAt });
       return { token, user };
     },
     async createRecorder(email, password, phoneNumber) {
@@ -100,33 +100,29 @@ export function createFirebaseAuthService(options: {
     provider: 'firebase',
     async createRecorder(email, password, phoneNumber) {
       try {
-        const user = await getAuth(app).createUser({
-          email: email.trim().toLowerCase(),
-          password,
-          phoneNumber,
-        });
+        const user = await getAuth(app).createUser({ email: email.trim().toLowerCase(), password, phoneNumber });
         return { uid: user.uid, email: user.email!, role: 'recorder' };
       } catch (error) {
         if ((error as { code?: string })?.code === 'auth/email-already-exists' ||
-            (error as { code?: string })?.code === 'auth/phone-number-already-exists') {
-          throw new RecorderAccountError('already-exists');
-        }
+            (error as { code?: string })?.code === 'auth/phone-number-already-exists') throw new RecorderAccountError('already-exists');
         if ((error as { code?: string })?.code === 'auth/invalid-phone-number' ||
             (error as { code?: string })?.code === 'auth/invalid-password' ||
-            (error as { code?: string })?.code === 'auth/invalid-email') {
-          throw new RecorderAccountError('invalid');
-        }
+            (error as { code?: string })?.code === 'auth/invalid-email') throw new RecorderAccountError('invalid');
         throw error;
       }
     },
     async verify(token) {
       try {
         const decoded = await getAuth(app).verifyIdToken(token);
-        if (!decoded.email || Date.now() / 1000 - decoded.auth_time > FIREBASE_SESSION_LIFETIME_SECONDS) return null;
+        if (
+          !decoded.email ||
+          !isValidDailySmsSession(decoded.auth_time, decoded.firebase?.sign_in_second_factor)
+        ) return null;
         return {
           uid: decoded.uid,
           email: decoded.email,
           role: adminUid && decoded.uid === adminUid ? 'admin' : 'recorder',
+          sessionExpiresAt: dailySmsSessionExpiresAt(decoded.auth_time),
         };
       } catch {
         return null;
