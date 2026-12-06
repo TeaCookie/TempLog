@@ -214,9 +214,8 @@ function App() {
                     <input autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]*" value={recorderEnrollmentCode} onChange={(event) => setRecorderEnrollmentCode(event.target.value)} required />
                   </label>
                 )}
-                <div id="recorder-mfa-recaptcha" aria-hidden="true" />
                 {recorderStatus && <p role="status">{recorderStatus}</p>}
-                <button type="submit">{!recorderEnrollmentPending ? 'Create recorder' : recorderEnrollmentStep === 'email' ? "I've verified email, continue" : 'Verify SMS and finish setup'}</button>
+                <button id="recorder-mfa-recaptcha" type="submit">{!recorderEnrollmentPending ? 'Create recorder' : recorderEnrollmentStep === 'email' ? "I've verified email, continue" : 'Verify SMS and finish setup'}</button>
               </form>
               <section className="empty-state" aria-label="Temperature log">
                 <h3>No readings yet</h3>
