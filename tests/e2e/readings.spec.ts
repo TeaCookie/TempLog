@@ -6,53 +6,77 @@ const database = new Pool({
   connectionString: process.env.DATABASE_URL ?? 'postgres://templog:templog@localhost:5432/templog',
 });
 
-test('a typed reading is encrypted in the browser before it is stored and decrypted by an admin', async ({ page }) => {
-  await page.goto('/');
-  await page.getByLabel('Email').fill('admin@example.test');
-  await page.getByLabel('Password').fill('admin-test-password');
-  await page.getByRole('button', { name: 'Sign in' }).click();
-  await page.getByLabel('Reading in Celsius').fill('-16.4');
-  const upload = page.waitForRequest((request) => request.url().endsWith('/api/readings'));
-  await page.getByRole('button', { name: 'Save reading' }).click();
-  const uploadRequest = await upload;
-  const requestBody = uploadRequest.postDataJSON() as { ciphertext?: string };
-  expect(Object.keys(requestBody)).toEqual(['ciphertext']);
-  expect(requestBody.ciphertext).toMatch(/^[A-Za-z0-9_-]+$/);
-
-  const result = page.locator('[data-reading-id]');
-  await expect(result).toContainText('Reading saved');
-  const id = await result.getAttribute('data-reading-id');
-  expect(id).toBeTruthy();
-
+test('the 50-row recorder saves encrypted cell metadata and decrypts it only in the admin browser', async ({ page }) => {
+  const savedIds: string[] = [];
   try {
-    const stored = await database.query<{ id: string; ciphertext: string; uploaded_at: Date }>(
-      'SELECT * FROM readings WHERE id = $1', [id],
-    );
-    expect(stored.rowCount).toBe(1);
-    expect(Object.keys(stored.rows[0]).sort()).toEqual(['ciphertext', 'id', 'uploaded_at']);
-    expect(stored.rows[0].ciphertext).toBe(requestBody.ciphertext);
-    expect(stored.rows[0].uploaded_at).toBeInstanceOf(Date);
+    await page.goto('/');
+    await page.getByLabel('Email').fill('admin@example.test');
+    await page.getByLabel('Password').fill('admin-test-password');
+    await page.getByRole('button', { name: 'Sign in' }).click();
+
+    const table = page.getByRole('table', { name: '50 numbered temperature rows' });
+    await expect(table.locator('tbody tr')).toHaveCount(50);
+    await expect(page.getByText('Row 1 · Temp')).toBeVisible();
+
+    await page.getByRole('button', { name: '1', exact: true }).click();
+    await page.getByRole('button', { name: '6', exact: true }).click();
+    await page.getByRole('button', { name: '.', exact: true }).click();
+    await page.getByRole('button', { name: '4', exact: true }).click();
+
+    const firstSave = page.waitForResponse((response) =>
+      response.url().endsWith('/api/readings') && response.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Save & next' }).click();
+    const firstResponse = await firstSave;
+    expect(firstResponse.ok()).toBe(true);
+    const firstResult = await firstResponse.json() as { id: string };
+    savedIds.push(firstResult.id);
+    await expect(page.getByText('Row 1 · Product')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Row 1 temperature: -16.4 degrees' })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Row 4 product: empty' }).click();
+    await page.keyboard.press('ArrowUp');
+    await expect(page.getByText('Row 3 · Product')).toBeVisible();
+    await page.getByRole('button', { name: 'Negative: On' }).click();
+    await page.getByRole('button', { name: '2', exact: true }).click();
+
+    const secondSave = page.waitForResponse((response) =>
+      response.url().endsWith('/api/readings') && response.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Save & next' }).click();
+    const secondResponse = await secondSave;
+    expect(secondResponse.ok()).toBe(true);
+    const secondResult = await secondResponse.json() as { id: string };
+    savedIds.push(secondResult.id);
+    await expect(page.getByText('Row 4 · Temp')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Row 3 product: 2 degrees' })).toBeVisible();
+
+    for (const id of savedIds) {
+      const stored = await database.query<{ id: string; ciphertext: string; uploaded_at: Date }>(
+        'SELECT * FROM readings WHERE id = $1', [id],
+      );
+      expect(stored.rowCount).toBe(1);
+      expect(Object.keys(stored.rows[0]).sort()).toEqual(['ciphertext', 'id', 'uploaded_at']);
+      expect(stored.rows[0].ciphertext).toMatch(/^[A-Za-z0-9_-]+$/);
+      expect(stored.rows[0].uploaded_at).toBeInstanceOf(Date);
+    }
 
     const privateKey = process.env.TEST_ADMIN_PRIVATE_KEY;
     if (!privateKey) throw new Error('The browser test admin key was not generated');
     await page.getByLabel('Admin private key (PEM)').fill(privateKey);
     const fetchReadings = page.waitForRequest((request) =>
-      request.url().endsWith('/api/readings') && request.method() === 'GET',
-    );
+      request.url().endsWith('/api/readings') && request.method() === 'GET');
     await page.getByRole('button', { name: 'Load readings' }).click();
     const fetchRequest = await fetchReadings;
     expect(fetchRequest.postData()).toBeNull();
-    const fetchResponse = await fetchRequest.response();
-    expect(fetchResponse?.ok()).toBe(true);
-    await expect(page.getByRole('button', { name: 'Load readings' })).toBeEnabled();
-    await expect(page.locator('.admin-readings p[role="status"]')).toHaveText('1 reading loaded.');
-    await expect(page.getByTestId('decrypted-value')).toHaveText('-16.4 °C');
-    const recordedAt = await page.getByTestId('decrypted-recorded-at').getAttribute('datetime');
-    expect(recordedAt).toBeTruthy();
-    expect(Number.isNaN(Date.parse(recordedAt!))).toBe(false);
+    await expect(page.locator('.admin-readings p[role="status"]')).toHaveText('2 readings loaded.');
+    await expect(page.getByTestId('decrypted-location').nth(0)).toHaveText('Row 3 · Product: ');
+    await expect(page.getByTestId('decrypted-value').nth(0)).toHaveText('2 °C');
+    await expect(page.getByTestId('decrypted-location').nth(1)).toHaveText('Row 1 · Temp: ');
+    await expect(page.getByTestId('decrypted-value').nth(1)).toHaveText('-16.4 °C');
     await expect(page.getByLabel('Admin private key (PEM)')).toHaveValue('');
   } finally {
-    await database.query('DELETE FROM readings WHERE id = $1', [id]);
+    if (savedIds.length > 0) {
+      await database.query('DELETE FROM readings WHERE id = ANY($1::uuid[])', [savedIds]);
+    }
   }
 });
 

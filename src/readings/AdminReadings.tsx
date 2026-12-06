@@ -1,7 +1,7 @@
 import React from 'react';
 
 type EncryptedReading = { id: string; ciphertext: string };
-type DecryptedReading = { id: string; value: number; recordedAt: string };
+type DecryptedReading = { id: string; value: number; recordedAt: string; row?: number; field?: 'temp' | 'product' };
 
 function pemToBytes(pem: string): Uint8Array<ArrayBuffer> {
   const base64 = pem.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\s/g, '');
@@ -22,12 +22,23 @@ async function decryptReadings(privateKeyPem: string, readings: EncryptedReading
 
   return Promise.all(readings.map(async ({ id, ciphertext }) => {
     const plaintext = await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, fromBase64Url(ciphertext));
-    const reading = JSON.parse(new TextDecoder().decode(plaintext)) as { value?: unknown; recordedAt?: unknown };
+    const reading = JSON.parse(new TextDecoder().decode(plaintext)) as {
+      value?: unknown; recordedAt?: unknown; row?: unknown; field?: unknown;
+    };
     if (typeof reading.value !== 'number' || typeof reading.recordedAt !== 'string' ||
-      Number.isNaN(Date.parse(reading.recordedAt))) {
+      Number.isNaN(Date.parse(reading.recordedAt)) ||
+      (reading.row !== undefined && (!Number.isInteger(reading.row) || (reading.row as number) < 1 || (reading.row as number) > 50)) ||
+      (reading.field !== undefined && reading.field !== 'temp' && reading.field !== 'product') ||
+      ((reading.row === undefined) !== (reading.field === undefined))) {
       throw new Error('A stored reading has an invalid payload.');
     }
-    return { id, value: reading.value, recordedAt: reading.recordedAt };
+    return {
+      id,
+      value: reading.value,
+      recordedAt: reading.recordedAt,
+      ...(typeof reading.row === 'number' && (reading.field === 'temp' || reading.field === 'product')
+        ? { row: reading.row, field: reading.field } : {}),
+    };
   }));
 }
 
@@ -50,7 +61,7 @@ export function AdminReadings() {
       const decryptedReadings = await decryptReadings(privateKey, result.readings);
       setReadings(decryptedReadings);
       const count = decryptedReadings.length;
-      setStatus(count === 0 ? 'No readings stored yet.' : `${count} reading${count === 1 ? '' : 's'} loaded.`);
+      setStatus(count === 0 ? 'No readings stored yet.' : count + ' reading' + (count === 1 ? '' : 's') + ' loaded.');
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not decrypt stored readings.');
     } finally {
@@ -76,6 +87,11 @@ export function AdminReadings() {
         <ul aria-label="Decrypted readings">
           {readings.map((reading) => (
             <li key={reading.id}>
+              {reading.row !== undefined && reading.field && (
+                <span data-testid="decrypted-location">
+                  {'Row ' + reading.row + ' · ' + (reading.field === 'temp' ? 'Temp' : 'Product') + ': '}
+                </span>
+              )}
               <output data-testid="decrypted-value">{reading.value} &deg;C</output>
               {' - '}
               <time data-testid="decrypted-recorded-at" dateTime={reading.recordedAt}>
