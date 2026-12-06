@@ -1,9 +1,12 @@
-import { generateKeyPairSync } from 'node:crypto';
+import { createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { defineConfig, devices } from '@playwright/test';
 
-const testAdminKeys = generateKeyPairSync('rsa', { modulusLength: 2048 });
-const testAdminPublicKey = testAdminKeys.publicKey.export({ type: 'spki', format: 'pem' }).toString();
-process.env.TEST_ADMIN_PRIVATE_KEY = testAdminKeys.privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+// Playwright re-evaluates this config in every worker process. Generate the key pair once (in the
+// main process) and let workers inherit it, so the test's private key matches the server's public key.
+process.env.TEST_ADMIN_PRIVATE_KEY ??= generateKeyPairSync('rsa', { modulusLength: 2048 })
+  .privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+const testAdminPublicKey = createPublicKey(process.env.TEST_ADMIN_PRIVATE_KEY)
+  .export({ type: 'spki', format: 'pem' }).toString();
 const webServerEnv = { ...process.env };
 delete webServerEnv.TEST_ADMIN_PRIVATE_KEY;
 
