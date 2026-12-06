@@ -26,7 +26,8 @@ export function createRecorderMfaEnrollment(adapter: RecorderMfaAdapter) {
   async function sendSms(phoneNumber: string): Promise<RecorderMfaStep> {
     if (!session) throw new Error('Start recorder enrollment before requesting an SMS code.');
     if (!await session.isEmailVerified()) {
-      throw new Error('Verify the recorder email address before enrolling SMS MFA.');
+      await session.sendEmailVerification();
+      throw new Error('Verify the recorder email address. A new verification email has been sent.');
     }
     verificationId = await session.sendSmsCode(phoneNumber);
     return 'sms-sent';
