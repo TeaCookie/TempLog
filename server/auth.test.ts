@@ -11,7 +11,15 @@ const auth = createFakeAuthService({
     { email: 'recorder@example.test', password: 'recorder-password', role: 'recorder' },
   ],
 });
-const app = createApp(auth, {} as Pool);
+const database = {
+  async query(sql: string) {
+    if (sql.includes('CREATE TABLE')) return { rows: [] };
+    if (sql.includes('SELECT id, ciphertext')) return { rows: [{ id: 'reading-1', ciphertext: 'A'.repeat(128) }] };
+    if (sql.includes('INSERT INTO readings')) return { rows: [], rowCount: 1 };
+    throw new Error(`Unexpected test query: ${sql}`);
+  },
+};
+const app = createApp(auth, database as unknown as Pool);
 let server: Server;
 let baseUrl: string;
 
@@ -58,6 +66,36 @@ test('only an authenticated admin can fetch sessions', async () => {
   const response = await fetch(`${baseUrl}/api/sessions`, { headers: { Authorization: `Bearer ${token}` } });
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { sessions: [] });
+});
+
+test('only an authenticated admin can retrieve encrypted readings', async () => {
+  const anonymous = await fetch(`${baseUrl}/api/readings`);
+  assert.equal(anonymous.status, 401);
+
+  const recorderToken = await login('recorder@example.test', 'recorder-password');
+  const recorderResponse = await fetch(`${baseUrl}/api/readings`, {
+    headers: { Authorization: `Bearer ${recorderToken}` },
+  });
+  assert.equal(recorderResponse.status, 403);
+
+  const adminToken = await login('admin@example.test', 'admin-password');
+  const adminResponse = await fetch(`${baseUrl}/api/readings`, {
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(adminResponse.status, 200);
+  assert.deepEqual(await adminResponse.json(), {
+    readings: [{ id: 'reading-1', ciphertext: 'A'.repeat(128) }],
+  });
+});
+
+test('recorders can still submit encrypted readings', async () => {
+  const recorderToken = await login('recorder@example.test', 'recorder-password');
+  const response = await fetch(`${baseUrl}/api/readings`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${recorderToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ciphertext: 'A'.repeat(128) }),
+  });
+  assert.equal(response.status, 201);
 });
 
 test('fake local accounts reject incorrect credentials', async () => {
