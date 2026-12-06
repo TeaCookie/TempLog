@@ -122,6 +122,7 @@ function App() {
       if (!response.ok) throw new Error(result.error ?? 'Could not create recorder account');
       if (result.enrollmentToken) {
         setRecorderEnrollmentPending(true);
+        setRecorderEnrollmentStep('email');
         const step = await beginRecorderSmsEnrollment(result.enrollmentToken, recorderPhone);
         setRecorderEnrollmentStep(step === 'email-verification-required' ? 'email' : 'sms');
         setRecorderStatus(step === 'email-verification-required'
@@ -134,7 +135,9 @@ function App() {
       setRecorderPassword('');
       setRecorderPhone('');
     } catch (error) {
-      setRecorderStatus(error instanceof Error ? error.message : 'Could not create recorder account');
+      setRecorderStatus(error instanceof Error
+        ? `Recorder account setup is incomplete: ${error.message}. SMS MFA must be enrolled before this account can sign in.`
+        : 'Recorder account setup is incomplete. SMS MFA must be enrolled before this account can sign in.');
     }
   }
 
