@@ -10,7 +10,7 @@ const database = {
   async query(sql: string, values: unknown[] = []) {
     if (sql.includes('CREATE TABLE')) return { rows: [], rowCount: 0 };
     if (sql.includes('INSERT INTO app_users')) {
-      roles.set(String(values[0]), { email: String(values[1]), role: String(values[2]), active: true });
+      roles.set(String(values[0]), { email: String(values[1]), role: String(values[2] ?? (sql.includes("'recorder'") ? 'recorder' : 'manager')), active: true });
       return { rows: [], rowCount: 1 };
     }
     if (sql.includes('SELECT role FROM app_users')) {
