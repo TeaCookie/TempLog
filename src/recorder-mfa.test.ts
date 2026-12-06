@@ -27,10 +27,10 @@ test('recorder enrollment requires email verification before sending the SMS fac
   assert.equal(await enrollment.begin('custom-token', '+14155550123'), 'email-verification-required');
   assert.deepEqual(fake.calls, ['custom-token:custom-token', 'check-email', 'send-email-verification']);
 
-  await assert.rejects(enrollment.sendSms('+14155550123'), /Verify the recorder email address/);
+  await assert.rejects(enrollment.sendSms('+14155550123'), /A new verification email has been sent/);
   fake.verifyEmail();
   assert.equal(await enrollment.sendSms('+14155550123'), 'sms-sent');
-  assert.deepEqual(fake.calls.slice(-3), ['check-email', 'check-email', 'send-sms:+14155550123']);
+  assert.deepEqual(fake.calls.slice(-4), ['check-email', 'send-email-verification', 'check-email', 'send-sms:+14155550123']);
 });
 
 test('recorder enrollment only completes after the SMS code is enrolled', async () => {
