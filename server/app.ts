@@ -78,6 +78,7 @@ export function createApp(auth: AuthService, database: pg.Pool = pool) {
   const requireAuthenticatedUser = requireUser(auth, database);
   const requireManagerUser = requireManager(auth, database);
   app.use(express.json());
+  app.use(ensureRoleSchema(database));
   app.use('/api/push', createPushRouter(database));
   app.use('/api/readings', createReadingsRouter(database, requireManagerUser, requireRole(auth, database, 'recorder')));
   app.post('/api/auth/login', async (request, response) => {

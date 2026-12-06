@@ -50,6 +50,10 @@ async function login(email: string, password: string): Promise<string> {
 }
 const get = (path: string, token?: string) => fetch(`${baseUrl}${path}`, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
 
+test('invalid fake-provider credentials are rejected', async () => {
+  const response = await fetch(`${baseUrl}/api/auth/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'manager@example.test', password: 'wrong' }) });
+  assert.equal(response.status, 401);
+});
 test('role returned by /me is resolved from PostgreSQL, not the browser', async () => {
   const token = await login('recorder@example.test', 'recorder-password');
   const response = await get('/api/auth/me', token);
