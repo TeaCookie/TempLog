@@ -2,6 +2,7 @@ import { deleteApp, getApp, getApps, initializeApp } from 'firebase/app';
 import { createRecorderMfaEnrollment, type RecorderMfaStep } from './recorder-mfa.js';
 import {
   getAuth,
+  inMemoryPersistence,
   getMultiFactorResolver,
   multiFactor,
   reload,
@@ -10,6 +11,7 @@ import {
   PhoneMultiFactorGenerator,
   RecaptchaVerifier,
   sendEmailVerification,
+  setPersistence,
   signInWithCustomToken,
   signInWithEmailAndPassword,
   signOut,
@@ -123,6 +125,7 @@ const recorderMfaEnrollment = createRecorderMfaEnrollment({
     const app = initializeApp(firebaseAuth().app.options, 'templog-recorder-enrollment');
     const auth = getAuth(app);
     try {
+      await setPersistence(auth, inMemoryPersistence);
       const credential = await signInWithCustomToken(auth, customToken);
       const user = credential.user;
       return {
