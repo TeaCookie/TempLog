@@ -119,7 +119,7 @@ export function createApp(auth: AuthService, database: pg.Pool = pool) {
     }
   });
   app.post('/api/recorders/:uid/disable', requireManagerUser, async (request, response) => {
-    const uid = request.params.uid;
+    const uid = Array.isArray(request.params.uid) ? request.params.uid[0] : request.params.uid;
     try {
       const result = await database.query(`UPDATE app_users SET active=FALSE, updated_at=NOW()
         WHERE firebase_uid=$1 AND role='recorder' AND active=TRUE RETURNING firebase_uid`, [uid]);
