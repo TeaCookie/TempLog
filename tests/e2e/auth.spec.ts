@@ -7,8 +7,8 @@ test('a recorder cannot open the dashboard or fetch sessions', async ({ page, re
   await page.getByRole('button', { name: 'Sign in' }).click();
 
   await expect(page.getByText('Signed in as recorder@example.test (recorder)')).toBeVisible();
-  await expect(page.getByText('Your recorder account cannot open the admin dashboard.')).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Admin dashboard' })).toHaveCount(0);
+  await expect(page.getByText('Your recorder account cannot open the manager dashboard.')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Manager dashboard' })).toHaveCount(0);
 
   const login = await request.post('/api/auth/login', {
     data: { email: 'recorder@example.test', password: 'recorder-test-password' },

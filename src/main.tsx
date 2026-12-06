@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import './style.css';
 import { PushProof } from './push/PushProof';
 import { AdminReadings } from './readings/AdminReadings';
-import { getApiToken, observeUser, signIn, signOutUser, SmsSecondFactorRequired, type SignedInUser } from './auth';
+import { beginRecorderSmsEnrollment, completeRecorderSmsEnrollment, getApiToken, sendRecorderSmsEnrollment, observeUser, signIn, signOutUser, SmsSecondFactorRequired, type SignedInUser } from './auth';
 import { ReadingForm } from './readings/ReadingForm';
 
 function App() {
@@ -22,6 +22,9 @@ function App() {
   const [recorderPassword, setRecorderPassword] = React.useState('');
   const [recorderPhone, setRecorderPhone] = React.useState('');
   const [recorderStatus, setRecorderStatus] = React.useState('');
+  const [recorderEnrollmentPending, setRecorderEnrollmentPending] = React.useState(false);
+  const [recorderEnrollmentStep, setRecorderEnrollmentStep] = React.useState<'email' | 'sms' | null>(null);
+  const [recorderEnrollmentCode, setRecorderEnrollmentCode] = React.useState('');
 
   React.useEffect(() => {
     const stopObserving = observeUser((signedInUser) => {
@@ -47,7 +50,7 @@ function App() {
   }, []);
 
   React.useEffect(() => {
-    if (user?.role !== 'admin') {
+    if (user?.role !== 'manager') {
       setSessionStatus('');
       return;
     }
@@ -98,11 +101,16 @@ function App() {
     await signOutUser();
     setUser(null);
     setSessionStatus('');
+    setRecorderEnrollmentPending(false);
+    setRecorderEnrollmentStep(null);
+    setRecorderEnrollmentCode('');
+    setRecorderStatus('');
   }
 
   async function submitCreateRecorder(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setRecorderStatus('');
+    let recorderCreated = false;
     try {
       const token = await getApiToken();
       if (!token) throw new Error('Your sign-in has expired');
@@ -111,14 +119,61 @@ function App() {
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: recorderEmail, password: recorderPassword, phoneNumber: recorderPhone }),
       });
-      const result = await response.json() as { error?: string; user?: { email: string } };
+      const result = await response.json() as {
+        error?: string;
+        user?: { email: string; uid: string };
+        enrollmentToken?: string;
+      };
       if (!response.ok) throw new Error(result.error ?? 'Could not create recorder account');
+      recorderCreated = true;
+      if (result.enrollmentToken) {
+        setRecorderEnrollmentPending(true);
+        setRecorderEnrollmentStep('email');
+        const step = await beginRecorderSmsEnrollment(result.enrollmentToken, recorderPhone);
+        setRecorderEnrollmentStep(step === 'email-verification-required' ? 'email' : 'sms');
+        setRecorderStatus(step === 'email-verification-required'
+          ? `Verify the email sent to ${recorderEmail}, then return here and continue SMS setup.`
+          : `SMS verification code sent to ${recorderPhone}. Verify it to finish setting up this recorder.`);
+        return;
+      }
       setRecorderStatus(`Recorder account created for ${result.user?.email ?? recorderEmail}`);
       setRecorderEmail('');
       setRecorderPassword('');
       setRecorderPhone('');
     } catch (error) {
-      setRecorderStatus(error instanceof Error ? error.message : 'Could not create recorder account');
+      const message = error instanceof Error ? error.message : 'Could not create recorder account';
+      setRecorderStatus(recorderCreated
+        ? `Recorder account setup is incomplete: ${message}. SMS MFA must be enrolled before this account can sign in.`
+        : message);
+    }
+  }
+
+  async function submitContinueRecorderEnrollment(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setRecorderStatus('');
+    try {
+      await sendRecorderSmsEnrollment(recorderPhone);
+      setRecorderEnrollmentStep('sms');
+      setRecorderStatus(`SMS verification code sent to ${recorderPhone}. Verify it to finish setting up this recorder.`);
+    } catch (error) {
+      setRecorderStatus(error instanceof Error ? error.message : 'Email verification is still required before SMS enrollment can continue.');
+    }
+  }
+
+  async function submitVerifyRecorderEnrollment(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setRecorderStatus('');
+    try {
+      await completeRecorderSmsEnrollment(recorderEnrollmentCode);
+      setRecorderStatus(`Recorder account created and SMS MFA enrolled for ${recorderEmail}`);
+      setRecorderEmail('');
+      setRecorderPassword('');
+      setRecorderPhone('');
+      setRecorderEnrollmentCode('');
+      setRecorderEnrollmentPending(false);
+      setRecorderEnrollmentStep(null);
+    } catch (error) {
+      setRecorderStatus(error instanceof Error ? error.message : 'SMS enrollment could not be completed. The recorder account is not ready to sign in.');
     }
   }
 
@@ -130,26 +185,41 @@ function App() {
       {!authReady ? <p>Checking sign-in…</p> : user ? (
         <section aria-label="Signed-in account">
           <p>Signed in as {user.email} ({user.role})</p>
-          {user.role === 'admin' ? (
-            <section aria-label="Admin dashboard">
+          {user.role === 'manager' ? (
+            <section aria-label="Manager dashboard">
               <h2>Admin dashboard</h2>
               <output aria-live="polite">{sessionStatus || 'Loading sessions…'}</output>
-              <form aria-label="Create recorder account" onSubmit={(event) => void submitCreateRecorder(event)}>
+              <form aria-label="Create recorder account" onSubmit={(event) => void (
+                !recorderEnrollmentPending ? submitCreateRecorder(event)
+                  : recorderEnrollmentStep === 'email' ? submitContinueRecorderEnrollment(event)
+                  : submitVerifyRecorderEnrollment(event)
+              )}>
                 <h3>Create recorder account</h3>
-                <label>
-                  Email
-                  <input autoComplete="email" type="email" value={recorderEmail} onChange={(event) => setRecorderEmail(event.target.value)} required />
-                </label>
-                <label>
-                  Temporary password
-                  <input autoComplete="new-password" type="password" minLength={6} value={recorderPassword} onChange={(event) => setRecorderPassword(event.target.value)} required />
-                </label>
-                <label>
-                  Phone number (E.164)
-                  <input autoComplete="tel" type="tel" placeholder="+14155550123" value={recorderPhone} onChange={(event) => setRecorderPhone(event.target.value)} required />
-                </label>
+                {!recorderEnrollmentPending ? (
+                  <>
+                    <label>
+                      Email
+                      <input autoComplete="email" type="email" value={recorderEmail} onChange={(event) => setRecorderEmail(event.target.value)} required />
+                    </label>
+                    <label>
+                      Temporary password
+                      <input autoComplete="new-password" type="password" minLength={6} value={recorderPassword} onChange={(event) => setRecorderPassword(event.target.value)} required />
+                    </label>
+                    <label>
+                      Phone number (E.164)
+                      <input autoComplete="tel" type="tel" placeholder="+14155550123" value={recorderPhone} onChange={(event) => setRecorderPhone(event.target.value)} required />
+                    </label>
+                  </>
+                ) : recorderEnrollmentStep === 'email' ? (
+                  <p>Firebase requires a verified email before SMS MFA enrollment. Open the verification email sent to {recorderEmail}, then return and continue.</p>
+                ) : (
+                  <label>
+                    SMS verification code sent to {recorderPhone}
+                    <input autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]*" value={recorderEnrollmentCode} onChange={(event) => setRecorderEnrollmentCode(event.target.value)} required />
+                  </label>
+                )}
                 {recorderStatus && <p role="status">{recorderStatus}</p>}
-                <button type="submit">Create recorder</button>
+                <button id="recorder-mfa-recaptcha" type="submit">{!recorderEnrollmentPending ? 'Create recorder' : recorderEnrollmentStep === 'email' ? "I've verified email, continue" : 'Verify SMS and finish setup'}</button>
               </form>
               <section className="empty-state" aria-label="Temperature log">
                 <h3>No readings yet</h3>
@@ -162,7 +232,7 @@ function App() {
             </section>
           ) : (
             <>
-              <p>Your recorder account cannot open the admin dashboard.</p>
+              <p>Your recorder account cannot open the manager dashboard.</p>
               <ReadingForm />
             </>
           )}

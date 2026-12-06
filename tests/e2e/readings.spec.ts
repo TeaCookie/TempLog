@@ -10,8 +10,8 @@ test('the 50-row recorder saves encrypted cell metadata and decrypts it only in 
   const savedIds: string[] = [];
   try {
     await page.goto('/');
-    await page.getByLabel('Email').fill('admin@example.test');
-    await page.getByLabel('Password').fill('admin-test-password');
+    await page.getByLabel('Email').fill('recorder@example.test');
+    await page.getByLabel('Password').fill('recorder-test-password');
     await page.getByRole('button', { name: 'Sign in' }).click();
 
     const table = page.getByRole('table', { name: '50 numbered temperature rows' });
@@ -58,6 +58,11 @@ test('the 50-row recorder saves encrypted cell metadata and decrypts it only in 
       expect(stored.rows[0].ciphertext).toMatch(/^[A-Za-z0-9_-]+$/);
       expect(stored.rows[0].uploaded_at).toBeInstanceOf(Date);
     }
+
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await page.getByLabel('Email').fill('manager@example.test');
+    await page.getByLabel('Password').fill('manager-test-password');
+    await page.getByRole('button', { name: 'Sign in' }).click();
 
     const privateKey = process.env.TEST_ADMIN_PRIVATE_KEY;
     if (!privateKey) throw new Error('The browser test admin key was not generated');
