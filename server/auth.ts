@@ -15,7 +15,7 @@ export type AuthUser = {
 export type AuthService = {
   readonly provider: 'fake' | 'firebase';
   signIn?(email: string, password: string): Promise<{ token: string; user: AuthUser }>;
-  createRecorder?(email: string, password: string, phoneNumber: string): Promise<AuthUser>;
+  createRecorder?(email: string, password: string, phoneNumber: string): Promise<{ user: AuthUser; enrollmentToken?: string }>;
   verify(token: string): Promise<AuthUser | null>;
 };
 
@@ -66,7 +66,7 @@ export function createFakeAuthService(options: {
       }
       const account = { email: normalizedEmail, password, phoneNumber, role: 'recorder' as const };
       accounts.push(account);
-      return { uid: normalizedEmail, email: normalizedEmail, role: account.role };
+      return { user: { uid: normalizedEmail, email: normalizedEmail, role: account.role } };
     },
     async verify(token) {
       const session = sessions.get(token);
@@ -80,28 +80,43 @@ export function createFakeAuthService(options: {
   };
 }
 
+export type FirebaseAdminAuth = Pick<ReturnType<typeof getAuth>, 'createUser' | 'createCustomToken' | 'deleteUser' | 'verifyIdToken'>;
+
 export function createFirebaseAuthService(options: {
   projectId?: string;
   clientEmail?: string;
   privateKey?: string;
   adminUid?: string;
+  adminAuth?: FirebaseAdminAuth;
 }): AuthService {
   const { projectId, clientEmail, privateKey, adminUid } = options;
-  if (!projectId || !clientEmail || !privateKey) {
-    throw new Error('Firebase Auth requires FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY');
+  let adminAuth = options.adminAuth;
+  if (!adminAuth) {
+    if (!projectId || !clientEmail || !privateKey) {
+      throw new Error('Firebase Auth requires FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY');
+    }
+    const app = getApps()[0] ?? initializeApp({
+      credential: cert({ projectId, clientEmail, privateKey: privateKey.replace(/\\n/g, '\n') }),
+      projectId,
+    });
+    adminAuth = getAuth(app);
   }
-
-  const app = getApps()[0] ?? initializeApp({
-    credential: cert({ projectId, clientEmail, privateKey: privateKey.replace(/\\n/g, '\n') }),
-    projectId,
-  });
 
   return {
     provider: 'firebase',
     async createRecorder(email, password, phoneNumber) {
       try {
-        const user = await getAuth(app).createUser({ email: email.trim().toLowerCase(), password, phoneNumber });
-        return { uid: user.uid, email: user.email!, role: 'recorder' };
+        const user = await adminAuth!.createUser({ email: email.trim().toLowerCase(), password, phoneNumber });
+        try {
+          const enrollmentToken = await adminAuth!.createCustomToken(user.uid);
+          return {
+            user: { uid: user.uid, email: user.email!, role: 'recorder' },
+            enrollmentToken,
+          };
+        } catch (error) {
+          await adminAuth!.deleteUser(user.uid).catch(() => undefined);
+          throw error;
+        }
       } catch (error) {
         if ((error as { code?: string })?.code === 'auth/email-already-exists' ||
             (error as { code?: string })?.code === 'auth/phone-number-already-exists') throw new RecorderAccountError('already-exists');
@@ -113,7 +128,7 @@ export function createFirebaseAuthService(options: {
     },
     async verify(token) {
       try {
-        const decoded = await getAuth(app).verifyIdToken(token);
+        const decoded = await adminAuth!.verifyIdToken(token);
         if (
           !decoded.email ||
           !isValidDailySmsSession(decoded.auth_time, decoded.firebase?.sign_in_second_factor)
