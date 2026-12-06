@@ -9,7 +9,7 @@ const ROW_COUNT = 50;
 const FIELDS: ReadingField[] = ['temp', 'product'];
 
 function pemToBytes(pem: string): Uint8Array<ArrayBuffer> {
-  const base64 = pem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s/g, '');
+  const base64 = pem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\\s/g, '');
   const binary = atob(base64);
   return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
@@ -17,7 +17,7 @@ function pemToBytes(pem: string): Uint8Array<ArrayBuffer> {
 function toBase64Url(bytes: Uint8Array): string {
   let binary = '';
   for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return btoa(binary).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
 }
 
 async function encryptReading(value: number, cell: FocusedCell): Promise<string> {
@@ -37,7 +37,7 @@ async function encryptReading(value: number, cell: FocusedCell): Promise<string>
   return toBase64Url(new Uint8Array(ciphertext));
 }
 
-function fieldIndex(field: ReadingField) {
+function fieldIndex(field: ReadingField): number {
   return FIELDS.indexOf(field);
 }
 
@@ -57,8 +57,11 @@ export function ReadingForm() {
   const [saving, setSaving] = React.useState(false);
 
   function focusCell(next: FocusedCell) {
+    const recorded = cells[next.row][next.field];
     setFocused(next);
-    setValue(cells[next.row][next.field] ? String(Math.abs(cells[next.row][next.field]!.value)) : '');
+    setValue(recorded ? String(Math.abs(recorded.value)) : '');
+    if (recorded) setNegative(recorded.value < 0);
+    setStatus('');
   }
 
   function moveFocus(rowDelta: number, fieldDelta: number) {
@@ -67,6 +70,7 @@ export function ReadingForm() {
   }
 
   function handleKeyDown(event: React.KeyboardEvent<HTMLElement>) {
+    if (saving) return;
     const moves: Record<string, [number, number]> = {
       ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1],
     };
@@ -78,11 +82,12 @@ export function ReadingForm() {
   }
 
   function enterDigit(digit: string) {
-    setValue((current) => `${current}${digit}`);
+    setValue((current) => digit === '.' && current.includes('.') ? current : `${current}${digit}`);
     setStatus('');
   }
 
   async function saveReading() {
+    const cell = focused;
     const entered = value.trim();
     const reading = Number(entered) * (negative ? -1 : 1);
     if (!entered || !Number.isFinite(reading)) {
@@ -93,7 +98,7 @@ export function ReadingForm() {
     setSaving(true);
     setStatus('');
     try {
-      const ciphertext = await encryptReading(reading, focused);
+      const ciphertext = await encryptReading(reading, cell);
       const response = await fetch('/api/readings', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -102,11 +107,11 @@ export function ReadingForm() {
       const result: { id?: string; error?: string } = await response.json();
       if (!response.ok || !result.id) throw new Error(result.error ?? 'Could not save reading');
 
-      setCells((current) => current.map((row, index) => index === focused.row
-        ? { ...row, [focused.field]: { value: reading, readingId: result.id! } }
+      setCells((current) => current.map((row, index) => index === cell.row
+        ? { ...row, [cell.field]: { value: reading, readingId: result.id! } }
         : row));
       setValue('');
-      const index = focused.row * FIELDS.length + fieldIndex(focused.field);
+      const index = cell.row * FIELDS.length + fieldIndex(cell.field);
       if (index < ROW_COUNT * FIELDS.length - 1) {
         setFocused(cellAt(index + 1));
         setStatus('Reading saved. Next cell selected.');
@@ -139,6 +144,7 @@ export function ReadingForm() {
                     <td key={field}>
                       <button
                         type="button"
+                        disabled={saving}
                         className={`recorder-cell${selected ? ' is-focused' : ''}`}
                         aria-label={`Row ${rowIndex + 1} ${field === 'temp' ? 'temperature' : 'product'}${recorded ? `: ${recorded.value} degrees` : ': empty'}`}
                         aria-pressed={selected}
@@ -158,24 +164,24 @@ export function ReadingForm() {
       <div className="recorder-controls" aria-label="Reading controls">
         <p className="focused-cell">Row {focused.row + 1} · {focused.field === 'temp' ? 'Temp' : 'Product'}</p>
         <output className="numpad-display" aria-label="Temperature entry">{value || '0.0'}</output>
-        <button type="button" className="sign-toggle" aria-pressed={negative} onClick={() => setNegative((current) => !current)}>
+        <button type="button" className="sign-toggle" disabled={saving} aria-pressed={negative} onClick={() => setNegative((current) => !current)}>
           Negative: {negative ? 'On' : 'Off'}
         </button>
         <div className="numpad" aria-label="Number pad">
           {['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', '⌫'].map((key) => (
-            <button key={key} type="button" aria-label={key === '⌫' ? 'Backspace' : key}
+            <button key={key} type="button" disabled={saving} aria-label={key === '⌫' ? 'Backspace' : key}
               onClick={() => key === '⌫' ? setValue((current) => current.slice(0, -1)) : enterDigit(key)}>
               {key}
             </button>
           ))}
         </div>
         <div className="recorder-actions">
-          <button type="button" onClick={() => moveFocus(0, -1)} aria-label="Previous cell">←</button>
-          <button type="button" onClick={() => moveFocus(-1, 0)} aria-label="Previous row">↑</button>
-          <button type="button" onClick={() => moveFocus(1, 0)} aria-label="Next row">↓</button>
-          <button type="button" onClick={() => moveFocus(0, 1)} aria-label="Next cell">→</button>
-          <button type="button" onClick={() => setValue('')}>Clear</button>
-          <button type="button" disabled={saving} onClick={saveReading}>{saving ? 'Saving…' : 'Save & next'}</button>
+          <button type="button" disabled={saving} onClick={() => moveFocus(0, -1)} aria-label="Previous cell">←</button>
+          <button type="button" disabled={saving} onClick={() => moveFocus(-1, 0)} aria-label="Previous row">↑</button>
+          <button type="button" disabled={saving} onClick={() => moveFocus(1, 0)} aria-label="Next row">↓</button>
+          <button type="button" disabled={saving} onClick={() => moveFocus(0, 1)} aria-label="Next cell">→</button>
+          <button type="button" disabled={saving} onClick={() => setValue('')}>Clear</button>
+          <button type="button" disabled={saving} onClick={() => void saveReading()}>{saving ? 'Saving…' : 'Save & next'}</button>
         </div>
         <p role="status">{status}</p>
       </div>
