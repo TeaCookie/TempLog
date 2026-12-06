@@ -105,7 +105,7 @@ export function createApp(auth: AuthService, database = pool) {
     }
     try {
       const result = await auth.createRecorder(body.email, body.password, body.phoneNumber.trim());
-      response.status(201).json(result);
+      response.set('Cache-Control', 'no-store').status(201).json(result);
     } catch (error) {
       if ((error as { reason?: string })?.reason === 'already-exists') {
         response.status(409).json({ error: 'An account already uses that email or phone number' });
