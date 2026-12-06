@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { getApps, initializeApp, cert } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
+import { dailySmsSessionExpiresAt, isValidDailySmsSession, SESSION_LIFETIME_MS } from './session-policy.js';
 
 export type UserRole = 'admin' | 'recorder';
 
@@ -8,6 +9,7 @@ export type AuthUser = {
   uid: string;
   email: string;
   role: UserRole;
+  sessionExpiresAt: number;
 };
 
 export type AuthService = {
@@ -21,9 +23,6 @@ type FakeAccount = {
   password: string;
   role: UserRole;
 };
-
-const SESSION_LIFETIME_MS = 16 * 60 * 60 * 1000;
-const FIREBASE_SESSION_LIFETIME_SECONDS = 16 * 60 * 60;
 
 function equalSecret(expected: string, provided: string): boolean {
   const expectedBytes = Buffer.from(expected);
@@ -45,9 +44,12 @@ export function createFakeAuthService(options: {
         candidate.email.toLowerCase() === email.trim().toLowerCase() && equalSecret(candidate.password, password));
       if (!account) throw new Error('Invalid email or password');
 
-      const user = { uid: account.email.toLowerCase(), email: account.email, role: account.role };
+      // The fake provider represents a completed local sign-in, including its mocked second factor.
+      const signedInAt = now();
+      const expiresAt = Math.min(signedInAt + SESSION_LIFETIME_MS, dailySmsSessionExpiresAt(signedInAt / 1000));
+      const user = { uid: account.email.toLowerCase(), email: account.email, role: account.role, sessionExpiresAt: expiresAt };
       const token = randomBytes(32).toString('base64url');
-      sessions.set(token, { user, expiresAt: now() + SESSION_LIFETIME_MS });
+      sessions.set(token, { user, expiresAt });
       return { token, user };
     },
     async verify(token) {
@@ -83,11 +85,15 @@ export function createFirebaseAuthService(options: {
     async verify(token) {
       try {
         const decoded = await getAuth(app).verifyIdToken(token);
-        if (!decoded.email || Date.now() / 1000 - decoded.auth_time > FIREBASE_SESSION_LIFETIME_SECONDS) return null;
+        if (
+          !decoded.email ||
+          !isValidDailySmsSession(decoded.auth_time, decoded.firebase?.sign_in_second_factor)
+        ) return null;
         return {
           uid: decoded.uid,
           email: decoded.email,
           role: adminUid && decoded.uid === adminUid ? 'admin' : 'recorder',
+          sessionExpiresAt: dailySmsSessionExpiresAt(decoded.auth_time),
         };
       } catch {
         return null;

@@ -80,3 +80,18 @@ test('fake sign-in expires after 16 hours', async () => {
   now += 16 * 60 * 60 * 1000 + 1;
   assert.equal(await localAuth.verify(token), null);
 });
+
+test('fake sign-in expires at UTC midnight when its mocked second factor is from the prior day', async () => {
+  let now = Date.parse('2026-12-05T23:55:00Z');
+  const localAuth = createFakeAuthService({
+    accounts: [{ email: 'recorder@example.test', password: 'password', role: 'recorder' }],
+    now: () => now,
+  });
+  const { token, user } = await localAuth.signIn!('recorder@example.test', 'password');
+  assert.equal(user.sessionExpiresAt, Date.parse('2026-12-06T00:00:00Z'));
+  assert.ok(await localAuth.verify(token));
+
+  now = Date.parse('2026-12-06T00:01:00Z');
+  assert.equal(await localAuth.verify(token), null);
+});
+
