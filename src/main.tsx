@@ -106,6 +106,7 @@ function App() {
   async function submitCreateRecorder(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setRecorderStatus('');
+    let recorderCreated = false;
     try {
       const token = await getApiToken();
       if (!token) throw new Error('Your sign-in has expired');
@@ -120,6 +121,7 @@ function App() {
         enrollmentToken?: string;
       };
       if (!response.ok) throw new Error(result.error ?? 'Could not create recorder account');
+      recorderCreated = true;
       if (result.enrollmentToken) {
         setRecorderEnrollmentPending(true);
         setRecorderEnrollmentStep('email');
@@ -135,9 +137,10 @@ function App() {
       setRecorderPassword('');
       setRecorderPhone('');
     } catch (error) {
-      setRecorderStatus(error instanceof Error
-        ? `Recorder account setup is incomplete: ${error.message}. SMS MFA must be enrolled before this account can sign in.`
-        : 'Recorder account setup is incomplete. SMS MFA must be enrolled before this account can sign in.');
+      const message = error instanceof Error ? error.message : 'Could not create recorder account';
+      setRecorderStatus(recorderCreated
+        ? `Recorder account setup is incomplete: ${message}. SMS MFA must be enrolled before this account can sign in.`
+        : message);
     }
   }
 
