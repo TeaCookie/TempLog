@@ -40,7 +40,8 @@ export function createRecorderMfaEnrollment(adapter: RecorderMfaAdapter) {
         await session.sendEmailVerification();
         return 'email-verification-required';
       }
-      return sendSms(phoneNumber);
+      verificationId = await session.sendSmsCode(phoneNumber);
+      return 'sms-sent';
     },
     sendSms,
     async complete(code: string): Promise<void> {
