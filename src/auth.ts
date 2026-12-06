@@ -1,4 +1,5 @@
 import { deleteApp, getApp, getApps, initializeApp } from 'firebase/app';
+import { createRecorderMfaEnrollment, type RecorderMfaStep } from './recorder-mfa.js';
 import {
   getAuth,
   getMultiFactorResolver,
@@ -28,7 +29,6 @@ let pendingSmsSignIn: {
   verificationId: string;
 } | undefined;
 
-import { createRecorderMfaEnrollment, type RecorderMfaStep } from './recorder-mfa.js';
 
 const useFakeProvider = import.meta.env.VITE_AUTH_PROVIDER !== 'firebase';
 const fakeTokenKey = 'templog.fake-auth-token';
