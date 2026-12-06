@@ -68,7 +68,7 @@ export function createApp(auth: AuthService, database = pool) {
 
   app.use(express.json());
   app.use('/api/push', createPushRouter(database));
-  app.use('/api/readings', createReadingsRouter(database));
+  app.use('/api/readings', createReadingsRouter(database, requireAdmin(auth)));
 
   app.post('/api/auth/login', async (request, response) => {
     if (!auth.signIn) {
@@ -104,8 +104,8 @@ export function createApp(auth: AuthService, database = pool) {
       return;
     }
     try {
-      const user = await auth.createRecorder(body.email, body.password, body.phoneNumber.trim());
-      response.status(201).json({ user });
+      const result = await auth.createRecorder(body.email, body.password, body.phoneNumber.trim());
+      response.set('Cache-Control', 'no-store').status(201).json(result);
     } catch (error) {
       if ((error as { reason?: string })?.reason === 'already-exists') {
         response.status(409).json({ error: 'An account already uses that email or phone number' });

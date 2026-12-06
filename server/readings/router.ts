@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import type { Pool } from 'pg';
+import type { RequestHandler } from 'express';
 
-export function createReadingsRouter(pool: Pool): Router {
+export function createReadingsRouter(pool: Pool, requireAdmin: RequestHandler): Router {
   const router = Router();
   let schemaReady: Promise<unknown> | undefined;
 
-  router.use(async (_request, response, next) => {
+  const ensureSchema: RequestHandler = async (_request, response, next) => {
     schemaReady ??= pool.query(`
       CREATE TABLE IF NOT EXISTS readings (
         id UUID PRIMARY KEY,
@@ -21,9 +22,9 @@ export function createReadingsRouter(pool: Pool): Router {
       schemaReady = undefined;
       response.status(503).json({ error: 'Reading storage is unavailable' });
     }
-  });
+  };
 
-  router.post('/', async (request, response) => {
+  router.post('/', ensureSchema, async (request, response) => {
     const ciphertext = (request.body as { ciphertext?: unknown } | undefined)?.ciphertext;
     if (typeof ciphertext !== 'string' || ciphertext.length < 100 || ciphertext.length > 4096 ||
       !/^[A-Za-z0-9_-]+$/.test(ciphertext)) {
@@ -40,7 +41,7 @@ export function createReadingsRouter(pool: Pool): Router {
     }
   });
 
-  router.get('/', async (_request, response) => {
+  router.get('/', requireAdmin, ensureSchema, async (_request, response) => {
     try {
       const result = await pool.query<{ id: string; ciphertext: string }>(
         'SELECT id, ciphertext FROM readings ORDER BY uploaded_at DESC, id DESC',

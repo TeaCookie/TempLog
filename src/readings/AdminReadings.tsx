@@ -1,4 +1,5 @@
 import React from 'react';
+import { getApiToken } from '../auth';
 
 type EncryptedReading = { id: string; ciphertext: string };
 type DecryptedReading = { id: string; value: number; recordedAt: string; row?: number; field?: 'temp' | 'product' };
@@ -53,7 +54,11 @@ export function AdminReadings() {
     setStatus('');
     setReadings([]);
     try {
-      const response = await fetch('/api/readings');
+      const token = await getApiToken();
+      if (!token) throw new Error('Your sign-in has expired.');
+      const response = await fetch('/api/readings', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
       const result: { readings?: EncryptedReading[]; error?: string } = await response.json();
       if (!response.ok || !Array.isArray(result.readings)) {
         throw new Error(result.error ?? 'Could not load stored readings.');
