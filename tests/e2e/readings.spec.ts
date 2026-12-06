@@ -19,8 +19,8 @@ test('the 50-row recorder saves encrypted cell metadata and decrypts it only in 
     await expect(page.getByText('Row 1 · Temp')).toBeVisible();
 
     await page.getByRole('button', { name: '1', exact: true }).click();
-    await page.getByRole('button', { name: '.', exact: true }).click();
     await page.getByRole('button', { name: '6', exact: true }).click();
+    await page.getByRole('button', { name: '.', exact: true }).click();
     await page.getByRole('button', { name: '4', exact: true }).click();
 
     const firstSave = page.waitForResponse((response) =>
@@ -68,7 +68,6 @@ test('the 50-row recorder saves encrypted cell metadata and decrypts it only in 
     const fetchRequest = await fetchReadings;
     expect(fetchRequest.postData()).toBeNull();
     await expect(page.locator('.admin-readings p[role="status"]')).toHaveText('2 readings loaded.');
-    // The API returns newest first.
     await expect(page.getByTestId('decrypted-location').nth(0)).toHaveText('Row 3 · Product: ');
     await expect(page.getByTestId('decrypted-value').nth(0)).toHaveText('2 °C');
     await expect(page.getByTestId('decrypted-location').nth(1)).toHaveText('Row 1 · Temp: ');
