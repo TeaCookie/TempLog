@@ -31,11 +31,11 @@ export function createReadingsRouter(
   const router = Router();
   let schemaReady: Promise<unknown> | undefined;
   const ensureSchema: RequestHandler = async (_request, response, next) => {
-    schemaReady ??= Promise.all([
-      pool.query(`CREATE TABLE IF NOT EXISTS readings (
+    schemaReady ??= (async () => {
+      await pool.query(`CREATE TABLE IF NOT EXISTS readings (
         id UUID PRIMARY KEY, ciphertext TEXT NOT NULL, uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )`),
-      pool.query(`CREATE TABLE IF NOT EXISTS admin_key_vault (
+      )`);
+      await pool.query(`CREATE TABLE IF NOT EXISTS admin_key_vault (
         id SMALLINT PRIMARY KEY CHECK (id = 1),
         public_key_pem TEXT NOT NULL,
         encrypted_private_key TEXT NOT NULL,
@@ -47,12 +47,12 @@ export function createReadingsRouter(
         recovery_iv TEXT,
         recovery_kdf_iterations INTEGER,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )`),
-      pool.query('ALTER TABLE admin_key_vault ADD COLUMN IF NOT EXISTS recovery_encrypted_private_key TEXT'),
-      pool.query('ALTER TABLE admin_key_vault ADD COLUMN IF NOT EXISTS recovery_salt TEXT'),
-      pool.query('ALTER TABLE admin_key_vault ADD COLUMN IF NOT EXISTS recovery_iv TEXT'),
-      pool.query('ALTER TABLE admin_key_vault ADD COLUMN IF NOT EXISTS recovery_kdf_iterations INTEGER'),
-    ]);
+      )`);
+      await pool.query('ALTER TABLE admin_key_vault ADD COLUMN IF NOT EXISTS recovery_encrypted_private_key TEXT');
+      await pool.query('ALTER TABLE admin_key_vault ADD COLUMN IF NOT EXISTS recovery_salt TEXT');
+      await pool.query('ALTER TABLE admin_key_vault ADD COLUMN IF NOT EXISTS recovery_iv TEXT');
+      await pool.query('ALTER TABLE admin_key_vault ADD COLUMN IF NOT EXISTS recovery_kdf_iterations INTEGER');
+    })();
     try { await schemaReady; next(); }
     catch { schemaReady = undefined; response.status(503).json({ error: 'Reading storage is unavailable' }); }
   };
