@@ -8,7 +8,7 @@ export type AuthUser = { uid: string; email: string; role?: UserRole; sessionExp
 export type AuthService = {
   readonly provider: 'fake' | 'firebase';
   signIn?(email: string, password: string): Promise<{ token: string; user: AuthUser }>;
-  createRecorder?(email: string, password: string, phoneNumber: string): Promise<{ user: AuthUser; enrollmentToken?: string }>;
+  createRecorder?(email: string, password: string, phoneNumber: string): Promise<{ user: AuthUser }>;
   disableRecorder?(uid: string): Promise<void>;
   deleteRecorder?(uid: string): Promise<void>;
   verify(token: string): Promise<AuthUser | null>;
@@ -59,7 +59,7 @@ export function createFakeAuthService(options: { accounts: FakeAccount[]; now?: 
     },
   };
 }
-export type FirebaseAdminAuth = Pick<ReturnType<typeof getAuth>, 'createUser' | 'createCustomToken' | 'deleteUser' | 'updateUser' | 'verifyIdToken'>;
+export type FirebaseAdminAuth = Pick<ReturnType<typeof getAuth>, 'createUser' | 'deleteUser' | 'updateUser' | 'verifyIdToken'>;
 export function createFirebaseAuthService(options: { projectId?: string; clientEmail?: string; privateKey?: string; adminAuth?: FirebaseAdminAuth }): AuthService {
   let adminAuth = options.adminAuth;
   if (!adminAuth) {
@@ -73,10 +73,7 @@ export function createFirebaseAuthService(options: { projectId?: string; clientE
     async createRecorder(email, password, _phoneNumber) {
       try {
         const user = await adminAuth!.createUser({ email: email.trim().toLowerCase(), password });
-        try {
-          const enrollmentToken = await adminAuth!.createCustomToken(user.uid);
-          return { user: { uid: user.uid, email: user.email!, role: 'recorder' }, enrollmentToken };
-        } catch (error) { await adminAuth!.deleteUser(user.uid).catch(() => undefined); throw error; }
+        return { user: { uid: user.uid, email: user.email!, role: 'recorder' } };
       } catch (error) {
         const code = (error as { code?: string }).code;
         if (code === 'auth/email-already-exists' || code === 'auth/phone-number-already-exists') throw new RecorderAccountError('already-exists');
