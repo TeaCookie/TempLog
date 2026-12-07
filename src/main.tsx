@@ -2,7 +2,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import './style.css';
 import { PushProof } from './push/PushProof';
-import { AdminReadings } from './readings/AdminReadings';
+import { AdminKeySetup } from './readings/AdminKeySetup';
 import { beginRecorderSmsEnrollment, completeRecorderSmsEnrollment, getApiToken, sendRecorderSmsEnrollment, observeUser, signIn, signOutUser, SmsSecondFactorRequired, type SignedInUser } from './auth';
 import { ReadingForm } from './readings/ReadingForm';
 
@@ -296,7 +296,7 @@ function App() {
                 {currentTime && <time data-testid="api-time" dateTime={currentTime}>API time: {new Date(currentTime).toLocaleString()}</time>}
               </section>
               <ReadingForm />
-              <AdminReadings />
+              <AdminKeySetup />
               <PushProof />
             </section>
           ) : (
