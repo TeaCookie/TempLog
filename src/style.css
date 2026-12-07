@@ -335,3 +335,52 @@ output {
 .admin-key button:disabled {
   opacity: 0.55;
 }
+
+
+.recovery-key-value {
+  display: block;
+  padding: 1.25rem;
+  overflow-wrap: anywhere;
+  color: #172033;
+  background: #f1f4f6;
+  border: 1px solid #cbd5df;
+  border-radius: 0.35rem;
+  font-family: ui-monospace, monospace;
+  font-size: 1.15rem;
+  line-height: 1.6;
+  user-select: all;
+}
+
+.recovery-print button {
+  min-height: 2.75rem;
+  padding: 0.65rem 0.8rem;
+  color: #fff;
+  background: #153d4b;
+  border: 0;
+  border-radius: 0.35rem;
+  font: inherit;
+}
+
+@media print {
+  body * {
+    visibility: hidden !important;
+  }
+
+  .recovery-print,
+  .recovery-print * {
+    visibility: visible !important;
+  }
+
+  .recovery-print {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    margin: 0;
+    border: 0;
+    box-shadow: none;
+  }
+
+  .recovery-print button {
+    display: none !important;
+  }
+}
