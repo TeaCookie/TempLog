@@ -8,7 +8,7 @@ export type AuthUser = { uid: string; email: string; role?: UserRole; sessionExp
 export type AuthService = {
   readonly provider: 'fake' | 'firebase';
   signIn?(email: string, password: string): Promise<{ token: string; user: AuthUser }>;
-  createRecorder?(email: string, password: string, phoneNumber: string): Promise<{ user: AuthUser }>;
+  createRecorder?(email: string, password: string, phoneNumber: string): Promise<{ user: AuthUser; enrollmentRequired?: boolean }>;
   disableRecorder?(uid: string): Promise<void>;
   deleteRecorder?(uid: string): Promise<void>;
   verify(token: string): Promise<AuthUser | null>;
@@ -73,7 +73,7 @@ export function createFirebaseAuthService(options: { projectId?: string; clientE
     async createRecorder(email, password, _phoneNumber) {
       try {
         const user = await adminAuth!.createUser({ email: email.trim().toLowerCase(), password });
-        return { user: { uid: user.uid, email: user.email!, role: 'recorder' } };
+        return { user: { uid: user.uid, email: user.email!, role: 'recorder' }, enrollmentRequired: true };
       } catch (error) {
         const code = (error as { code?: string }).code;
         if (code === 'auth/email-already-exists' || code === 'auth/phone-number-already-exists') throw new RecorderAccountError('already-exists');
