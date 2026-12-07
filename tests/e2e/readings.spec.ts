@@ -15,7 +15,15 @@ test('the 50-row recorder saves encrypted cell metadata and decrypts it only in 
     await page.getByRole('button', { name: 'Sign in' }).click();
     await page.getByLabel('Create a separate admin key passphrase').fill('separate-admin-passphrase-123');
     await page.getByLabel('Confirm passphrase').fill('separate-admin-passphrase-123');
+    const saveAdminKey = page.waitForRequest((request) =>
+      request.url().endsWith('/api/readings/admin-key') && request.method() === 'PUT');
     await page.getByRole('button', { name: 'Create admin key' }).click();
+    const keyRequest = await saveAdminKey;
+    const keyRequestBody = keyRequest.postDataJSON() as Record<string, unknown>;
+    expect(keyRequestBody.publicKeyPem).toContain('BEGIN PUBLIC KEY');
+    expect(typeof keyRequestBody.encryptedPrivateKey).toBe('string');
+    expect(keyRequestBody.passphrase).toBeUndefined();
+    expect(JSON.stringify(keyRequestBody)).not.toContain('BEGIN PRIVATE KEY');
     await expect(page.getByRole('button', { name: 'Lock admin key' })).toBeVisible();
 
     const vault = await database.query<{ public_key_pem: string; encrypted_private_key: string }>(
