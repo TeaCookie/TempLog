@@ -18,14 +18,14 @@ function createSession() {
 test('recorder enrollment requires email verification before sending the SMS factor', async () => {
   const fake = createSession();
   const enrollment = createRecorderMfaEnrollment({
-    async signInWithCustomToken(token) {
-      fake.calls.push(`custom-token:${token}`);
+    async signInWithEmailAndPassword(email, password) {
+      fake.calls.push(`email-password:${email}:${password}`);
       return fake.session;
     },
   });
 
-  assert.equal(await enrollment.begin('custom-token', '+14155550123'), 'email-verification-required');
-  assert.deepEqual(fake.calls, ['custom-token:custom-token', 'check-email', 'send-email-verification']);
+  assert.equal(await enrollment.begin('recorder@example.test', 'password', '+14155550123'), 'email-verification-required');
+  assert.deepEqual(fake.calls, ['email-password:recorder@example.test:password', 'check-email', 'send-email-verification']);
 
   await assert.rejects(enrollment.sendSms('+14155550123'), /A new verification email has been sent/);
   fake.verifyEmail();
@@ -37,10 +37,10 @@ test('recorder enrollment only completes after the SMS code is enrolled', async 
   const fake = createSession();
   fake.verifyEmail();
   const enrollment = createRecorderMfaEnrollment({
-    async signInWithCustomToken() { return fake.session; },
+    async signInWithEmailAndPassword() { return fake.session; },
   });
 
-  assert.equal(await enrollment.begin('custom-token', '+14155550123'), 'sms-sent');
+  assert.equal(await enrollment.begin('recorder@example.test', 'password', '+14155550123'), 'sms-sent');
   await enrollment.complete('123456');
   assert.deepEqual(fake.calls, [
     'check-email',

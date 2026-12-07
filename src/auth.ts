@@ -12,7 +12,6 @@ import {
   RecaptchaVerifier,
   sendEmailVerification,
   setPersistence,
-  signInWithCustomToken,
   signInWithEmailAndPassword,
   signOut,
 } from 'firebase/auth';
@@ -121,12 +120,12 @@ export async function signIn(email: string, password: string, smsCode?: string):
 }
 
 const recorderMfaEnrollment = createRecorderMfaEnrollment({
-  async signInWithCustomToken(customToken) {
+  async signInWithEmailAndPassword(email, password) {
     const app = initializeApp(firebaseAuth().app.options, 'templog-recorder-enrollment');
     const auth = getAuth(app);
     try {
       await setPersistence(auth, inMemoryPersistence);
-      const credential = await signInWithCustomToken(auth, customToken);
+      const credential = await signInWithEmailAndPassword(auth, email, password);
       const user = credential.user;
       return {
         async isEmailVerified() {
@@ -160,8 +159,8 @@ const recorderMfaEnrollment = createRecorderMfaEnrollment({
   },
 });
 
-export async function beginRecorderSmsEnrollment(customToken: string, phoneNumber: string): Promise<RecorderMfaStep> {
-  return recorderMfaEnrollment.begin(customToken, phoneNumber);
+export async function beginRecorderSmsEnrollment(email: string, password: string, phoneNumber: string): Promise<RecorderMfaStep> {
+  return recorderMfaEnrollment.begin(email, password, phoneNumber);
 }
 
 export async function sendRecorderSmsEnrollment(phoneNumber: string): Promise<RecorderMfaStep> {

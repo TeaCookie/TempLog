@@ -122,24 +122,24 @@ function App() {
       const result = await response.json() as {
         error?: string;
         user?: { email: string; uid: string };
-        enrollmentToken?: string;
+        enrollmentRequired?: boolean;
       };
       if (!response.ok) throw new Error(result.error ?? 'Could not create recorder account');
       recorderCreated = true;
-      if (result.enrollmentToken) {
-        setRecorderEnrollmentPending(true);
-        setRecorderEnrollmentStep('email');
-        const step = await beginRecorderSmsEnrollment(result.enrollmentToken, recorderPhone);
-        setRecorderEnrollmentStep(step === 'email-verification-required' ? 'email' : 'sms');
-        setRecorderStatus(step === 'email-verification-required'
-          ? `Verify the email sent to ${recorderEmail}, then return here and continue SMS setup.`
-          : `SMS verification code sent to ${recorderPhone}. Verify it to finish setting up this recorder.`);
+      if (!result.enrollmentRequired) {
+        setRecorderStatus(`Recorder account created for ${result.user?.email ?? recorderEmail}`);
+        setRecorderEmail('');
+        setRecorderPassword('');
+        setRecorderPhone('');
         return;
       }
-      setRecorderStatus(`Recorder account created for ${result.user?.email ?? recorderEmail}`);
-      setRecorderEmail('');
-      setRecorderPassword('');
-      setRecorderPhone('');
+      setRecorderEnrollmentPending(true);
+      setRecorderEnrollmentStep('email');
+      const step = await beginRecorderSmsEnrollment(recorderEmail, recorderPassword, recorderPhone);
+      setRecorderEnrollmentStep(step === 'email-verification-required' ? 'email' : 'sms');
+      setRecorderStatus(step === 'email-verification-required'
+        ? `Verify the email sent to ${recorderEmail}, then return here and continue SMS setup.`
+        : `SMS verification code sent to ${recorderPhone}. Verify it to finish setting up this recorder.`);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Could not create recorder account';
       setRecorderStatus(recorderCreated
