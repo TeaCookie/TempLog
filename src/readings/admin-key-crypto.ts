@@ -1,0 +1,94 @@
+export const KEY_KDF_ITERATIONS = 600_000;
+
+export type KeyEnvelope = {
+  encryptedPrivateKey: string;
+  salt: string;
+  iv: string;
+  kdfIterations: number;
+};
+
+export function toBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export function fromBase64Url(value: string): Uint8Array<ArrayBuffer> {
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) throw new Error('Invalid key format.');
+  const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  const binary = atob(base64 + '='.repeat((4 - base64.length % 4) % 4));
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
+}
+
+export function pemFromBytes(bytes: ArrayBuffer | Uint8Array, label: 'PUBLIC KEY' | 'PRIVATE KEY'): string {
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let binary = '';
+  for (const byte of view) binary += String.fromCharCode(byte);
+  const base64 = btoa(binary);
+  const lines = base64.match(/.{1,64}/g)?.join('\n') ?? base64;
+  return `-----BEGIN ${label}-----\n${lines}\n-----END ${label}-----`;
+}
+
+export function privateKeyBytesFromPem(pem: string): Uint8Array<ArrayBuffer> {
+  const base64 = pem.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\s/g, '');
+  if (!base64 || !/^[A-Za-z0-9+/]+=*$/.test(base64)) throw new Error('Invalid private key.');
+  return Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
+}
+
+async function deriveWrappingKey(secret: string, salt: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
+  const material = await crypto.subtle.importKey(
+    'raw', new TextEncoder().encode(secret), 'PBKDF2', false, ['deriveKey'],
+  );
+  return crypto.subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations: KEY_KDF_ITERATIONS, hash: 'SHA-256' },
+    material,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+}
+
+async function encryptPrivateKey(privateKey: Uint8Array<ArrayBuffer>, secret: string): Promise<KeyEnvelope> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const wrappingKey = await deriveWrappingKey(secret, salt);
+  const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, wrappingKey, privateKey);
+  return {
+    encryptedPrivateKey: toBase64Url(new Uint8Array(encrypted)),
+    salt: toBase64Url(salt),
+    iv: toBase64Url(iv),
+    kdfIterations: KEY_KDF_ITERATIONS,
+  };
+}
+
+async function decryptPrivateKey(envelope: KeyEnvelope, secret: string): Promise<Uint8Array<ArrayBuffer>> {
+  if (envelope.kdfIterations !== KEY_KDF_ITERATIONS) throw new Error('Unsupported key protection format.');
+  const wrappingKey = await deriveWrappingKey(secret, fromBase64Url(envelope.salt));
+  const plaintext = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: fromBase64Url(envelope.iv) },
+    wrappingKey,
+    fromBase64Url(envelope.encryptedPrivateKey),
+  );
+  return new Uint8Array(plaintext);
+}
+
+export function generateRecoveryKey(): string {
+  return toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+export function createPassphraseEnvelope(privateKeyPem: string, passphrase: string): Promise<KeyEnvelope> {
+  return encryptPrivateKey(privateKeyBytesFromPem(privateKeyPem), passphrase);
+}
+
+export function createRecoveryEnvelope(privateKeyPem: string, recoveryKey: string): Promise<KeyEnvelope> {
+  return encryptPrivateKey(privateKeyBytesFromPem(privateKeyPem), recoveryKey);
+}
+
+export async function unlockWithPassphrase(envelope: KeyEnvelope, passphrase: string): Promise<string> {
+  return pemFromBytes(await decryptPrivateKey(envelope, passphrase), 'PRIVATE KEY');
+}
+
+export async function unlockWithRecoveryKey(envelope: KeyEnvelope, recoveryKey: string): Promise<string> {
+  if (!/^[A-Za-z0-9_-]{43}$/.test(recoveryKey)) throw new Error('Invalid recovery key.');
+  return pemFromBytes(await decryptPrivateKey(envelope, recoveryKey), 'PRIVATE KEY');
+}
