@@ -122,9 +122,17 @@ function App() {
       const result = await response.json() as {
         error?: string;
         user?: { email: string; uid: string };
+        enrollmentRequired?: boolean;
       };
       if (!response.ok) throw new Error(result.error ?? 'Could not create recorder account');
       recorderCreated = true;
+      if (!result.enrollmentRequired) {
+        setRecorderStatus(`Recorder account created for ${result.user?.email ?? recorderEmail}`);
+        setRecorderEmail('');
+        setRecorderPassword('');
+        setRecorderPhone('');
+        return;
+      }
       setRecorderEnrollmentPending(true);
       setRecorderEnrollmentStep('email');
       const step = await beginRecorderSmsEnrollment(recorderEmail, recorderPassword, recorderPhone);
