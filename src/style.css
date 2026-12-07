@@ -291,3 +291,47 @@ output {
 .recorder-actions button:disabled {
   opacity: 0.55;
 }
+
+
+.admin-key {
+  display: grid;
+  gap: 0.85rem;
+  margin-top: 2.5rem;
+  padding: 1.25rem;
+  background: #fff;
+  border: 1px solid #dce2e8;
+  border-radius: 0.75rem;
+}
+
+.admin-key h2,
+.admin-key p {
+  margin: 0;
+}
+
+.admin-key p {
+  color: #536178;
+  line-height: 1.45;
+}
+
+.admin-key form {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.admin-key input,
+.admin-key button {
+  min-height: 2.75rem;
+  padding: 0.65rem 0.8rem;
+  font: inherit;
+}
+
+.admin-key button {
+  color: #fff;
+  background: #153d4b;
+  border: 0;
+  border-radius: 0.35rem;
+}
+
+.admin-key button:disabled {
+  opacity: 0.55;
+}

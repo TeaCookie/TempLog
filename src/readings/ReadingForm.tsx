@@ -1,5 +1,4 @@
 import React from 'react';
-import { adminPublicKey } from './adminPublicKey';
 import { getApiToken } from '../auth';
 
 type ReadingField = 'temp' | 'product';
@@ -8,6 +7,7 @@ type RecordedCell = { value: number; readingId: string };
 
 const ROW_COUNT = 50;
 const FIELDS: ReadingField[] = ['temp', 'product'];
+let cachedAdminPublicKey: string | undefined;
 
 function pemToBytes(pem: string): Uint8Array<ArrayBuffer> {
   const base64 = pem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s/g, '');
@@ -21,8 +21,7 @@ function toBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-async function encryptReading(value: number, cell: FocusedCell): Promise<string> {
-  if (!adminPublicKey) throw new Error('The admin public key is not configured.');
+async function encryptReading(value: number, cell: FocusedCell, adminPublicKey: string): Promise<string> {
   const key = await crypto.subtle.importKey(
     'spki', pemToBytes(adminPublicKey), { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt'],
   );
@@ -101,7 +100,18 @@ export function ReadingForm() {
     try {
       const token = await getApiToken();
       if (!token) throw new Error('Sign-in is required to submit a reading.');
-      const ciphertext = await encryptReading(reading, cell);
+      if (!cachedAdminPublicKey) {
+        const keyResponse = await fetch('/api/readings/public-key', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        const keyResult = await keyResponse.json() as { publicKeyPem?: string; error?: string };
+        if (!keyResponse.ok || !keyResult.publicKeyPem) {
+          throw new Error(keyResult.error ?? 'The manager encryption key is not available.');
+        }
+        cachedAdminPublicKey = keyResult.publicKeyPem;
+      }
+      const ciphertext = await encryptReading(reading, cell, cachedAdminPublicKey);
       const response = await fetch('/api/readings', {
         method: 'POST',
         headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },

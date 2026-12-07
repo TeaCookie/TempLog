@@ -10,6 +10,30 @@ test('the 50-row recorder saves encrypted cell metadata and decrypts it only in 
   const savedIds: string[] = [];
   try {
     await page.goto('/');
+    await page.getByLabel('Email').fill('manager@example.test');
+    await page.getByLabel('Password').fill('manager-test-password');
+    await page.getByRole('button', { name: 'Sign in' }).click();
+    await page.getByLabel('Create a separate admin key passphrase').fill('separate-admin-passphrase-123');
+    await page.getByLabel('Confirm passphrase').fill('separate-admin-passphrase-123');
+    const saveAdminKey = page.waitForRequest((request) =>
+      request.url().endsWith('/api/readings/admin-key') && request.method() === 'PUT');
+    await page.getByRole('button', { name: 'Create admin key' }).click();
+    const keyRequest = await saveAdminKey;
+    const keyRequestBody = keyRequest.postDataJSON() as Record<string, unknown>;
+    expect(keyRequestBody.publicKeyPem).toContain('BEGIN PUBLIC KEY');
+    expect(typeof keyRequestBody.encryptedPrivateKey).toBe('string');
+    expect(keyRequestBody.passphrase).toBeUndefined();
+    expect(JSON.stringify(keyRequestBody)).not.toContain('BEGIN PRIVATE KEY');
+    await expect(page.getByRole('button', { name: 'Lock admin key' })).toBeVisible();
+
+    const vault = await database.query<{ public_key_pem: string; encrypted_private_key: string }>(
+      'SELECT public_key_pem, encrypted_private_key FROM admin_key_vault WHERE id = 1',
+    );
+    expect(vault.rowCount).toBe(1);
+    expect(vault.rows[0].public_key_pem).toContain('BEGIN PUBLIC KEY');
+    expect(vault.rows[0].encrypted_private_key).not.toContain('BEGIN PRIVATE KEY');
+    await page.getByRole('button', { name: 'Sign out' }).click();
+
     await page.getByLabel('Email').fill('recorder@example.test');
     await page.getByLabel('Password').fill('recorder-test-password');
     await page.getByRole('button', { name: 'Sign in' }).click();
@@ -64,9 +88,14 @@ test('the 50-row recorder saves encrypted cell metadata and decrypts it only in 
     await page.getByLabel('Password').fill('manager-test-password');
     await page.getByRole('button', { name: 'Sign in' }).click();
 
-    const privateKey = process.env.TEST_ADMIN_PRIVATE_KEY;
-    if (!privateKey) throw new Error('The browser test admin key was not generated');
-    await page.getByLabel('Admin private key (PEM)').fill(privateKey);
+    await page.getByLabel('Admin key passphrase').fill('wrong-passphrase-123');
+    await page.getByRole('button', { name: 'Unlock admin key' }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Could not unlock the admin key' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Load readings' })).toHaveCount(0);
+
+    await page.getByLabel('Admin key passphrase').fill('separate-admin-passphrase-123');
+    await page.getByRole('button', { name: 'Unlock admin key' }).click();
+    await expect(page.getByRole('button', { name: 'Load readings' })).toBeVisible();
     const fetchReadings = page.waitForRequest((request) =>
       request.url().endsWith('/api/readings') && request.method() === 'GET');
     await page.getByRole('button', { name: 'Load readings' }).click();
@@ -77,11 +106,11 @@ test('the 50-row recorder saves encrypted cell metadata and decrypts it only in 
     await expect(page.getByTestId('decrypted-value').nth(0)).toHaveText('2 °C');
     await expect(page.getByTestId('decrypted-location').nth(1)).toHaveText('Row 1 · Temp: ');
     await expect(page.getByTestId('decrypted-value').nth(1)).toHaveText('-16.4 °C');
-    await expect(page.getByLabel('Admin private key (PEM)')).toHaveValue('');
   } finally {
     if (savedIds.length > 0) {
       await database.query('DELETE FROM readings WHERE id = ANY($1::uuid[])', [savedIds]);
     }
+    await database.query('DELETE FROM admin_key_vault WHERE id = 1');
   }
 });
 
