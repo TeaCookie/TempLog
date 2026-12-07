@@ -114,6 +114,7 @@ function App() {
   async function submitCreateRecorder(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setRecorderStatus('');
+    setRecorderBusy(true);
     let recorderCreated = false;
     try {
       const token = await getApiToken();
@@ -149,6 +150,8 @@ function App() {
       setRecorderStatus(recorderCreated
         ? `Recorder account setup is incomplete: ${message}. SMS MFA must be enrolled before this account can sign in.`
         : message);
+    } finally {
+      setRecorderBusy(false);
     }
   }
 
