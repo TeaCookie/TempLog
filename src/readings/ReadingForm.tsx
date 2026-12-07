@@ -7,6 +7,7 @@ type RecordedCell = { value: number; readingId: string };
 
 const ROW_COUNT = 50;
 const FIELDS: ReadingField[] = ['temp', 'product'];
+let cachedAdminPublicKey: string | undefined;
 
 function pemToBytes(pem: string): Uint8Array<ArrayBuffer> {
   const base64 = pem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s/g, '');
@@ -99,15 +100,18 @@ export function ReadingForm() {
     try {
       const token = await getApiToken();
       if (!token) throw new Error('Sign-in is required to submit a reading.');
-      const keyResponse = await fetch('/api/readings/public-key', {
-        headers: { Authorization: `Bearer ${token}` },
-        cache: 'no-store',
-      });
-      const keyResult = await keyResponse.json() as { publicKeyPem?: string; error?: string };
-      if (!keyResponse.ok || !keyResult.publicKeyPem) {
-        throw new Error(keyResult.error ?? 'The manager encryption key is not available.');
+      if (!cachedAdminPublicKey) {
+        const keyResponse = await fetch('/api/readings/public-key', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        const keyResult = await keyResponse.json() as { publicKeyPem?: string; error?: string };
+        if (!keyResponse.ok || !keyResult.publicKeyPem) {
+          throw new Error(keyResult.error ?? 'The manager encryption key is not available.');
+        }
+        cachedAdminPublicKey = keyResult.publicKeyPem;
       }
-      const ciphertext = await encryptReading(reading, cell, keyResult.publicKeyPem);
+      const ciphertext = await encryptReading(reading, cell, cachedAdminPublicKey);
       const response = await fetch('/api/readings', {
         method: 'POST',
         headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
