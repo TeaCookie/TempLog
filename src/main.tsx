@@ -122,14 +122,13 @@ function App() {
       const result = await response.json() as {
         error?: string;
         user?: { email: string; uid: string };
-        enrollmentToken?: string;
       };
       if (!response.ok) throw new Error(result.error ?? 'Could not create recorder account');
       recorderCreated = true;
-      if (result.enrollmentToken) {
+      {
         setRecorderEnrollmentPending(true);
         setRecorderEnrollmentStep('email');
-        const step = await beginRecorderSmsEnrollment(result.enrollmentToken, recorderPhone);
+        const step = await beginRecorderSmsEnrollment(recorderEmail, recorderPassword, recorderPhone);
         setRecorderEnrollmentStep(step === 'email-verification-required' ? 'email' : 'sms');
         setRecorderStatus(step === 'email-verification-required'
           ? `Verify the email sent to ${recorderEmail}, then return here and continue SMS setup.`
