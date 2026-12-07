@@ -10,7 +10,7 @@ Install Docker Desktop, then start the app and its local Postgres database with:
 docker compose up --build
 ```
 
-Open http://localhost:5173. Set `VITE_ADMIN_PUBLIC_KEY` to the manager's PEM public key before running the app. Reading values and recorded times are encrypted in the browser with RSA-OAEP; the matching private key remains with the manager.
+Open http://localhost:5173. On first manager sign-in, create the admin encryption key with a separate passphrase (at least 12 characters). The browser generates an RSA-OAEP key pair, encrypts the private key locally with AES-256-GCM using a PBKDF2-SHA-256 key derived from that passphrase, and sends only the public key and encrypted private-key envelope to the API. The database never receives the passphrase or an unprotected private key. Recorders fetch the public key from the authenticated API before encrypting readings. Managers must unlock the key with its passphrase on each device/session before decrypting readings. Changing a Firebase or local login password does not change this passphrase or key.
 
 ## Authentication and application roles
 
