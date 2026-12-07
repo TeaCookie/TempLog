@@ -25,7 +25,7 @@ test('the 50-row recorder saves encrypted cell metadata and the admin can recove
     expect(keyRequestBody.passphrase).toBeUndefined();
     expect(JSON.stringify(keyRequestBody)).not.toContain('BEGIN PRIVATE KEY');
     await expect(page.getByRole('heading', { name: 'Your printed recovery key' })).toBeVisible();
-    const recoveryKey = (await page.getByLabel('Recovery key').textContent())?.trim() ?? '';
+    const recoveryKey = (await page.getByLabel('Recovery key', { exact: true }).textContent())?.trim() ?? '';
     expect(recoveryKey).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(JSON.stringify(keyRequestBody)).not.toContain(recoveryKey);
     await page.getByRole('button', { name: "I've stored my recovery key" }).click();
