@@ -37,5 +37,10 @@
     "typescript": "^5.9.2",
     "vite": "^7.1.4",
     "vosk-browser": "0.0.8"
+  },
+  "overrides": {
+    "jwks-rsa": {
+      "jose": "4.15.9"
+    }
   }
 }
