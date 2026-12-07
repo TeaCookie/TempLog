@@ -43,8 +43,7 @@ async function decryptReadings(privateKeyPem: string, readings: EncryptedReading
   }));
 }
 
-export function AdminReadings() {
-  const [privateKey, setPrivateKey] = React.useState('');
+export function AdminReadings({ privateKeyPem }: { privateKeyPem: string }) {
   const [readings, setReadings] = React.useState<DecryptedReading[]>([]);
   const [status, setStatus] = React.useState('');
   const [loading, setLoading] = React.useState(false);
@@ -70,7 +69,6 @@ export function AdminReadings() {
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not decrypt stored readings.');
     } finally {
-      setPrivateKey('');
       setLoading(false);
     }
   }
