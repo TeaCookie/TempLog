@@ -7,7 +7,7 @@ export type RecorderMfaSession = {
 };
 
 export type RecorderMfaAdapter = {
-  signInWithCustomToken(customToken: string): Promise<RecorderMfaSession>;
+  signInWithEmailAndPassword(email: string, password: string): Promise<RecorderMfaSession>;
 };
 
 export type RecorderMfaStep = 'email-verification-required' | 'sms-sent';
@@ -34,9 +34,9 @@ export function createRecorderMfaEnrollment(adapter: RecorderMfaAdapter) {
   }
 
   return {
-    async begin(customToken: string, phoneNumber: string): Promise<RecorderMfaStep> {
+    async begin(email: string, password: string, phoneNumber: string): Promise<RecorderMfaStep> {
       await cancel();
-      session = await adapter.signInWithCustomToken(customToken);
+      session = await adapter.signInWithEmailAndPassword(email, password);
       if (!await session.isEmailVerified()) {
         await session.sendEmailVerification();
         return 'email-verification-required';
