@@ -6,7 +6,7 @@ const database = new Pool({
   connectionString: process.env.DATABASE_URL ?? 'postgres://templog:templog@localhost:5432/templog',
 });
 
-test('the 50-row recorder saves encrypted cell metadata and decrypts it only in the admin browser', async ({ page }) => {
+test('the 50-row recorder saves encrypted cell metadata and the admin can recover its key on a fresh device', async ({ page, browser }) => {
   const savedIds: string[] = [];
   try {
     await page.goto('/');
@@ -24,6 +24,10 @@ test('the 50-row recorder saves encrypted cell metadata and decrypts it only in 
     expect(typeof keyRequestBody.encryptedPrivateKey).toBe('string');
     expect(keyRequestBody.passphrase).toBeUndefined();
     expect(JSON.stringify(keyRequestBody)).not.toContain('BEGIN PRIVATE KEY');
+    await expect(page.getByRole('heading', { name: 'Your printed recovery key' })).toBeVisible();
+    const recoveryKey = (await page.getByLabel('Recovery key').textContent())?.trim() ?? '';
+    expect(recoveryKey).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    await page.getByRole('button', { name: "I've stored my recovery key" }).click();
     await expect(page.getByRole('button', { name: 'Lock admin key' })).toBeVisible();
 
     const vault = await database.query<{ public_key_pem: string; encrypted_private_key: string }>(
@@ -84,28 +88,49 @@ test('the 50-row recorder saves encrypted cell metadata and decrypts it only in 
     }
 
     await page.getByRole('button', { name: 'Sign out' }).click();
-    await page.getByLabel('Email').fill('manager@example.test');
-    await page.getByLabel('Password').fill('manager-test-password');
-    await page.getByRole('button', { name: 'Sign in' }).click();
 
-    await page.getByLabel('Admin key passphrase').fill('wrong-passphrase-123');
-    await page.getByRole('button', { name: 'Unlock admin key' }).click();
-    await expect(page.getByRole('status').filter({ hasText: 'Could not unlock the admin key' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Load readings' })).toHaveCount(0);
+    const freshContext = await browser.newContext();
+    try {
+      const freshPage = await freshContext.newPage();
+      await freshPage.goto('/');
+      await freshPage.getByLabel('Email').fill('manager@example.test');
+      await freshPage.getByLabel('Password').fill('manager-test-password');
+      await freshPage.getByRole('button', { name: 'Sign in' }).click();
+      await expect(freshPage.getByRole('button', { name: 'Recover on this device' })).toBeVisible();
 
-    await page.getByLabel('Admin key passphrase').fill('separate-admin-passphrase-123');
-    await page.getByRole('button', { name: 'Unlock admin key' }).click();
-    await expect(page.getByRole('button', { name: 'Load readings' })).toBeVisible();
-    const fetchReadings = page.waitForRequest((request) =>
-      request.url().endsWith('/api/readings') && request.method() === 'GET');
-    await page.getByRole('button', { name: 'Load readings' }).click();
-    const fetchRequest = await fetchReadings;
-    expect(fetchRequest.postData()).toBeNull();
-    await expect(page.locator('.admin-readings p[role="status"]')).toHaveText('2 readings loaded.');
-    await expect(page.getByTestId('decrypted-location').nth(0)).toHaveText('Row 3 · Product: ');
-    await expect(page.getByTestId('decrypted-value').nth(0)).toHaveText('2 °C');
-    await expect(page.getByTestId('decrypted-location').nth(1)).toHaveText('Row 1 · Temp: ');
-    await expect(page.getByTestId('decrypted-value').nth(1)).toHaveText('-16.4 °C');
+      await freshPage.getByRole('button', { name: 'Recover on this device' }).click();
+      await freshPage.getByLabel('Printed recovery key').fill('not-a-valid-recovery-key');
+      await freshPage.getByLabel('Create a new admin key passphrase').fill('new-admin-passphrase-456');
+      await freshPage.getByLabel('Confirm new passphrase').fill('new-admin-passphrase-456');
+      await freshPage.getByRole('button', { name: 'Recover admin key' }).click();
+      await expect(freshPage.getByRole('status').filter({ hasText: 'Recovery failed' })).toBeVisible();
+
+      await freshPage.getByLabel('Printed recovery key').fill(recoveryKey);
+      await freshPage.getByRole('button', { name: 'Recover admin key' }).click();
+      await expect(freshPage.getByRole('button', { name: 'Load readings' })).toBeVisible();
+      await expect(freshPage.getByText('Admin key recovered. Your new passphrase is now active.')).toBeVisible();
+
+      await freshPage.getByRole('button', { name: 'Lock admin key' }).click();
+      await freshPage.getByLabel('Admin key passphrase').fill('separate-admin-passphrase-123');
+      await freshPage.getByRole('button', { name: 'Unlock admin key' }).click();
+      await expect(freshPage.getByRole('status').filter({ hasText: 'Could not unlock the admin key' })).toBeVisible();
+      await freshPage.getByLabel('Admin key passphrase').fill('new-admin-passphrase-456');
+      await freshPage.getByRole('button', { name: 'Unlock admin key' }).click();
+      await expect(freshPage.getByRole('button', { name: 'Load readings' })).toBeVisible();
+
+      const fetchReadings = freshPage.waitForRequest((request) =>
+        request.url().endsWith('/api/readings') && request.method() === 'GET');
+      await freshPage.getByRole('button', { name: 'Load readings' }).click();
+      const fetchRequest = await fetchReadings;
+      expect(fetchRequest.postData()).toBeNull();
+      await expect(freshPage.locator('.admin-readings p[role="status"]')).toHaveText('2 readings loaded.');
+      await expect(freshPage.getByTestId('decrypted-location').nth(0)).toHaveText('Row 3 · Product: ');
+      await expect(freshPage.getByTestId('decrypted-value').nth(0)).toHaveText('2 °C');
+      await expect(freshPage.getByTestId('decrypted-location').nth(1)).toHaveText('Row 1 · Temp: ');
+      await expect(freshPage.getByTestId('decrypted-value').nth(1)).toHaveText('-16.4 °C');
+    } finally {
+      await freshContext.close();
+    }
   } finally {
     if (savedIds.length > 0) {
       await database.query('DELETE FROM readings WHERE id = ANY($1::uuid[])', [savedIds]);
