@@ -86,3 +86,39 @@ test('recorder enrollment can resend an SMS code after a failed code attempt', a
     'close',
   ]);
 });
+
+test('recorder enrollment can retry SMS after the challenge send fails', async () => {
+  const calls: string[] = [];
+  let sendAttempt = 0;
+  const fakeSession: RecorderMfaSession = {
+    async isEmailVerified() { return true; },
+    async sendEmailVerification() {},
+    async sendSmsCode(phoneNumber) {
+      sendAttempt += 1;
+      calls.push(`send-sms-${sendAttempt}:${phoneNumber}`);
+      if (sendAttempt === 1) throw new Error('challenge timed out');
+      return 'replacement-id';
+    },
+    async enrollSmsCode(verificationId, code) {
+      calls.push(`enroll:${verificationId}:${code}`);
+    },
+    async close() { calls.push('close'); },
+  };
+  const enrollment = createRecorderMfaEnrollment({
+    async signInWithEmailAndPassword() { return fakeSession; },
+  });
+
+  await assert.rejects(
+    enrollment.begin('recorder@example.test', 'secret-pass', '+14155550123'),
+    /challenge timed out/,
+  );
+  assert.equal(await enrollment.sendSms('+14155550123'), 'sms-sent');
+  await enrollment.complete('valid-code');
+
+  assert.deepEqual(calls, [
+    'send-sms-1:+14155550123',
+    'send-sms-2:+14155550123',
+    'enroll:replacement-id:valid-code',
+    'close',
+  ]);
+});
