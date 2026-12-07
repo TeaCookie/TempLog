@@ -12,7 +12,7 @@ test('Firebase recorder creation provisions an email/password account without a 
   } as unknown as FirebaseAdminAuth;
   const auth = createFirebaseAuthService({ adminAuth });
   const result = await auth.createRecorder!('RECORDER@example.test', 'password', '+14155550123');
-  assert.deepEqual(result, { user: { uid: 'recorder-uid', email: 'recorder@example.test', role: 'recorder' } });
+  assert.deepEqual(result, { user: { uid: 'recorder-uid', email: 'recorder@example.test', role: 'recorder' }, enrollmentRequired: true });
   assert.deepEqual(calls, ['createUser:recorder@example.test']);
 });
 test('Firebase recorder creation propagates account-creation errors', async () => {
