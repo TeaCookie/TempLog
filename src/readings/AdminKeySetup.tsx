@@ -1,66 +1,23 @@
 import React from 'react';
 import { getApiToken } from '../auth';
 import { AdminReadings } from './AdminReadings';
+import {
+  createPassphraseEnvelope,
+  createRecoveryEnvelope,
+  generateRecoveryKey,
+  pemFromBytes,
+  unlockWithPassphrase,
+  unlockWithRecoveryKey,
+  type KeyEnvelope,
+} from './admin-key-crypto';
 
-const KDF_ITERATIONS = 600_000;
-
-type StoredAdminKey = {
+type StoredAdminKey = KeyEnvelope & {
   publicKeyPem: string;
-  encryptedPrivateKey: string;
-  salt: string;
-  iv: string;
-  kdfIterations: number;
+  recoveryEncryptedPrivateKey?: string | null;
+  recoverySalt?: string | null;
+  recoveryIv?: string | null;
+  recoveryKdfIterations?: number | null;
 };
-
-function toBase64Url(bytes: Uint8Array): string {
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-function fromBase64Url(value: string): Uint8Array<ArrayBuffer> {
-  const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
-  const binary = atob(base64 + '='.repeat((4 - base64.length % 4) % 4));
-  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
-}
-
-function pemFromBytes(bytes: ArrayBuffer, label: 'PUBLIC KEY' | 'PRIVATE KEY'): string {
-  const base64 = btoa(String.fromCharCode(...new Uint8Array(bytes)));
-  const lines = base64.match(/.{1,64}/g)?.join('\n') ?? base64;
-  return `-----BEGIN ${label}-----\n${lines}\n-----END ${label}-----`;
-}
-
-async function deriveWrappingKey(passphrase: string, salt: Uint8Array<ArrayBuffer>): Promise<CryptoKey> {
-  const material = await crypto.subtle.importKey(
-    'raw', new TextEncoder().encode(passphrase), 'PBKDF2', false, ['deriveKey'],
-  );
-  return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt, iterations: KDF_ITERATIONS, hash: 'SHA-256' },
-    material,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt'],
-  );
-}
-
-async function protectPrivateKey(privateKey: ArrayBuffer, passphrase: string) {
-  const salt = crypto.getRandomValues(new Uint8Array(16));
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const wrappingKey = await deriveWrappingKey(passphrase, salt);
-  const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, wrappingKey, privateKey);
-  return { encryptedPrivateKey: toBase64Url(new Uint8Array(encrypted)), salt: toBase64Url(salt), iv: toBase64Url(iv) };
-}
-
-async function unlockPrivateKey(key: StoredAdminKey, passphrase: string): Promise<string> {
-  if (key.kdfIterations !== KDF_ITERATIONS) throw new Error('This key uses an unsupported protection format.');
-  const wrappingKey = await deriveWrappingKey(passphrase, fromBase64Url(key.salt));
-  const plaintext = await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: fromBase64Url(key.iv) },
-    wrappingKey,
-    fromBase64Url(key.encryptedPrivateKey),
-  );
-  return pemFromBytes(plaintext, 'PRIVATE KEY');
-}
 
 async function apiRequest(path: string, init?: RequestInit): Promise<Response> {
   const token = await getApiToken();
@@ -72,11 +29,25 @@ async function apiRequest(path: string, init?: RequestInit): Promise<Response> {
   });
 }
 
+function jsonBody(value: unknown): RequestInit {
+  return { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) };
+}
+
+async function requireSuccess(response: Response, fallback: string): Promise<void> {
+  const result = await response.json() as { error?: string };
+  if (!response.ok) throw new Error(result.error ?? fallback);
+}
+
 export function AdminKeySetup() {
   const [storedKey, setStoredKey] = React.useState<StoredAdminKey | null>(null);
   const [privateKeyPem, setPrivateKeyPem] = React.useState('');
   const [passphrase, setPassphrase] = React.useState('');
   const [confirmation, setConfirmation] = React.useState('');
+  const [recoveryInput, setRecoveryInput] = React.useState('');
+  const [newPassphrase, setNewPassphrase] = React.useState('');
+  const [newConfirmation, setNewConfirmation] = React.useState('');
+  const [showRecovery, setShowRecovery] = React.useState(false);
+  const [recoveryKeyToPrint, setRecoveryKeyToPrint] = React.useState<string | null>(null);
   const [status, setStatus] = React.useState('Loading admin key status…');
   const [busy, setBusy] = React.useState(false);
   const [checkingKey, setCheckingKey] = React.useState(true);
@@ -117,17 +88,30 @@ export function AdminKeySetup() {
       );
       const privateBytes = await crypto.subtle.exportKey('pkcs8', pair.privateKey);
       const publicBytes = await crypto.subtle.exportKey('spki', pair.publicKey);
+      const privatePem = pemFromBytes(privateBytes, 'PRIVATE KEY');
       const publicKeyPem = pemFromBytes(publicBytes, 'PUBLIC KEY');
-      const protectedKey = await protectPrivateKey(privateBytes, passphrase);
-      const response = await apiRequest('/api/readings/admin-key', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ publicKeyPem, ...protectedKey, kdfIterations: KDF_ITERATIONS }),
+      const passphraseEnvelope = await createPassphraseEnvelope(privatePem, passphrase);
+      const recoveryKey = generateRecoveryKey();
+      const recoveryEnvelope = await createRecoveryEnvelope(privatePem, recoveryKey);
+      const response = await apiRequest('/api/readings/admin-key', jsonBody({
+        publicKeyPem,
+        ...passphraseEnvelope,
+        recoveryEncryptedPrivateKey: recoveryEnvelope.encryptedPrivateKey,
+        recoverySalt: recoveryEnvelope.salt,
+        recoveryIv: recoveryEnvelope.iv,
+        recoveryKdfIterations: recoveryEnvelope.kdfIterations,
+      }));
+      await requireSuccess(response, 'Could not save the admin key.');
+      setStoredKey({
+        publicKeyPem,
+        ...passphraseEnvelope,
+        recoveryEncryptedPrivateKey: recoveryEnvelope.encryptedPrivateKey,
+        recoverySalt: recoveryEnvelope.salt,
+        recoveryIv: recoveryEnvelope.iv,
+        recoveryKdfIterations: recoveryEnvelope.kdfIterations,
       });
-      const result = await response.json() as { error?: string };
-      if (!response.ok) throw new Error(result.error ?? 'Could not save the admin key.');
-      setStoredKey({ publicKeyPem, ...protectedKey, kdfIterations: KDF_ITERATIONS });
-      setPrivateKeyPem(pemFromBytes(privateBytes, 'PRIVATE KEY'));
+      setPrivateKeyPem(privatePem);
+      setRecoveryKeyToPrint(recoveryKey);
       setPassphrase('');
       setConfirmation('');
       setStatus('Admin key created and unlocked on this device.');
@@ -142,12 +126,69 @@ export function AdminKeySetup() {
     setBusy(true);
     setStatus('Unlocking admin key…');
     try {
-      const unlocked = await unlockPrivateKey(storedKey, passphrase);
+      const unlocked = await unlockWithPassphrase(storedKey, passphrase);
       setPrivateKeyPem(unlocked);
       setPassphrase('');
       setStatus('Admin key unlocked on this device.');
     } catch {
       setStatus('Could not unlock the admin key. Check your passphrase and try again.');
+    } finally { setBusy(false); }
+  }
+
+  async function recoverKey(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!storedKey?.recoveryEncryptedPrivateKey || !storedKey.recoverySalt ||
+      !storedKey.recoveryIv || !storedKey.recoveryKdfIterations) {
+      setStatus('A recovery key has not been configured for this admin key.');
+      return;
+    }
+    if (newPassphrase.length < 12) { setStatus('Use a new passphrase with at least 12 characters.'); return; }
+    if (newPassphrase !== newConfirmation) { setStatus('The new passphrases do not match.'); return; }
+    setBusy(true);
+    setStatus('Recovering and re-protecting the admin key…');
+    try {
+      const recoveryEnvelope: KeyEnvelope = {
+        encryptedPrivateKey: storedKey.recoveryEncryptedPrivateKey,
+        salt: storedKey.recoverySalt,
+        iv: storedKey.recoveryIv,
+        kdfIterations: storedKey.recoveryKdfIterations,
+      };
+      const recoveredPrivateKey = await unlockWithRecoveryKey(recoveryEnvelope, recoveryInput.trim());
+      const passphraseEnvelope = await createPassphraseEnvelope(recoveredPrivateKey, newPassphrase);
+      const response = await apiRequest('/api/readings/admin-key/passphrase', jsonBody(passphraseEnvelope));
+      await requireSuccess(response, 'Could not update the admin passphrase.');
+      setStoredKey({ ...storedKey, ...passphraseEnvelope });
+      setPrivateKeyPem(recoveredPrivateKey);
+      setRecoveryInput('');
+      setNewPassphrase('');
+      setNewConfirmation('');
+      setShowRecovery(false);
+      setStatus('Admin key recovered. Your new passphrase is now active.');
+    } catch {
+      setStatus('Recovery failed. Check the printed recovery key and try again.');
+    } finally { setBusy(false); }
+  }
+
+  async function createOrReplaceRecoveryKey() {
+    if (!privateKeyPem) return;
+    setBusy(true);
+    setStatus('Creating a new printed recovery key…');
+    try {
+      const recoveryKey = generateRecoveryKey();
+      const envelope = await createRecoveryEnvelope(privateKeyPem, recoveryKey);
+      const response = await apiRequest('/api/readings/admin-key/recovery', jsonBody(envelope));
+      await requireSuccess(response, 'Could not save the recovery key.');
+      setStoredKey(storedKey ? {
+        ...storedKey,
+        recoveryEncryptedPrivateKey: envelope.encryptedPrivateKey,
+        recoverySalt: envelope.salt,
+        recoveryIv: envelope.iv,
+        recoveryKdfIterations: envelope.kdfIterations,
+      } : storedKey);
+      setRecoveryKeyToPrint(recoveryKey);
+      setStatus('A new recovery key is ready to print.');
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not create the recovery key.');
     } finally { setBusy(false); }
   }
 
@@ -165,11 +206,30 @@ export function AdminKeySetup() {
     );
   }
 
+  if (recoveryKeyToPrint) {
+    return (
+      <section className="admin-key recovery-print" aria-labelledby="recovery-key-title">
+        <h2 id="recovery-key-title">Your printed recovery key</h2>
+        <p><strong>Print this now and store it somewhere physically secure.</strong> It is the only way to recover the admin private key if this device and its passphrase are lost.</p>
+        <code className="recovery-key-value" aria-label="Recovery key">{recoveryKeyToPrint}</code>
+        <p>This key can restore access on a fresh device and remains valid until you generate a replacement. It is shown only once and is never sent to the server.</p>
+        <button type="button" onClick={() => window.print()}>Print recovery key</button>
+        <button type="button" onClick={() => setRecoveryKeyToPrint(null)}>I've stored my recovery key</button>
+      </section>
+    );
+  }
+
   if (privateKeyPem) {
     return (
       <section className="admin-key" aria-label="Admin key vault">
         <p role="status">{status}</p>
         <button type="button" onClick={lockKey}>Lock admin key</button>
+        <p>{storedKey?.recoveryEncryptedPrivateKey
+          ? 'A printed recovery key is configured. You can replace it if you need a fresh copy.'
+          : 'No printed recovery key is configured yet. Create one before relying on this device as your only way to access historical readings.'}</p>
+        <button type="button" disabled={busy} onClick={() => void createOrReplaceRecoveryKey()}>
+          {storedKey?.recoveryEncryptedPrivateKey ? 'Generate replacement recovery key' : 'Generate printed recovery key'}
+        </button>
         <AdminReadings privateKeyPem={privateKeyPem} />
       </section>
     );
@@ -178,14 +238,41 @@ export function AdminKeySetup() {
   return (
     <section className="admin-key" aria-labelledby="admin-key-title">
       <h2 id="admin-key-title">Admin encryption key</h2>
-      <p>The private key is encrypted in your browser with a separate passphrase. Only the encrypted key and public key are stored on the server. Your login password does not protect or change this key.</p>
+      <p>The private key is encrypted in your browser with a separate passphrase. Only encrypted key envelopes and the public key are stored on the server. Your login password does not protect or change this key.</p>
       {storedKey ? (
-        <form onSubmit={(event) => void unlockKey(event)}>
-          <label htmlFor="admin-key-passphrase">Admin key passphrase</label>
-          <input id="admin-key-passphrase" type="password" autoComplete="current-password"
-            value={passphrase} onChange={(event) => setPassphrase(event.target.value)} required />
-          <button type="submit" disabled={busy}>{busy ? 'Unlocking…' : 'Unlock admin key'}</button>
-        </form>
+        <>
+          {!showRecovery ? (
+            <>
+              <form onSubmit={(event) => void unlockKey(event)}>
+                <label htmlFor="admin-key-passphrase">Admin key passphrase</label>
+                <input id="admin-key-passphrase" type="password" autoComplete="current-password"
+                  value={passphrase} onChange={(event) => setPassphrase(event.target.value)} required />
+                <button type="submit" disabled={busy}>{busy ? 'Unlocking…' : 'Unlock admin key'}</button>
+              </form>
+              {storedKey.recoveryEncryptedPrivateKey && (
+                <button type="button" disabled={busy} onClick={() => { setShowRecovery(true); setStatus('Enter your printed recovery key and choose a new passphrase.'); }}>
+                  Recover on this device
+                </button>
+              )}
+            </>
+          ) : (
+            <form onSubmit={(event) => void recoverKey(event)}>
+              <label htmlFor="admin-recovery-key">Printed recovery key</label>
+              <input id="admin-recovery-key" type="text" autoComplete="off" spellCheck={false}
+                value={recoveryInput} onChange={(event) => setRecoveryInput(event.target.value)} required />
+              <label htmlFor="admin-recovery-new-passphrase">Create a new admin key passphrase</label>
+              <input id="admin-recovery-new-passphrase" type="password" autoComplete="new-password"
+                minLength={12} value={newPassphrase} onChange={(event) => setNewPassphrase(event.target.value)} required />
+              <label htmlFor="admin-recovery-confirm-passphrase">Confirm new passphrase</label>
+              <input id="admin-recovery-confirm-passphrase" type="password" autoComplete="new-password"
+                minLength={12} value={newConfirmation} onChange={(event) => setNewConfirmation(event.target.value)} required />
+              <button type="submit" disabled={busy}>{busy ? 'Recovering…' : 'Recover admin key'}</button>
+              <button type="button" disabled={busy} onClick={() => { setShowRecovery(false); setRecoveryInput(''); setNewPassphrase(''); setNewConfirmation(''); }}>
+                Cancel recovery
+              </button>
+            </form>
+          )}
+        </>
       ) : (
         <form onSubmit={(event) => void setupKey(event)}>
           <label htmlFor="admin-key-new-passphrase">Create a separate admin key passphrase</label>
