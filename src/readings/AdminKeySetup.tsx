@@ -79,6 +79,8 @@ export function AdminKeySetup() {
   const [confirmation, setConfirmation] = React.useState('');
   const [status, setStatus] = React.useState('Loading admin key status…');
   const [busy, setBusy] = React.useState(false);
+  const [checkingKey, setCheckingKey] = React.useState(true);
+  const [keyLoadFailed, setKeyLoadFailed] = React.useState(false);
 
   React.useEffect(() => {
     let active = true;
@@ -89,9 +91,14 @@ export function AdminKeySetup() {
         if (!active) return;
         setStoredKey(result.key ?? null);
         setStatus(result.key ? 'Enter your admin key passphrase to unlock the dashboard.' : 'Create your admin encryption key.');
+        setCheckingKey(false);
       })
       .catch((error: unknown) => {
-        if (active) setStatus(error instanceof Error ? error.message : 'Could not load admin key status.');
+        if (active) {
+          setStatus(error instanceof Error ? error.message : 'Could not load admin key status.');
+          setKeyLoadFailed(true);
+          setCheckingKey(false);
+        }
       });
     return () => { active = false; };
   }, []);
@@ -147,6 +154,15 @@ export function AdminKeySetup() {
   function lockKey() {
     setPrivateKeyPem('');
     setStatus('Admin key locked.');
+  }
+
+  if (checkingKey || keyLoadFailed) {
+    return (
+      <section className="admin-key" aria-label="Admin key vault">
+        <h2>Admin encryption key</h2>
+        <p role="status">{status}</p>
+      </section>
+    );
   }
 
   if (privateKeyPem) {
