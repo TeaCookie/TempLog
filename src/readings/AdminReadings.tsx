@@ -63,7 +63,7 @@ export function AdminReadings() {
       if (!response.ok || !Array.isArray(result.readings)) {
         throw new Error(result.error ?? 'Could not load stored readings.');
       }
-      const decryptedReadings = await decryptReadings(privateKey, result.readings);
+      const decryptedReadings = await decryptReadings(privateKeyPem, result.readings);
       setReadings(decryptedReadings);
       const count = decryptedReadings.length;
       setStatus(count === 0 ? 'No readings stored yet.' : count + ' reading' + (count === 1 ? '' : 's') + ' loaded.');
@@ -78,15 +78,10 @@ export function AdminReadings() {
   return (
     <section className="admin-readings" aria-labelledby="admin-readings-title">
       <h2 id="admin-readings-title">Admin readings</h2>
-      <p>Readings are fetched as ciphertext and decrypted in this browser. Your private key is not sent to the server.</p>
-      <form onSubmit={(event) => { event.preventDefault(); void loadReadings(); }}>
-        <label htmlFor="admin-private-key">Admin private key (PEM)</label>
-        <textarea id="admin-private-key" autoComplete="off" spellCheck={false} required
-          value={privateKey} onChange={(event) => setPrivateKey(event.target.value)} />
-        <button type="button" disabled={loading} onClick={() => void loadReadings()}>
-          {loading ? 'Loading...' : 'Load readings'}
-        </button>
-      </form>
+      <p>Readings are fetched as ciphertext and decrypted in this browser using your unlocked admin key. The private key is never sent to the server.</p>
+      <button type="button" disabled={loading} onClick={() => void loadReadings()}>
+        {loading ? 'Loading...' : 'Load readings'}
+      </button>
       <p role="status">{status}</p>
       {readings.length > 0 && (
         <ul aria-label="Decrypted readings">
