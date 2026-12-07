@@ -2,32 +2,28 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createFirebaseAuthService, type FirebaseAdminAuth } from './auth.js';
 
-test('Firebase recorder creation provisions an enrollment custom token for client MFA', async () => {
+test('Firebase recorder creation provisions an email/password account without a custom token', async () => {
   const calls: string[] = [];
   const adminAuth = {
     async createUser(input: { email: string; password: string }) { calls.push(`createUser:${input.email}`); return { uid: 'recorder-uid', email: input.email }; },
-    async createCustomToken(uid: string) { calls.push(`createCustomToken:${uid}`); return 'firebase-custom-enrollment-token'; },
     async deleteUser(uid: string) { calls.push(`deleteUser:${uid}`); },
     async updateUser() {},
     async verifyIdToken() { throw new Error('Not used'); },
   } as unknown as FirebaseAdminAuth;
   const auth = createFirebaseAuthService({ adminAuth });
   const result = await auth.createRecorder!('RECORDER@example.test', 'password', '+14155550123');
-  assert.deepEqual(result, { user: { uid: 'recorder-uid', email: 'recorder@example.test', role: 'recorder' }, enrollmentToken: 'firebase-custom-enrollment-token' });
-  assert.deepEqual(calls, ['createUser:recorder@example.test', 'createCustomToken:recorder-uid']);
+  assert.deepEqual(result, { user: { uid: 'recorder-uid', email: 'recorder@example.test', role: 'recorder' } });
+  assert.deepEqual(calls, ['createUser:recorder@example.test']);
 });
-test('Firebase recorder creation rolls back if enrollment-token provisioning fails', async () => {
-  const calls: string[] = [];
+test('Firebase recorder creation propagates account-creation errors', async () => {
   const adminAuth = {
-    async createUser() { return { uid: 'incomplete-recorder', email: 'recorder@example.test' }; },
-    async createCustomToken() { throw new Error('Custom token generation failed'); },
-    async deleteUser(uid: string) { calls.push(uid); },
+    async createUser() { throw new Error('Firebase account creation failed'); },
+    async deleteUser() { throw new Error('Not used'); },
     async updateUser() {},
     async verifyIdToken() { throw new Error('Not used'); },
   } as unknown as FirebaseAdminAuth;
   const auth = createFirebaseAuthService({ adminAuth });
-  await assert.rejects(auth.createRecorder!('recorder@example.test', 'password', '+14155550123'), /Custom token generation failed/);
-  assert.deepEqual(calls, ['incomplete-recorder']);
+  await assert.rejects(auth.createRecorder!('recorder@example.test', 'password', '+14155550123'), /Firebase account creation failed/);
 });
 
 test('Firebase verification rejects first-factor-only tokens and accepts an enrolled daily SMS factor', async () => {
