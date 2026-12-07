@@ -113,7 +113,7 @@ export function createReadingsRouter(
       kdfIterations: body?.recoveryKdfIterations,
     };
     if (typeof body?.publicKeyPem !== 'string' ||
-      !/^-----BEGIN PUBLIC KEY-----[\\s\\S]+-----END PUBLIC KEY-----\\s*$/.test(body.publicKeyPem) ||
+      !/^-----BEGIN PUBLIC KEY-----[\s\S]+-----END PUBLIC KEY-----\s*$/.test(body.publicKeyPem) ||
       body.publicKeyPem.length > 2048 ||
       !isValidEnvelope(passphraseEnvelope) || !isValidEnvelope(recoveryEnvelope)) {
       response.status(400).json({ error: 'A valid passphrase-protected key and recovery envelope are required' });
