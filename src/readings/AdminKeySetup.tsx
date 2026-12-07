@@ -2,7 +2,6 @@ import React from 'react';
 import { getApiToken } from '../auth';
 import { AdminReadings } from './AdminReadings';
 import {
-  KEY_KDF_ITERATIONS,
   createPassphraseEnvelope,
   createRecoveryEnvelope,
   generateRecoveryKey,
