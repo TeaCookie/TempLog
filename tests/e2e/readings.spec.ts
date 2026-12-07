@@ -102,6 +102,7 @@ test('the 50-row recorder saves encrypted cell metadata and decrypts it only in 
     if (savedIds.length > 0) {
       await database.query('DELETE FROM readings WHERE id = ANY($1::uuid[])', [savedIds]);
     }
+    await database.query('DELETE FROM admin_key_vault WHERE id = 1');
   }
 });
 
