@@ -9,7 +9,9 @@ import {
 
 type ReadingField = 'temp' | 'product';
 type FocusedCell = { row: number; field: ReadingField };
-type RecordedCell = { value: number; readingId: string };
+type RecordedCell =
+  | { state: 'value'; value: number; readingId: string }
+  | { state: 'empty'; readingId: string };
 
 const ROW_COUNT = 50;
 const FIELDS: ReadingField[] = ['temp', 'product'];
@@ -21,12 +23,13 @@ function toBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-async function encryptReading(value: number, cell: FocusedCell, adminPublicKey: string): Promise<string> {
+async function encryptReading(value: number | undefined, cell: FocusedCell, adminPublicKey: string, state: 'value' | 'empty' = 'value'): Promise<string> {
   const key = await crypto.subtle.importKey(
     'spki', publicKeyBytesFromPem(adminPublicKey), { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt'],
   );
   const payload = JSON.stringify({
-    value,
+    state,
+    ...(state === 'value' ? { value } : {}),
     recordedAt: new Date().toISOString(),
     row: cell.row + 1,
     field: cell.field,
@@ -35,6 +38,24 @@ async function encryptReading(value: number, cell: FocusedCell, adminPublicKey: 
     { name: 'RSA-OAEP' }, key, new TextEncoder().encode(payload),
   );
   return toBase64Url(new Uint8Array(ciphertext));
+}
+
+async function uploadCell(
+  cell: FocusedCell,
+  state: 'value' | 'empty',
+  value: number | undefined,
+  adminPublicKey: string,
+  token: string,
+): Promise<string> {
+  const ciphertext = await encryptReading(value, cell, adminPublicKey, state);
+  const response = await fetch('/api/readings', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ ciphertext }),
+  });
+  const result: { id?: string; error?: string } = await response.json();
+  if (!response.ok || !result.id) throw new Error(result.error ?? 'Could not save reading');
+  return result.id;
 }
 
 function fieldIndex(field: ReadingField): number {
@@ -55,6 +76,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
   const [focused, setFocused] = React.useState<FocusedCell>({ row: 0, field: 'temp' });
   const [value, setValue] = React.useState('');
   const [negative, setNegative] = React.useState(true);
+  const [skipProduct, setSkipProduct] = React.useState(false);
   const [status, setStatus] = React.useState('');
   const [saving, setSaving] = React.useState(false);
   const [adminPublicKey, setAdminPublicKey] = React.useState('');
@@ -127,8 +149,8 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
   function focusCell(next: FocusedCell) {
     const recorded = cells[next.row][next.field];
     setFocused(next);
-    setValue(recorded ? String(Math.abs(recorded.value)) : '');
-    if (recorded) setNegative(recorded.value < 0);
+    setValue(recorded?.state === 'value' ? String(Math.abs(recorded.value)) : '');
+    if (recorded?.state === 'value') setNegative(recorded.value < 0);
     setStatus('');
   }
 
@@ -186,25 +208,43 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
         publicKeyToUse = keyResult.publicKeyPem;
         cachedAdminPublicKey = publicKeyToUse;
       }
-      const ciphertext = await encryptReading(reading, cell, publicKeyToUse!);
-      const response = await fetch('/api/readings', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ ciphertext }),
-      });
-      const result: { id?: string; error?: string } = await response.json();
-      if (!response.ok || !result.id) throw new Error(result.error ?? 'Could not save reading');
-
-      setCells((current) => current.map((row, index) => index === cell.row
-        ? { ...row, [cell.field]: { value: reading, readingId: result.id! } }
-        : row));
-      setValue('');
+      const readingId = await uploadCell(cell, 'value', reading, publicKeyToUse!, token);
       const index = cell.row * FIELDS.length + fieldIndex(cell.field);
-      if (index < ROW_COUNT * FIELDS.length - 1) {
-        setFocused(cellAt(index + 1));
-        setStatus('Reading saved. Next cell selected.');
+      if (skipProduct && cell.field === 'temp') {
+        setCells((current) => current.map((row, rowIndex) => rowIndex === cell.row
+          ? { ...row, temp: { state: 'value', value: reading, readingId } }
+          : row));
+        setValue('');
+        const productCell: FocusedCell = { row: cell.row, field: 'product' };
+        try {
+          const emptyId = await uploadCell(productCell, 'empty', undefined, publicKeyToUse!, token);
+          setCells((current) => current.map((row, rowIndex) => rowIndex === cell.row
+            ? { ...row, product: { state: 'empty', readingId: emptyId } }
+            : row));
+          if (cell.row < ROW_COUNT - 1) {
+            setFocused({ row: cell.row + 1, field: 'temp' });
+            setStatus('Temperature saved. Product marked empty. Next row selected.');
+          } else {
+            setFocused(productCell);
+            setStatus('Temperature saved. Product marked empty. All 50 rows are complete.');
+          }
+        } catch (error) {
+          setFocused(productCell);
+          setStatus(error instanceof Error
+            ? `Temperature saved, but product could not be marked empty: ${error.message}`
+            : 'Temperature saved, but product could not be marked empty.');
+        }
       } else {
-        setStatus('Reading saved. All 50 rows are complete.');
+        setCells((current) => current.map((row, rowIndex) => rowIndex === cell.row
+          ? { ...row, [cell.field]: { state: 'value', value: reading, readingId } }
+          : row));
+        setValue('');
+        if (index < ROW_COUNT * FIELDS.length - 1) {
+          setFocused(cellAt(index + 1));
+          setStatus('Reading saved. Next cell selected.');
+        } else {
+          setStatus('Reading saved. All 50 rows are complete.');
+        }
       }
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not save reading.');
@@ -260,11 +300,11 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
                         type="button"
                         disabled={saving}
                         className={'recorder-cell' + (selected ? ' is-focused' : '')}
-                        aria-label={'Row ' + (rowIndex + 1) + ' ' + (field === 'temp' ? 'temperature' : 'product') + (recorded ? ': ' + recorded.value + ' degrees' : ': empty')}
+                        aria-label={'Row ' + (rowIndex + 1) + ' ' + (field === 'temp' ? 'temperature' : 'product') + (recorded?.state === 'value' ? ': ' + recorded.value + ' degrees' : recorded?.state === 'empty' ? ': empty' : ': not recorded')}
                         aria-pressed={selected}
                         onClick={() => focusCell({ row: rowIndex, field })}
                       >
-                        {recorded ? recorded.value.toFixed(1) + '°' : '—'}
+                        {recorded?.state === 'value' ? recorded.value.toFixed(1) + '°' : recorded?.state === 'empty' ? 'Empty' : '—'}
                       </button>
                     </td>
                   );
@@ -280,6 +320,9 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
         <output className="numpad-display" aria-label="Temperature entry">{value || '0.0'}</output>
         <button type="button" className="sign-toggle" disabled={saving} aria-pressed={negative} onClick={() => setNegative((current) => !current)}>
           {'Negative: ' + (negative ? 'On' : 'Off')}
+        </button>
+        <button type="button" className="sign-toggle" disabled={saving} aria-pressed={skipProduct} onClick={() => setSkipProduct((current) => !current)}>
+          {'Skip product: ' + (skipProduct ? 'On' : 'Off')}
         </button>
         <div className="numpad" aria-label="Number pad">
           {['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', '⌫'].map((key) => (
