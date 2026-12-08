@@ -81,7 +81,7 @@ export function createApp(auth: AuthService, database: pg.Pool = pool) {
   app.use(express.json());
   app.use(ensureRoleSchema(database));
   app.use('/api/push', createPushRouter(database));
-  app.use('/api/readings', createReadingsRouter(database, requireManagerUser, requireRole(auth, database, 'recorder'), requireAuthenticatedUser));
+  app.use('/api/readings', createReadingsRouter(database, requireManagerUser, requireAuthenticatedUser));
   app.use('/api/sessions', createSessionsRouter(database, requireManagerUser, requireRole(auth, database, 'recorder')));
   app.post('/api/auth/login', async (request, response) => {
     if (!auth.signIn) { response.status(404).json({ error: 'Use Firebase Auth to sign in' }); return; }
