@@ -35,7 +35,7 @@ export function AdminReadings({ privateKeyPem }: { privateKeyPem: string }) {
       const decrypted = await Promise.all(result.sessions.map(async record => {
         try {
           const payload = await decryptSession(record.envelope, privateKeyPem);
-          return isSessionPayload(payload) ? { record, payload } : null;
+          return isSessionPayload(payload) && payload.hourSlot === record.hourSlot ? { record, payload } : null;
         } catch { return null; }
       }));
       const valid = decrypted.filter((item): item is { record: EncryptedSessionRecord; payload: SessionPayload } => item !== null);
