@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import { Router } from 'express';
 import type { Pool } from 'pg';
 import type { RequestHandler } from 'express';
