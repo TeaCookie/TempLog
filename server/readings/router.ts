@@ -31,9 +31,6 @@ export function createReadingsRouter(
   const ensureSchema: RequestHandler = async (_request, response, next) => {
     schemaReady ??= (async () => {
       await pool.query('DROP TABLE IF EXISTS readings');
-      await pool.query(`CREATE TABLE IF NOT EXISTS readings (
-        id UUID PRIMARY KEY, ciphertext TEXT NOT NULL, uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      )`);
       await pool.query(`CREATE TABLE IF NOT EXISTS admin_key_vault (
         id SMALLINT PRIMARY KEY CHECK (id = 1),
         public_key_pem TEXT NOT NULL,
