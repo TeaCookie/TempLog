@@ -114,7 +114,7 @@ export function normalizeFingerprint(value: string): string {
 
 export async function verifyAdminKeyPair(publicKeyPem: string, privateKeyPem: string): Promise<void> {
   try {
-    const publicKeyBase64 = publicKeyPem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\\s/g, '');
+    const publicKeyBase64 = publicKeyPem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s/g, '');
     if (!publicKeyBase64 || !/^[A-Za-z0-9+/]+=*$/.test(publicKeyBase64)) {
       throw new Error('Invalid public key format.');
     }
