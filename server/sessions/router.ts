@@ -71,7 +71,6 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
           updated_at=NOW()
         WHERE sessions.account_uid=EXCLUDED.account_uid
           AND sessions.device_id=EXCLUDED.device_id
-          AND sessions.hour_slot=EXCLUDED.hour_slot
           AND sessions.status='draft'
         RETURNING id,status,uploaded_at,updated_at
       `, [id, request.authUser!.uid, body.deviceId, body.hourSlot, body.envelope.wrappedKey, body.envelope.iv, body.envelope.ciphertext]);
