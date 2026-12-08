@@ -16,31 +16,40 @@ function fromBase64Url(value: string): Uint8Array<ArrayBuffer> {
   return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
 
-async function decryptReadings(privateKeyPem: string, readings: EncryptedReading[]): Promise<DecryptedReading[]> {
+type DecryptionResult = { readings: DecryptedReading[]; failedCount: number };
+
+async function decryptReadings(privateKeyPem: string, encryptedReadings: EncryptedReading[]): Promise<DecryptionResult> {
   const privateKey = await crypto.subtle.importKey(
     'pkcs8', pemToBytes(privateKeyPem), { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['decrypt'],
   );
 
-  return Promise.all(readings.map(async ({ id, ciphertext }) => {
-    const plaintext = await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, fromBase64Url(ciphertext));
-    const reading = JSON.parse(new TextDecoder().decode(plaintext)) as {
-      value?: unknown; recordedAt?: unknown; row?: unknown; field?: unknown;
-    };
-    if (typeof reading.value !== 'number' || typeof reading.recordedAt !== 'string' ||
-      Number.isNaN(Date.parse(reading.recordedAt)) ||
-      (reading.row !== undefined && (!Number.isInteger(reading.row) || (reading.row as number) < 1 || (reading.row as number) > 50)) ||
-      (reading.field !== undefined && reading.field !== 'temp' && reading.field !== 'product') ||
-      ((reading.row === undefined) !== (reading.field === undefined))) {
-      throw new Error('A stored reading has an invalid payload.');
+  const results = await Promise.all(encryptedReadings.map(async ({ id, ciphertext }) => {
+    try {
+      const plaintext = await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, fromBase64Url(ciphertext));
+      const reading = JSON.parse(new TextDecoder().decode(plaintext)) as {
+        value?: unknown; recordedAt?: unknown; row?: unknown; field?: unknown;
+      };
+      if (typeof reading.value !== 'number' || typeof reading.recordedAt !== 'string' ||
+        Number.isNaN(Date.parse(reading.recordedAt)) ||
+        (reading.row !== undefined && (!Number.isInteger(reading.row) || (reading.row as number) < 1 || (reading.row as number) > 50)) ||
+        (reading.field !== undefined && reading.field !== 'temp' && reading.field !== 'product') ||
+        ((reading.row === undefined) !== (reading.field === undefined))) {
+        throw new Error('A stored reading has an invalid payload.');
+      }
+      return {
+        id,
+        value: reading.value,
+        recordedAt: reading.recordedAt,
+        ...(typeof reading.row === 'number' && (reading.field === 'temp' || reading.field === 'product')
+          ? { row: reading.row, field: reading.field } : {}),
+      } satisfies DecryptedReading;
+    } catch {
+      return null;
     }
-    return {
-      id,
-      value: reading.value,
-      recordedAt: reading.recordedAt,
-      ...(typeof reading.row === 'number' && (reading.field === 'temp' || reading.field === 'product')
-        ? { row: reading.row, field: reading.field } : {}),
-    };
   }));
+
+  const decryptedReadings = results.filter((reading): reading is DecryptedReading => reading !== null);
+  return { readings: decryptedReadings, failedCount: encryptedReadings.length - decryptedReadings.length };
 }
 
 export function AdminReadings({ privateKeyPem }: { privateKeyPem: string }) {
@@ -62,10 +71,19 @@ export function AdminReadings({ privateKeyPem }: { privateKeyPem: string }) {
       if (!response.ok || !Array.isArray(result.readings)) {
         throw new Error(result.error ?? 'Could not load stored readings.');
       }
-      const decryptedReadings = await decryptReadings(privateKeyPem, result.readings);
+      const { readings: decryptedReadings, failedCount } = await decryptReadings(privateKeyPem, result.readings);
       setReadings(decryptedReadings);
       const count = decryptedReadings.length;
-      setStatus(count === 0 ? 'No readings stored yet.' : count + ' reading' + (count === 1 ? '' : 's') + ' loaded.');
+      if (result.readings.length === 0) {
+        setStatus('No readings stored yet.');
+      } else if (failedCount === 0) {
+        setStatus(count + ' reading' + (count === 1 ? '' : 's') + ' loaded.');
+      } else if (count === 0) {
+        setStatus('Could not decrypt any of ' + result.readings.length + ' readings. The encrypted readings remain stored.');
+      } else {
+        setStatus(count + ' of ' + result.readings.length + ' readings loaded. ' +
+          failedCount + ' could not be decrypted. The encrypted readings remain stored.');
+      }
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not decrypt stored readings.');
     } finally {
