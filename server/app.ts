@@ -3,6 +3,7 @@ import pg from 'pg';
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { createPushRouter } from './push/router.js';
 import { createReadingsRouter } from './readings/router.js';
+import { createSessionsRouter } from './sessions/router.js';
 import { createAuthService, type AuthService, type AuthUser, type UserRole } from './auth.js';
 
 const { Pool } = pg;
@@ -81,6 +82,7 @@ export function createApp(auth: AuthService, database: pg.Pool = pool) {
   app.use(ensureRoleSchema(database));
   app.use('/api/push', createPushRouter(database));
   app.use('/api/readings', createReadingsRouter(database, requireManagerUser, requireRole(auth, database, 'recorder'), requireAuthenticatedUser));
+  app.use('/api/sessions', createSessionsRouter(database, requireManagerUser, requireRole(auth, database, 'recorder')));
   app.post('/api/auth/login', async (request, response) => {
     if (!auth.signIn) { response.status(404).json({ error: 'Use Firebase Auth to sign in' }); return; }
     const body = request.body as { email?: unknown; password?: unknown } | undefined;
@@ -128,7 +130,6 @@ export function createApp(auth: AuthService, database: pg.Pool = pool) {
       response.status(204).end();
     } catch { response.status(503).json({ error: 'Could not disable recorder account' }); }
   });
-  app.get('/api/sessions', requireManagerUser, (_request, response) => response.json({ sessions: [] }));
   app.get('/api/health', async (_request, response) => {
     try { await database.query('SELECT 1'); response.json({ status: 'ok', database: 'Postgres', currentTime: clock.now().toISOString() }); }
     catch { response.status(503).json({ status: 'unavailable', database: 'Postgres' }); }
