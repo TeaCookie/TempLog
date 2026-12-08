@@ -81,7 +81,7 @@ test('the 50-row recorder saves encrypted cell metadata and the admin can recove
     await expect(page.getByText('Row 1 · Product')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Row 1 temperature: -16.4 degrees' })).toBeVisible();
 
-    await page.getByRole('button', { name: 'Row 4 product: empty' }).click();
+    await page.getByRole('button', { name: 'Row 4 product: not recorded' }).click();
     await page.keyboard.press('ArrowUp');
     await expect(page.getByText('Row 3 · Product')).toBeVisible();
     await page.getByRole('button', { name: 'Negative: On' }).click();
@@ -96,6 +96,33 @@ test('the 50-row recorder saves encrypted cell metadata and the admin can recove
     savedIds.push(secondResult.id);
     await expect(page.getByText('Row 4 · Temp')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Row 3 product: 2 degrees' })).toBeVisible();
+
+    await expect(page.getByRole('button', { name: 'Skip product: Off' })).toBeVisible();
+    await page.getByRole('button', { name: 'Skip product: Off' }).click();
+    await page.getByRole('button', { name: '1', exact: true }).click();
+    await page.getByRole('button', { name: '2', exact: true }).click();
+    const skippedTempSave = page.waitForResponse((response) =>
+      response.url().endsWith('/api/readings') && response.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Save & next' }).click();
+    const skippedTempResponse = await skippedTempSave;
+    expect(skippedTempResponse.ok()).toBe(true);
+    savedIds.push((await skippedTempResponse.json() as { id: string }).id);
+    await expect(page.getByText('Row 5 · Temp')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Row 4 product: empty' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Row 5 product: not recorded' })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Skip product: On' }).click();
+    await page.getByRole('button', { name: 'Row 4 temperature: 12 degrees' }).click();
+    await page.getByRole('button', { name: 'Clear' }).click();
+    await page.getByRole('button', { name: '1', exact: true }).click();
+    await page.getByRole('button', { name: '3', exact: true }).click();
+    const revisedTempSave = page.waitForResponse((response) =>
+      response.url().endsWith('/api/readings') && response.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Save & next' }).click();
+    const revisedTempResponse = await revisedTempSave;
+    expect(revisedTempResponse.ok()).toBe(true);
+    savedIds.push((await revisedTempResponse.json() as { id: string }).id);
+    await expect(page.getByRole('button', { name: 'Row 4 temperature: 13 degrees' })).toBeVisible();
 
     await page.route('**/api/readings/public-key', async (route) => {
       const response = await route.fetch();
@@ -177,12 +204,19 @@ test('the 50-row recorder saves encrypted cell metadata and the admin can recove
       const fetchRequest = await fetchReadings;
       expect(fetchRequest.postData()).toBeNull();
       await expect(freshPage.locator('.admin-readings p[role="status"]'))
-        .toHaveText('2 of 3 readings loaded. 1 could not be decrypted. The encrypted readings remain stored.');
-      await expect(freshPage.getByRole('list', { name: 'Decrypted readings' }).getByRole('listitem')).toHaveCount(2);
-      await expect(freshPage.getByTestId('decrypted-location').nth(0)).toHaveText('Row 3 · Product: ');
-      await expect(freshPage.getByTestId('decrypted-value').nth(0)).toHaveText('2 °C');
-      await expect(freshPage.getByTestId('decrypted-location').nth(1)).toHaveText('Row 1 · Temp: ');
-      await expect(freshPage.getByTestId('decrypted-value').nth(1)).toHaveText('-16.4 °C');
+        .toHaveText('5 of 6 readings loaded. 1 could not be decrypted. The encrypted readings remain stored.');
+      const history = freshPage.getByRole('list', { name: 'Decrypted readings' }).getByRole('listitem');
+      await expect(history).toHaveCount(5);
+      await expect(freshPage.getByTestId('decrypted-location').nth(0)).toHaveText('Row 4 · Temp: ');
+      await expect(freshPage.getByTestId('decrypted-value').nth(0)).toHaveText('13 °C');
+      await expect(freshPage.getByTestId('decrypted-location').nth(1)).toHaveText('Row 4 · Product: ');
+      await expect(freshPage.getByTestId('decrypted-value').nth(1)).toHaveText('Empty');
+      await expect(freshPage.getByTestId('decrypted-location').nth(2)).toHaveText('Row 4 · Temp: ');
+      await expect(freshPage.getByTestId('decrypted-value').nth(2)).toHaveText('12 °C');
+      await expect(freshPage.getByTestId('decrypted-location').nth(3)).toHaveText('Row 3 · Product: ');
+      await expect(freshPage.getByTestId('decrypted-value').nth(3)).toHaveText('2 °C');
+      await expect(freshPage.getByTestId('decrypted-location').nth(4)).toHaveText('Row 1 · Temp: ');
+      await expect(freshPage.getByTestId('decrypted-value').nth(4)).toHaveText('-16.4 °C');
     } finally {
       await freshContext.close();
     }
