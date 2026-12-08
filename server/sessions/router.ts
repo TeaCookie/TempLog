@@ -45,7 +45,10 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         CHECK (date_trunc('hour', hour_slot) = hour_slot)
       )
-    `).then(() => pool.query('CREATE INDEX IF NOT EXISTS sessions_hour_slot_idx ON sessions (hour_slot DESC)'));
+    `).then(async () => {
+      await pool.query('CREATE INDEX IF NOT EXISTS sessions_hour_slot_idx ON sessions (hour_slot DESC)');
+      await pool.query("DELETE FROM sessions WHERE uploaded_at < NOW() - INTERVAL '90 days'");
+    });
     try { await schemaReady; next(); }
     catch { schemaReady = undefined; response.status(503).json({ error: 'Session storage is unavailable' }); }
   };
