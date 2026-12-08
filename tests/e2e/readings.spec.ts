@@ -45,7 +45,13 @@ test('the 50-row recorder saves encrypted cell metadata and the admin can recove
 
     await page.getByLabel('Email').fill('recorder@example.test');
     await page.getByLabel('Password').fill('recorder-test-password');
+    const recorderKeyResponsePromise = page.waitForResponse((response) =>
+      response.url().endsWith('/api/readings/public-key') && response.request().method() === 'GET');
     await page.getByRole('button', { name: 'Sign in' }).click();
+    const recorderKeyResponse = await recorderKeyResponsePromise;
+    const recorderKeyPayload = await recorderKeyResponse.json() as Record<string, unknown>;
+    expect(Object.keys(recorderKeyPayload)).toEqual(['publicKeyPem']);
+    expect(JSON.stringify(recorderKeyPayload)).not.toContain('PRIVATE KEY');
 
     const table = page.getByRole('table', { name: '50 numbered temperature rows' });
     await expect(table.locator('tbody tr')).toHaveCount(50);
