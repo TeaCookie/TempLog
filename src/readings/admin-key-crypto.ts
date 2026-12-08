@@ -96,11 +96,14 @@ export async function unlockWithRecoveryKey(envelope: KeyEnvelope, recoveryKey: 
 
 export const ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY = 'templog.admin-public-key-fingerprint';
 
-export async function getPublicKeyFingerprint(publicKeyPem: string): Promise<string> {
-  const base64 = publicKeyPem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s/g, '');
+export function publicKeyBytesFromPem(pem: string): Uint8Array<ArrayBuffer> {
+  const base64 = pem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\\s/g, '');
   if (!base64 || !/^[A-Za-z0-9+/]+=*$/.test(base64)) throw new Error('Invalid admin public key.');
-  const binary = atob(base64);
-  const publicKeyBytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  return Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
+}
+
+export async function getPublicKeyFingerprint(publicKeyPem: string): Promise<string> {
+  const publicKeyBytes = publicKeyBytesFromPem(publicKeyPem);
   const digest = await crypto.subtle.digest('SHA-256', publicKeyBytes);
   const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0'))
     .join('').toUpperCase();
@@ -114,11 +117,7 @@ export function normalizeFingerprint(value: string): string {
 
 export async function verifyAdminKeyPair(publicKeyPem: string, privateKeyPem: string): Promise<void> {
   try {
-    const publicKeyBase64 = publicKeyPem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s/g, '');
-    if (!publicKeyBase64 || !/^[A-Za-z0-9+/]+=*$/.test(publicKeyBase64)) {
-      throw new Error('Invalid public key format.');
-    }
-    const publicKeyDer = Uint8Array.from(atob(publicKeyBase64), (character) => character.charCodeAt(0));
+    const publicKeyDer = publicKeyBytesFromPem(publicKeyPem);
     const publicKey = await crypto.subtle.importKey(
       'spki', publicKeyDer, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt'],
     );

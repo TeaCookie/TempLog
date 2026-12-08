@@ -187,8 +187,10 @@ export function AdminKeySetup() {
       setNewConfirmation('');
       setShowRecovery(false);
       setStatus('Admin key recovered. Your new passphrase is now active.');
-    } catch {
-      setStatus('Recovery failed. Check the printed recovery key and try again.');
+    } catch (error) {
+      setStatus(error instanceof Error && error.message.includes('does not match')
+        ? error.message
+        : 'Recovery failed. Check the printed recovery key and try again.');
     } finally { setBusy(false); }
   }
 

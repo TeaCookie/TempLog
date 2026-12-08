@@ -4,6 +4,7 @@ import {
   ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY,
   getPublicKeyFingerprint,
   normalizeFingerprint,
+  publicKeyBytesFromPem,
 } from './admin-key-crypto';
 
 type ReadingField = 'temp' | 'product';
@@ -14,12 +15,6 @@ const ROW_COUNT = 50;
 const FIELDS: ReadingField[] = ['temp', 'product'];
 let cachedAdminPublicKey: string | undefined;
 
-function pemToBytes(pem: string): Uint8Array<ArrayBuffer> {
-  const base64 = pem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s/g, '');
-  const binary = atob(base64);
-  return Uint8Array.from(binary, (character) => character.charCodeAt(0));
-}
-
 function toBase64Url(bytes: Uint8Array): string {
   let binary = '';
   for (const byte of bytes) binary += String.fromCharCode(byte);
@@ -28,7 +23,7 @@ function toBase64Url(bytes: Uint8Array): string {
 
 async function encryptReading(value: number, cell: FocusedCell, adminPublicKey: string): Promise<string> {
   const key = await crypto.subtle.importKey(
-    'spki', pemToBytes(adminPublicKey), { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt'],
+    'spki', publicKeyBytesFromPem(adminPublicKey), { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt'],
   );
   const payload = JSON.stringify({
     value,
