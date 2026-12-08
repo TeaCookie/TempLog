@@ -2,7 +2,7 @@ import React from 'react';
 import { getApiToken } from '../auth';
 
 type EncryptedReading = { id: string; ciphertext: string };
-type DecryptedReading = { id: string; value: number; recordedAt: string; row?: number; field?: 'temp' | 'product' };
+type DecryptedReading = { id: string; state: 'value' | 'empty'; value?: number; recordedAt: string; row?: number; field?: 'temp' | 'product' };
 
 function pemToBytes(pem: string): Uint8Array<ArrayBuffer> {
   const base64 = pem.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\s/g, '');
@@ -27,9 +27,13 @@ async function decryptReadings(privateKeyPem: string, encryptedReadings: Encrypt
     try {
       const plaintext = await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, fromBase64Url(ciphertext));
       const reading = JSON.parse(new TextDecoder().decode(plaintext)) as {
-        value?: unknown; recordedAt?: unknown; row?: unknown; field?: unknown;
+        state?: unknown; value?: unknown; recordedAt?: unknown; row?: unknown; field?: unknown;
       };
-      if (typeof reading.value !== 'number' || typeof reading.recordedAt !== 'string' ||
+      const state = reading.state ?? 'value';
+      if ((state !== 'value' && state !== 'empty') ||
+        (state === 'value' && typeof reading.value !== 'number') ||
+        (state === 'empty' && reading.value !== undefined) ||
+        typeof reading.recordedAt !== 'string' ||
         Number.isNaN(Date.parse(reading.recordedAt)) ||
         (reading.row !== undefined && (!Number.isInteger(reading.row) || (reading.row as number) < 1 || (reading.row as number) > 50)) ||
         (reading.field !== undefined && reading.field !== 'temp' && reading.field !== 'product') ||
@@ -38,7 +42,8 @@ async function decryptReadings(privateKeyPem: string, encryptedReadings: Encrypt
       }
       return {
         id,
-        value: reading.value,
+        state,
+        ...(state === 'value' ? { value: reading.value as number } : {}),
         recordedAt: reading.recordedAt,
         ...(typeof reading.row === 'number' && (reading.field === 'temp' || reading.field === 'product')
           ? { row: reading.row, field: reading.field } : {}),
@@ -108,7 +113,7 @@ export function AdminReadings({ privateKeyPem }: { privateKeyPem: string }) {
                   {'Row ' + reading.row + ' · ' + (reading.field === 'temp' ? 'Temp' : 'Product') + ': '}
                 </span>
               )}
-              <output data-testid="decrypted-value">{reading.value} &deg;C</output>
+              <output data-testid="decrypted-value">{reading.state === 'empty' ? 'Empty' : <>{reading.value} &deg;C</>}</output>
               {' - '}
               <time data-testid="decrypted-recorded-at" dateTime={reading.recordedAt}>
                 {new Date(reading.recordedAt).toLocaleString()}
