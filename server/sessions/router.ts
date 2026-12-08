@@ -81,18 +81,18 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
 
   router.post('/:id/finalize', requireRecorder, async (request, response) => {
     const id = request.params.id;
-    const body = request.body as { envelope?: SessionEnvelope } | undefined;
+    const body = request.body as { deviceId?: unknown; envelope?: SessionEnvelope } | undefined;
     if (typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id) ||
-      !validEnvelope(body?.envelope)) {
+      !validDeviceId(body?.deviceId) || !validEnvelope(body?.envelope)) {
       response.status(400).json({ error: 'A fixed-size encrypted session is required' });
       return;
     }
     try {
       const result = await pool.query<{ id: string; status: string; uploaded_at: Date; updated_at: Date }>(`
-        UPDATE sessions SET status='final', wrapped_key=$3, iv=$4, ciphertext=$5, updated_at=NOW()
-        WHERE id=$1 AND account_uid=$2 AND status='draft'
+        UPDATE sessions SET status='final', wrapped_key=$4, iv=$5, ciphertext=$6, updated_at=NOW()
+        WHERE id=$1 AND account_uid=$2 AND device_id=$3 AND status='draft'
         RETURNING id,status,uploaded_at,updated_at
-      `, [id, request.authUser!.uid, body.envelope.wrappedKey, body.envelope.iv, body.envelope.ciphertext]);
+      `, [id, request.authUser!.uid, body.deviceId, body.envelope.wrappedKey, body.envelope.iv, body.envelope.ciphertext]);
       if (!result.rowCount) { response.status(409).json({ error: 'An active draft session was not found' }); return; }
       response.json({ session: result.rows[0] });
     } catch { response.status(503).json({ error: 'Could not finalize the encrypted session' }); }
