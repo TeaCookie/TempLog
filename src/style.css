@@ -384,3 +384,59 @@ output {
     display: none !important;
   }
 }
+
+
+.key-fingerprint,
+.key-verification {
+  display: grid;
+  gap: 0.65rem;
+  padding: 1rem;
+  background: #f7f8fa;
+  border: 1px solid #cbd5df;
+  border-radius: 0.45rem;
+}
+
+.key-fingerprint p,
+.key-verification p {
+  margin: 0;
+  color: #536178;
+  line-height: 1.45;
+}
+
+.key-fingerprint code,
+.key-verification code {
+  display: block;
+  padding: 0.85rem;
+  overflow-wrap: anywhere;
+  color: #172033;
+  background: #fff;
+  border: 1px solid #cbd5df;
+  border-radius: 0.35rem;
+  font-family: ui-monospace, monospace;
+  font-size: 0.95rem;
+  line-height: 1.6;
+  user-select: all;
+}
+
+.key-verification h3 {
+  margin: 0;
+}
+
+.key-verification form {
+  display: grid;
+  gap: 0.5rem;
+}
+
+.key-verification input,
+.key-verification button {
+  min-height: 2.75rem;
+  padding: 0.65rem 0.8rem;
+  font: inherit;
+}
+
+.key-verification button {
+  color: #fff;
+  background: #153d4b;
+  border: 0;
+  border-radius: 0.35rem;
+}

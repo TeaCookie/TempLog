@@ -302,7 +302,7 @@ function App() {
           ) : (
             <>
               <p>Your recorder account cannot open the manager dashboard.</p>
-              <ReadingForm />
+              <ReadingForm requireKeyVerification />
             </>
           )}
           <button type="button" onClick={() => void submitSignOut()}>Sign out</button>

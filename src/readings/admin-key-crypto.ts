@@ -92,3 +92,21 @@ export async function unlockWithRecoveryKey(envelope: KeyEnvelope, recoveryKey: 
   if (!/^[A-Za-z0-9_-]{43}$/.test(recoveryKey)) throw new Error('Invalid recovery key.');
   return pemFromBytes(await decryptPrivateKey(envelope, recoveryKey), 'PRIVATE KEY');
 }
+
+
+export const ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY = 'templog.admin-public-key-fingerprint';
+
+export async function getPublicKeyFingerprint(publicKeyPem: string): Promise<string> {
+  const base64 = publicKeyPem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\\s/g, '');
+  if (!base64 || !/^[A-Za-z0-9+/]+=*$/.test(base64)) throw new Error('Invalid admin public key.');
+  const binary = atob(base64);
+  const publicKeyBytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+  const digest = await crypto.subtle.digest('SHA-256', publicKeyBytes);
+  const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0'))
+    .join('').toUpperCase();
+  return hex.match(/.{1,4}/g)?.join(' ') ?? hex;
+}
+
+export function normalizeFingerprint(value: string): string {
+  return value.replace(/[^A-Fa-f0-9]/g, '').toUpperCase();
+}

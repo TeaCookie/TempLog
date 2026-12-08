@@ -4,12 +4,30 @@ import { AdminReadings } from './AdminReadings';
 import {
   createPassphraseEnvelope,
   createRecoveryEnvelope,
+  getPublicKeyFingerprint,
   generateRecoveryKey,
   pemFromBytes,
   unlockWithPassphrase,
   unlockWithRecoveryKey,
   type KeyEnvelope,
 } from './admin-key-crypto';
+
+function AdminPublicKeyFingerprint({ publicKeyPem }: { publicKeyPem: string }) {
+  const [fingerprint, setFingerprint] = React.useState('');
+  React.useEffect(() => {
+    let active = true;
+    void getPublicKeyFingerprint(publicKeyPem)
+      .then((value) => { if (active) setFingerprint(value); })
+      .catch(() => { if (active) setFingerprint('Could not calculate fingerprint.'); });
+    return () => { active = false; };
+  }, [publicKeyPem]);
+  return (
+    <div className="key-fingerprint">
+      <p>Share this SHA-256 fingerprint with recorder users. They must compare it with the fingerprint on their device before recording.</p>
+      <code aria-label="Admin public key fingerprint">{fingerprint || 'Calculating fingerprint…'}</code>
+    </div>
+  );
+}
 
 type StoredAdminKey = KeyEnvelope & {
   publicKeyPem: string;
@@ -223,6 +241,7 @@ export function AdminKeySetup() {
     return (
       <section className="admin-key" aria-label="Admin key vault">
         <p role="status">{status}</p>
+        {storedKey && <AdminPublicKeyFingerprint publicKeyPem={storedKey.publicKeyPem} />}
         <button type="button" onClick={lockKey}>Lock admin key</button>
         <p>{storedKey?.recoveryEncryptedPrivateKey
           ? 'A printed recovery key is configured. You can replace it if you need a fresh copy.'
@@ -239,6 +258,7 @@ export function AdminKeySetup() {
     <section className="admin-key" aria-labelledby="admin-key-title">
       <h2 id="admin-key-title">Admin encryption key</h2>
       <p>The private key is encrypted in your browser with a separate passphrase. Only encrypted key envelopes and the public key are stored on the server. Your login password does not protect or change this key.</p>
+      {storedKey && <AdminPublicKeyFingerprint publicKeyPem={storedKey.publicKeyPem} />}
       {storedKey ? (
         <>
           {!showRecovery ? (
