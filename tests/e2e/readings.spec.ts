@@ -113,6 +113,7 @@ test('the 50-row recorder saves encrypted cell metadata and the admin can recove
 
     await page.getByRole('button', { name: 'Skip product: On' }).click();
     await page.getByRole('button', { name: 'Row 4 temperature: 12 degrees' }).click();
+    await page.getByRole('button', { name: 'Clear' }).click();
     await page.getByRole('button', { name: '1', exact: true }).click();
     await page.getByRole('button', { name: '3', exact: true }).click();
     const revisedTempSave = page.waitForResponse((response) =>
