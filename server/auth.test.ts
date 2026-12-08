@@ -83,6 +83,12 @@ test('active recorders can create encrypted drafts but managers cannot upload th
   });
   assert.equal(response.status, 200);
   assert.equal((await response.json() as { session: { status: string } }).session.status, 'draft');
+  const finalized = await fetch(`${baseUrl}/api/sessions/123e4567-e89b-42d3-a456-426614174001/finalize`, {
+    method: 'POST', headers: { Authorization: `Bearer ${recorder}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ envelope }),
+  });
+  assert.equal(finalized.status, 200);
+  assert.equal((await finalized.json() as { session: { status: string } }).session.status, 'final');
   const manager = await login('manager@example.test', 'manager-password');
   const forbidden = await fetch(`${baseUrl}/api/sessions/123e4567-e89b-42d3-a456-426614174001/draft`, {
     method: 'PUT', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
