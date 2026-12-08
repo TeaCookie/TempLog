@@ -42,8 +42,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
         iv TEXT NOT NULL,
         ciphertext TEXT NOT NULL,
         uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        CHECK (date_trunc('hour', hour_slot) = hour_slot)
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
     `).then(async () => {
       await pool.query('CREATE INDEX IF NOT EXISTS sessions_hour_slot_idx ON sessions (hour_slot DESC)');
