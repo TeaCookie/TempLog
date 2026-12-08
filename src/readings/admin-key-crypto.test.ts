@@ -1,7 +1,6 @@
 import { createHash, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import assert from 'node:assert/strict';
 import { getPublicKeyFingerprint, normalizeFingerprint, verifyAdminKeyPair } from './admin-key-crypto';
 
 test('public key fingerprint matches the SHA-256 digest of its DER public key', async () => {
