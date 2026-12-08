@@ -95,6 +95,21 @@ test('active recorders can create encrypted drafts but managers cannot upload th
   });
   assert.equal(forbidden.status, 403);
 });
+test('unknown and disabled accounts cannot upload encrypted sessions', async () => {
+  const envelope = { version: 1, wrappedKey: 'A'.repeat(342), iv: 'A'.repeat(16), ciphertext: 'A'.repeat(87_403) };
+  const body = { deviceId: '123e4567-e89b-42d3-a456-426614174000', hourSlot: '2026-12-07T12:00:00.000Z', envelope };
+  const token = await login('recorder@example.test', 'recorder-password');
+  roles.delete('recorder@example.test');
+  const path = '/api/sessions/123e4567-e89b-42d3-a456-426614174001/draft';
+  const request = () => fetch(baseUrl + path, {
+    method: 'PUT', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  assert.equal((await request()).status, 403);
+  await login('recorder@example.test', 'recorder-password');
+  roles.get('recorder@example.test')!.active = false;
+  assert.equal((await request()).status, 403);
+  assert.equal((await get('/api/auth/me', token)).status, 403);
+});
 test('a manager can create a recorder and cannot create or promote a manager', async () => {
   const manager = await login('manager@example.test', 'manager-password');
   const response = await fetch(`${baseUrl}/api/recorders`, { method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'new-recorder@example.test', password: 'new-password', phoneNumber: '+14155550123' }) });
