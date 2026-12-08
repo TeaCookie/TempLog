@@ -63,7 +63,7 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await page.getByLabel('Admin key passphrase').fill('separate-admin-passphrase-123');
     await page.getByRole('button', { name: 'Unlock admin key' }).click();
     await page.getByRole('button', { name: 'Load sessions' }).click();
-    await expect(page.getByRole('heading', { name: /Session/ })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Admin sessions' })).toBeVisible();
     await expect(page.getByText(/Row 1.*Temp: -16.4 °C/)).toBeVisible();
   } finally {
     if (sessionId) await database.query('DELETE FROM sessions WHERE id=$1', [sessionId]);
