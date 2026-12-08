@@ -9,6 +9,7 @@ import {
   pemFromBytes,
   unlockWithPassphrase,
   unlockWithRecoveryKey,
+  verifyAdminKeyPair,
   type KeyEnvelope,
 } from './admin-key-crypto';
 
@@ -145,11 +146,14 @@ export function AdminKeySetup() {
     setStatus('Unlocking admin key…');
     try {
       const unlocked = await unlockWithPassphrase(storedKey, passphrase);
+      await verifyAdminKeyPair(storedKey.publicKeyPem, unlocked);
       setPrivateKeyPem(unlocked);
       setPassphrase('');
       setStatus('Admin key unlocked on this device.');
-    } catch {
-      setStatus('Could not unlock the admin key. Check your passphrase and try again.');
+    } catch (error) {
+      setStatus(error instanceof Error && error.message.includes('does not match')
+        ? error.message
+        : 'Could not unlock the admin key. Check your passphrase and try again.');
     } finally { setBusy(false); }
   }
 
@@ -172,6 +176,7 @@ export function AdminKeySetup() {
         kdfIterations: storedKey.recoveryKdfIterations,
       };
       const recoveredPrivateKey = await unlockWithRecoveryKey(recoveryEnvelope, recoveryInput.trim());
+      await verifyAdminKeyPair(storedKey.publicKeyPem, recoveredPrivateKey);
       const passphraseEnvelope = await createPassphraseEnvelope(recoveredPrivateKey, newPassphrase);
       const response = await apiRequest('/api/readings/admin-key/passphrase', jsonBody(passphraseEnvelope));
       await requireSuccess(response, 'Could not update the admin passphrase.');
@@ -258,7 +263,6 @@ export function AdminKeySetup() {
     <section className="admin-key" aria-labelledby="admin-key-title">
       <h2 id="admin-key-title">Admin encryption key</h2>
       <p>The private key is encrypted in your browser with a separate passphrase. Only encrypted key envelopes and the public key are stored on the server. Your login password does not protect or change this key.</p>
-      {storedKey && <AdminPublicKeyFingerprint publicKeyPem={storedKey.publicKeyPem} />}
       {storedKey ? (
         <>
           {!showRecovery ? (

@@ -110,3 +110,24 @@ export async function getPublicKeyFingerprint(publicKeyPem: string): Promise<str
 export function normalizeFingerprint(value: string): string {
   return value.replace(/[^A-Fa-f0-9]/g, '').toUpperCase();
 }
+
+
+export async function verifyAdminKeyPair(publicKeyPem: string, privateKeyPem: string): Promise<void> {
+  const publicKeyBase64 = publicKeyPem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s/g, '');
+  if (!publicKeyBase64 || !/^[A-Za-z0-9+/]+=*$/.test(publicKeyBase64)) {
+    throw new Error('The admin public key is invalid.');
+  }
+  const publicKeyDer = Uint8Array.from(atob(publicKeyBase64), (character) => character.charCodeAt(0));
+  const publicKey = await crypto.subtle.importKey(
+    'spki', publicKeyDer, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt'],
+  );
+  const privateKey = await crypto.subtle.importKey(
+    'pkcs8', privateKeyBytesFromPem(privateKeyPem), { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['decrypt'],
+  );
+  const challenge = crypto.getRandomValues(new Uint8Array(32));
+  const encrypted = await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, publicKey, challenge);
+  const decrypted = new Uint8Array(await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, encrypted));
+  if (decrypted.length !== challenge.length || decrypted.some((byte, index) => byte !== challenge[index])) {
+    throw new Error('The admin public key does not match the unlocked private key. Do not share this fingerprint.');
+  }
+}
