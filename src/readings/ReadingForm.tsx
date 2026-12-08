@@ -176,6 +176,50 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
     setStatus('');
   }
 
+  async function markProductEmpty() {
+    const cell = focused;
+    if (cell.field !== 'product') return;
+    setSaving(true);
+    setStatus('');
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Sign-in is required to mark a product empty.');
+      let publicKeyToUse = cachedAdminPublicKey;
+      if (requireKeyVerification) {
+        if (keyTrustStatus !== 'trusted' || !adminPublicKey) {
+          throw new Error('Verify the manager public key fingerprint before recording.');
+        }
+        publicKeyToUse = adminPublicKey;
+      } else if (!publicKeyToUse) {
+        const keyResponse = await fetch('/api/readings/public-key', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        const keyResult = await keyResponse.json() as { publicKeyPem?: string; error?: string };
+        if (!keyResponse.ok || !keyResult.publicKeyPem) {
+          throw new Error(keyResult.error ?? 'The manager encryption key is not available.');
+        }
+        publicKeyToUse = keyResult.publicKeyPem;
+        cachedAdminPublicKey = publicKeyToUse;
+      }
+      const readingId = await uploadCell(cell, 'empty', undefined, publicKeyToUse!, token);
+      setCells((current) => current.map((row, rowIndex) => rowIndex === cell.row
+        ? { ...row, product: { state: 'empty', readingId } }
+        : row));
+      setValue('');
+      if (cell.row < ROW_COUNT - 1) {
+        setFocused({ row: cell.row + 1, field: 'temp' });
+        setStatus('Product marked empty. Next row selected.');
+      } else {
+        setStatus('Product marked empty. All 50 rows are complete.');
+      }
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not mark product empty.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function saveReading() {
     const cell = focused;
     const entered = value.trim();
@@ -333,6 +377,10 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
           ))}
         </div>
         <div className="recorder-actions">
+          {skipProduct && focused.field === 'product' && (
+            <button type="button" disabled={saving || (requireKeyVerification && keyTrustStatus !== 'trusted')}
+              onClick={() => void markProductEmpty()}>Mark empty & next</button>
+          )}
           <button type="button" disabled={saving} onClick={() => moveFocus(0, -1)} aria-label="Previous cell">←</button>
           <button type="button" disabled={saving} onClick={() => moveFocus(-1, 0)} aria-label="Previous row">↑</button>
           <button type="button" disabled={saving} onClick={() => moveFocus(1, 0)} aria-label="Next row">↓</button>
