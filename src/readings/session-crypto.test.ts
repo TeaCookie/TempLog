@@ -12,8 +12,8 @@ test('session encryption round-trips a complete payload in a fixed-size cipherte
   const privateDer = await crypto.subtle.exportKey('pkcs8', pair.privateKey);
   const pem = (bytes: ArrayBuffer, label: string) => {
     const binary = String.fromCharCode(...new Uint8Array(bytes));
-    const encoded = btoa(binary).match(/.{1,64}/g)!.join('\\n');
-    return `-----BEGIN ${label}-----\\n${encoded}\\n-----END ${label}-----`;
+    const encoded = btoa(binary).match(/.{1,64}/g)!.join('\n');
+    return `-----BEGIN ${label}-----\n${encoded}\n-----END ${label}-----`;
   };
   const original = {
     rows: [{ number: 1, temp: { state: 'value', value: -16.4, history: [{ value: -16.4, recordedAt: '2026-12-07T12:00:00.000Z' }] }, product: { state: 'empty', history: [] } }],
@@ -35,6 +35,6 @@ test('session encryption rejects payloads that exceed the fixed envelope capacit
   );
   const publicDer = await crypto.subtle.exportKey('spki', pair.publicKey);
   const binary = String.fromCharCode(...new Uint8Array(publicDer));
-  const pem = `-----BEGIN PUBLIC KEY-----\\n${btoa(binary)}\\n-----END PUBLIC KEY-----`;
+  const pem = `-----BEGIN PUBLIC KEY-----\n${btoa(binary)}\n-----END PUBLIC KEY-----`;
   await assert.rejects(() => encryptSession({ value: 'x'.repeat(70_000) }, pem), /too large/);
 });
