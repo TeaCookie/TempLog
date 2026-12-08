@@ -81,7 +81,7 @@ test('the 50-row recorder saves encrypted cell metadata and the admin can recove
     await expect(page.getByText('Row 1 · Product')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Row 1 temperature: -16.4 degrees' })).toBeVisible();
 
-    await page.getByRole('button', { name: 'Row 4 product: empty' }).click();
+    await page.getByRole('button', { name: 'Row 4 product: not recorded' }).click();
     await page.keyboard.press('ArrowUp');
     await expect(page.getByText('Row 3 · Product')).toBeVisible();
     await page.getByRole('button', { name: 'Negative: On' }).click();
