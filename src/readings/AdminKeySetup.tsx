@@ -236,6 +236,7 @@ export function AdminKeySetup() {
         <p><strong>Print this now and store it somewhere physically secure.</strong> It is the only way to recover the admin private key if this device and its passphrase are lost.</p>
         <code className="recovery-key-value" aria-label="Recovery key">{recoveryKeyToPrint}</code>
         <p>This key can restore access on a fresh device and remains valid until you generate a replacement. It is shown only once and is never sent to the server.</p>
+        {storedKey && <AdminPublicKeyFingerprint publicKeyPem={storedKey.publicKeyPem} />}
         <button type="button" onClick={() => window.print()}>Print recovery key</button>
         <button type="button" onClick={() => setRecoveryKeyToPrint(null)}>I've stored my recovery key</button>
       </section>
