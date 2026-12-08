@@ -50,14 +50,22 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     });
     try {
       await schemaReady;
-      await pool.query("DELETE FROM sessions WHERE uploaded_at < NOW() - INTERVAL '90 days'");
       next();
     } catch { schemaReady = undefined; response.status(503).json({ error: 'Session storage is unavailable' }); }
   };
 
   router.use(ensureSchema);
+  const enforceRetention: RequestHandler = async (_request, response, next) => {
+    try {
+      await pool.query("DELETE FROM sessions WHERE uploaded_at < NOW() - INTERVAL '90 days'");
+      next();
+    } catch {
+      response.status(503).json({ error: 'Session retention cleanup is unavailable' });
+    }
+  };
 
-  router.put('/:id/draft', requireRecorder, async (request, response) => {
+
+  router.put('/:id/draft', requireRecorder, enforceRetention, async (request, response) => {
     const id = request.params.id;
     const body = request.body as { deviceId?: unknown; hourSlot?: unknown; envelope?: SessionEnvelope } | undefined;
     if (typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id) ||
@@ -82,7 +90,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     } catch { response.status(503).json({ error: 'Could not save the encrypted session draft' }); }
   });
 
-  router.post('/:id/finalize', requireRecorder, async (request, response) => {
+  router.post('/:id/finalize', requireRecorder, enforceRetention, async (request, response) => {
     const id = request.params.id;
     const body = request.body as { deviceId?: unknown; envelope?: SessionEnvelope } | undefined;
     if (typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id) ||
@@ -101,7 +109,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     } catch { response.status(503).json({ error: 'Could not finalize the encrypted session' }); }
   });
 
-  router.get('/', requireManager, async (_request, response) => {
+  router.get('/', requireManager, enforceRetention, async (_request, response) => {
     try {
       const result = await pool.query<{
         id: string; account_uid: string; device_id: string; hour_slot: Date; status: 'draft' | 'final';
