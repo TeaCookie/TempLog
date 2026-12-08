@@ -51,6 +51,11 @@ test('the 50-row recorder saves encrypted cell metadata and the admin can recove
     await expect(table.locator('tbody tr')).toHaveCount(50);
     await expect(page.getByText('Row 1 · Temp')).toBeVisible();
     await expect(page.getByLabel('Downloaded admin public key fingerprint')).toHaveText(expectedFingerprint);
+    await expect(page.getByRole('button', { name: 'Save & next' })).toBeDisabled();
+    await page.getByLabel('Fingerprint shown on manager dashboard').fill('0'.repeat(64));
+    await page.getByRole('button', { name: 'Verify fingerprint' }).click();
+    await expect(page.getByLabel('Fingerprint shown on manager dashboard')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Save & next' })).toBeDisabled();
     await page.getByLabel('Fingerprint shown on manager dashboard').fill(expectedFingerprint);
     await page.getByRole('button', { name: 'Verify fingerprint' }).click();
     await expect(page.getByText('Manager public key verified and saved on this device.')).toBeVisible();
@@ -89,11 +94,11 @@ test('the 50-row recorder saves encrypted cell metadata and the admin can recove
     await page.route('**/api/readings/public-key', async (route) => {
       const response = await route.fetch();
       const payload = await response.json() as { publicKeyPem: string };
-      const lines = payload.publicKeyPem.split('\\n');
+      const lines = payload.publicKeyPem.split('\n');
       const encodedLine = lines.findIndex((line) => /^[A-Za-z0-9+/]+=*$/.test(line));
       if (encodedLine < 0) throw new Error('Could not locate public key data for substitution test.');
       lines[encodedLine] = (lines[encodedLine][0] === 'A' ? 'B' : 'A') + lines[encodedLine].slice(1);
-      await route.fulfill({ response, json: { ...payload, publicKeyPem: lines.join('\\n') } });
+      await route.fulfill({ response, json: { ...payload, publicKeyPem: lines.join('\n') } });
     });
     await page.reload();
     await expect(page.getByRole('alert')).toContainText('differs from the key previously trusted');

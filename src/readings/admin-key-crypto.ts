@@ -97,7 +97,7 @@ export async function unlockWithRecoveryKey(envelope: KeyEnvelope, recoveryKey: 
 export const ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY = 'templog.admin-public-key-fingerprint';
 
 export async function getPublicKeyFingerprint(publicKeyPem: string): Promise<string> {
-  const base64 = publicKeyPem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\\s/g, '');
+  const base64 = publicKeyPem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s/g, '');
   if (!base64 || !/^[A-Za-z0-9+/]+=*$/.test(base64)) throw new Error('Invalid admin public key.');
   const binary = atob(base64);
   const publicKeyBytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
