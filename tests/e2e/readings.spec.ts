@@ -151,12 +151,34 @@ test('the 50-row recorder saves encrypted cell metadata and the admin can recove
       await freshPage.getByRole('button', { name: 'Unlock admin key' }).click();
       await expect(freshPage.getByRole('button', { name: 'Load readings' })).toBeVisible();
 
+      await freshPage.route('**/api/readings', async (route) => {
+        if (route.request().method() !== 'GET') {
+          await route.continue();
+          return;
+        }
+        const response = await route.fetch();
+        const payload = await response.json() as {
+          readings: Array<{ id: string; ciphertext: string }>;
+        };
+        await route.fulfill({
+          response,
+          json: {
+            ...payload,
+            readings: [...payload.readings, {
+              id: '00000000-0000-4000-8000-000000000000',
+              ciphertext: 'not-valid-ciphertext',
+            }],
+          },
+        });
+      });
       const fetchReadings = freshPage.waitForRequest((request) =>
         request.url().endsWith('/api/readings') && request.method() === 'GET');
       await freshPage.getByRole('button', { name: 'Load readings' }).click();
       const fetchRequest = await fetchReadings;
       expect(fetchRequest.postData()).toBeNull();
-      await expect(freshPage.locator('.admin-readings p[role="status"]')).toHaveText('2 readings loaded.');
+      await expect(freshPage.locator('.admin-readings p[role="status"]'))
+        .toHaveText('2 of 3 readings loaded. 1 could not be decrypted. The encrypted readings remain stored.');
+      await expect(freshPage.getByRole('list', { name: 'Decrypted readings' }).getByRole('listitem')).toHaveCount(2);
       await expect(freshPage.getByTestId('decrypted-location').nth(0)).toHaveText('Row 3 · Product: ');
       await expect(freshPage.getByTestId('decrypted-value').nth(0)).toHaveText('2 °C');
       await expect(freshPage.getByTestId('decrypted-location').nth(1)).toHaveText('Row 1 · Temp: ');
