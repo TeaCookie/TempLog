@@ -16,7 +16,7 @@ export type EncryptedSession = {
 function toBase64Url(bytes: Uint8Array): string {
   let binary = '';
   for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 function fromBase64Url(value: string): Uint8Array<ArrayBuffer> {
@@ -45,7 +45,7 @@ function decodePayload(bytes: Uint8Array): unknown {
 }
 
 export async function encryptSession(payload: unknown, publicKeyPem: string): Promise<EncryptedSession> {
-  const publicKeyBytes = Uint8Array.from(atob(publicKeyPem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\\s/g, '')), c => c.charCodeAt(0));
+  const publicKeyBytes = Uint8Array.from(atob(publicKeyPem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s/g, '')), c => c.charCodeAt(0));
   const publicKey = await crypto.subtle.importKey('spki', publicKeyBytes, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt']);
   const aesRaw = crypto.getRandomValues(new Uint8Array(AES_KEY_BYTES));
   const aesKey = await crypto.subtle.importKey('raw', aesRaw, { name: 'AES-GCM' }, false, ['encrypt']);
@@ -57,7 +57,7 @@ export async function encryptSession(payload: unknown, publicKeyPem: string): Pr
 
 export async function decryptSession(envelope: EncryptedSession, privateKeyPem: string): Promise<unknown> {
   if (envelope.version !== 1) throw new Error('Unsupported encrypted session version.');
-  const privateKeyBytes = Uint8Array.from(atob(privateKeyPem.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\\s/g, '')), c => c.charCodeAt(0));
+  const privateKeyBytes = Uint8Array.from(atob(privateKeyPem.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\s/g, '')), c => c.charCodeAt(0));
   const privateKey = await crypto.subtle.importKey('pkcs8', privateKeyBytes, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['decrypt']);
   const rawKey = await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, fromBase64Url(envelope.wrappedKey));
   const aesKey = await crypto.subtle.importKey('raw', rawKey, { name: 'AES-GCM' }, false, ['decrypt']);
