@@ -60,6 +60,8 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await page.getByLabel('Email').fill('manager@example.test');
     await page.getByLabel('Password').fill('manager-test-password');
     await page.getByRole('button', { name: 'Sign in' }).click();
+    await page.getByLabel('Admin key passphrase').fill('separate-admin-passphrase-123');
+    await page.getByRole('button', { name: 'Unlock admin key' }).click();
     await page.getByRole('button', { name: 'Load sessions' }).click();
     await expect(page.getByRole('heading', { name: /Session/ })).toBeVisible();
     await expect(page.getByText(/Row 1.*Temp: -16.4 °C/)).toBeVisible();
