@@ -11,7 +11,7 @@
     "start": "tsx server/index.ts",
     "test:e2e": "playwright test",
     "prebuild": "node scripts/fetch-vosk.mjs",
-    "test": "tsx --test src/number-parser.test.ts src/recorder-mfa.test.ts server/*.test.ts",
+    "test": "tsx --test src/number-parser.test.ts src/recorder-mfa.test.ts src/readings/admin-key-crypto.test.ts server/*.test.ts",
     "manager:access": "tsx server/provision-manager.ts"
   },
   "dependencies": {

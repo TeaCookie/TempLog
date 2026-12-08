@@ -1,3 +1,4 @@
+import { createHash, createPublicKey } from 'node:crypto';
 import { expect, test } from '@playwright/test';
 import pg from 'pg';
 
@@ -21,6 +22,9 @@ test('the 50-row recorder saves encrypted cell metadata and the admin can recove
     const keyRequest = await saveAdminKey;
     const keyRequestBody = keyRequest.postDataJSON() as Record<string, unknown>;
     expect(keyRequestBody.publicKeyPem).toContain('BEGIN PUBLIC KEY');
+    const publicKeyDer = createPublicKey(String(keyRequestBody.publicKeyPem)).export({ format: 'der', type: 'spki' });
+    const expectedFingerprint = createHash('sha256').update(publicKeyDer).digest('hex').toUpperCase().match(/.{1,4}/g)!.join(' ');
+    await expect(page.getByLabel('Admin public key fingerprint')).toHaveText(expectedFingerprint);
     expect(typeof keyRequestBody.encryptedPrivateKey).toBe('string');
     expect(keyRequestBody.passphrase).toBeUndefined();
     expect(JSON.stringify(keyRequestBody)).not.toContain('BEGIN PRIVATE KEY');
@@ -41,11 +45,26 @@ test('the 50-row recorder saves encrypted cell metadata and the admin can recove
 
     await page.getByLabel('Email').fill('recorder@example.test');
     await page.getByLabel('Password').fill('recorder-test-password');
+    const recorderKeyResponsePromise = page.waitForResponse((response) =>
+      response.url().endsWith('/api/readings/public-key') && response.request().method() === 'GET');
     await page.getByRole('button', { name: 'Sign in' }).click();
+    const recorderKeyResponse = await recorderKeyResponsePromise;
+    const recorderKeyPayload = await recorderKeyResponse.json() as Record<string, unknown>;
+    expect(Object.keys(recorderKeyPayload)).toEqual(['publicKeyPem']);
+    expect(JSON.stringify(recorderKeyPayload)).not.toContain('PRIVATE KEY');
 
     const table = page.getByRole('table', { name: '50 numbered temperature rows' });
     await expect(table.locator('tbody tr')).toHaveCount(50);
     await expect(page.getByText('Row 1 · Temp')).toBeVisible();
+    await expect(page.getByLabel('Downloaded admin public key fingerprint')).toHaveText(expectedFingerprint);
+    await expect(page.getByRole('button', { name: 'Save & next' })).toBeDisabled();
+    await page.getByLabel('Fingerprint shown on manager dashboard').fill('0'.repeat(64));
+    await page.getByRole('button', { name: 'Verify fingerprint' }).click();
+    await expect(page.getByLabel('Fingerprint shown on manager dashboard')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Save & next' })).toBeDisabled();
+    await page.getByLabel('Fingerprint shown on manager dashboard').fill(expectedFingerprint);
+    await page.getByRole('button', { name: 'Verify fingerprint' }).click();
+    await expect(page.getByText('Manager public key verified and saved on this device.')).toBeVisible();
 
     await page.getByRole('button', { name: '1', exact: true }).click();
     await page.getByRole('button', { name: '6', exact: true }).click();
@@ -77,6 +96,19 @@ test('the 50-row recorder saves encrypted cell metadata and the admin can recove
     savedIds.push(secondResult.id);
     await expect(page.getByText('Row 4 · Temp')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Row 3 product: 2 degrees' })).toBeVisible();
+
+    await page.route('**/api/readings/public-key', async (route) => {
+      const response = await route.fetch();
+      const payload = await response.json() as { publicKeyPem: string };
+      const lines = payload.publicKeyPem.split('\n');
+      const encodedLine = lines.findIndex((line) => /^[A-Za-z0-9+/]+=*$/.test(line));
+      if (encodedLine < 0) throw new Error('Could not locate public key data for substitution test.');
+      lines[encodedLine] = (lines[encodedLine][0] === 'A' ? 'B' : 'A') + lines[encodedLine].slice(1);
+      await route.fulfill({ response, json: { ...payload, publicKeyPem: lines.join('\n') } });
+    });
+    await page.reload();
+    await expect(page.getByRole('alert')).toContainText('differs from the key previously trusted');
+    await expect(page.getByRole('button', { name: 'Save & next' })).toBeDisabled();
 
     for (const id of savedIds) {
       const stored = await database.query<{ id: string; ciphertext: string; uploaded_at: Date }>(

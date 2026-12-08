@@ -92,3 +92,45 @@ export async function unlockWithRecoveryKey(envelope: KeyEnvelope, recoveryKey: 
   if (!/^[A-Za-z0-9_-]{43}$/.test(recoveryKey)) throw new Error('Invalid recovery key.');
   return pemFromBytes(await decryptPrivateKey(envelope, recoveryKey), 'PRIVATE KEY');
 }
+
+
+export const ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY = 'templog.admin-public-key-fingerprint';
+
+export function publicKeyBytesFromPem(pem: string): Uint8Array<ArrayBuffer> {
+  const base64 = pem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s/g, '');
+  if (!base64 || !/^[A-Za-z0-9+/]+=*$/.test(base64)) throw new Error('Invalid admin public key.');
+  return Uint8Array.from(atob(base64), (character) => character.charCodeAt(0));
+}
+
+export async function getPublicKeyFingerprint(publicKeyPem: string): Promise<string> {
+  const publicKeyBytes = publicKeyBytesFromPem(publicKeyPem);
+  const digest = await crypto.subtle.digest('SHA-256', publicKeyBytes);
+  const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0'))
+    .join('').toUpperCase();
+  return hex.match(/.{1,4}/g)?.join(' ') ?? hex;
+}
+
+export function normalizeFingerprint(value: string): string {
+  return value.replace(/[^A-Fa-f0-9]/g, '').toUpperCase();
+}
+
+
+export async function verifyAdminKeyPair(publicKeyPem: string, privateKeyPem: string): Promise<void> {
+  try {
+    const publicKeyDer = publicKeyBytesFromPem(publicKeyPem);
+    const publicKey = await crypto.subtle.importKey(
+      'spki', publicKeyDer, { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt'],
+    );
+    const privateKey = await crypto.subtle.importKey(
+      'pkcs8', privateKeyBytesFromPem(privateKeyPem), { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['decrypt'],
+    );
+    const challenge = crypto.getRandomValues(new Uint8Array(32));
+    const encrypted = await crypto.subtle.encrypt({ name: 'RSA-OAEP' }, publicKey, challenge);
+    const decrypted = new Uint8Array(await crypto.subtle.decrypt({ name: 'RSA-OAEP' }, privateKey, encrypted));
+    if (decrypted.length !== challenge.length || decrypted.some((byte, index) => byte !== challenge[index])) {
+      throw new Error('Key-pair challenge mismatch.');
+    }
+  } catch {
+    throw new Error('The admin public key does not match the unlocked private key. Do not share this fingerprint.');
+  }
+}

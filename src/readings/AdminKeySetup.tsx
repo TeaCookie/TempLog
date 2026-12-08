@@ -4,12 +4,31 @@ import { AdminReadings } from './AdminReadings';
 import {
   createPassphraseEnvelope,
   createRecoveryEnvelope,
+  getPublicKeyFingerprint,
   generateRecoveryKey,
   pemFromBytes,
   unlockWithPassphrase,
   unlockWithRecoveryKey,
+  verifyAdminKeyPair,
   type KeyEnvelope,
 } from './admin-key-crypto';
+
+function AdminPublicKeyFingerprint({ publicKeyPem }: { publicKeyPem: string }) {
+  const [fingerprint, setFingerprint] = React.useState('');
+  React.useEffect(() => {
+    let active = true;
+    void getPublicKeyFingerprint(publicKeyPem)
+      .then((value) => { if (active) setFingerprint(value); })
+      .catch(() => { if (active) setFingerprint('Could not calculate fingerprint.'); });
+    return () => { active = false; };
+  }, [publicKeyPem]);
+  return (
+    <div className="key-fingerprint">
+      <p>Share this SHA-256 fingerprint with recorder users. They must compare it with the fingerprint on their device before recording.</p>
+      <code aria-label="Admin public key fingerprint">{fingerprint || 'Calculating fingerprint…'}</code>
+    </div>
+  );
+}
 
 type StoredAdminKey = KeyEnvelope & {
   publicKeyPem: string;
@@ -127,11 +146,14 @@ export function AdminKeySetup() {
     setStatus('Unlocking admin key…');
     try {
       const unlocked = await unlockWithPassphrase(storedKey, passphrase);
+      await verifyAdminKeyPair(storedKey.publicKeyPem, unlocked);
       setPrivateKeyPem(unlocked);
       setPassphrase('');
       setStatus('Admin key unlocked on this device.');
-    } catch {
-      setStatus('Could not unlock the admin key. Check your passphrase and try again.');
+    } catch (error) {
+      setStatus(error instanceof Error && error.message.includes('does not match')
+        ? error.message
+        : 'Could not unlock the admin key. Check your passphrase and try again.');
     } finally { setBusy(false); }
   }
 
@@ -154,6 +176,7 @@ export function AdminKeySetup() {
         kdfIterations: storedKey.recoveryKdfIterations,
       };
       const recoveredPrivateKey = await unlockWithRecoveryKey(recoveryEnvelope, recoveryInput.trim());
+      await verifyAdminKeyPair(storedKey.publicKeyPem, recoveredPrivateKey);
       const passphraseEnvelope = await createPassphraseEnvelope(recoveredPrivateKey, newPassphrase);
       const response = await apiRequest('/api/readings/admin-key/passphrase', jsonBody(passphraseEnvelope));
       await requireSuccess(response, 'Could not update the admin passphrase.');
@@ -164,8 +187,10 @@ export function AdminKeySetup() {
       setNewConfirmation('');
       setShowRecovery(false);
       setStatus('Admin key recovered. Your new passphrase is now active.');
-    } catch {
-      setStatus('Recovery failed. Check the printed recovery key and try again.');
+    } catch (error) {
+      setStatus(error instanceof Error && error.message.includes('does not match')
+        ? error.message
+        : 'Recovery failed. Check the printed recovery key and try again.');
     } finally { setBusy(false); }
   }
 
@@ -213,6 +238,7 @@ export function AdminKeySetup() {
         <p><strong>Print this now and store it somewhere physically secure.</strong> It is the only way to recover the admin private key if this device and its passphrase are lost.</p>
         <code className="recovery-key-value" aria-label="Recovery key">{recoveryKeyToPrint}</code>
         <p>This key can restore access on a fresh device and remains valid until you generate a replacement. It is shown only once and is never sent to the server.</p>
+        {storedKey && <AdminPublicKeyFingerprint publicKeyPem={storedKey.publicKeyPem} />}
         <button type="button" onClick={() => window.print()}>Print recovery key</button>
         <button type="button" onClick={() => setRecoveryKeyToPrint(null)}>I've stored my recovery key</button>
       </section>
@@ -223,6 +249,7 @@ export function AdminKeySetup() {
     return (
       <section className="admin-key" aria-label="Admin key vault">
         <p role="status">{status}</p>
+        {storedKey && <AdminPublicKeyFingerprint publicKeyPem={storedKey.publicKeyPem} />}
         <button type="button" onClick={lockKey}>Lock admin key</button>
         <p>{storedKey?.recoveryEncryptedPrivateKey
           ? 'A printed recovery key is configured. You can replace it if you need a fresh copy.'
