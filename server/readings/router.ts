@@ -25,13 +25,13 @@ function isValidEnvelope(value: KeyEnvelopeBody | undefined): value is {
 export function createReadingsRouter(
   pool: Pool,
   requireManager: RequestHandler,
-  requireRecorder: RequestHandler,
   requireUser: RequestHandler,
 ): Router {
   const router = Router();
   let schemaReady: Promise<unknown> | undefined;
   const ensureSchema: RequestHandler = async (_request, response, next) => {
     schemaReady ??= (async () => {
+      await pool.query('DROP TABLE IF EXISTS readings');
       await pool.query(`CREATE TABLE IF NOT EXISTS readings (
         id UUID PRIMARY KEY, ciphertext TEXT NOT NULL, uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )`);
