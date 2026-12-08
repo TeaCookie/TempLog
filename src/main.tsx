@@ -295,7 +295,6 @@ function App() {
                 <p>Your temperature log is ready for its first session.</p>
                 {currentTime && <time data-testid="api-time" dateTime={currentTime}>API time: {new Date(currentTime).toLocaleString()}</time>}
               </section>
-              <ReadingForm />
               <AdminKeySetup />
               <PushProof />
             </section>
