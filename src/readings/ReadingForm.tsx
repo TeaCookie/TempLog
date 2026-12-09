@@ -4,60 +4,42 @@ import {
   ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY,
   getPublicKeyFingerprint,
   normalizeFingerprint,
-  publicKeyBytesFromPem,
 } from './admin-key-crypto';
+import { encryptSession } from './session-crypto';
 
 type ReadingField = 'temp' | 'product';
 type FocusedCell = { row: number; field: ReadingField };
+type CellChange = { state: 'value'; value: number; recordedAt: string } | { state: 'empty'; recordedAt: string };
 type RecordedCell =
-  | { state: 'value'; value: number; readingId: string }
-  | { state: 'empty'; readingId: string };
+  | { state: 'value'; value: number; history: CellChange[] }
+  | { state: 'empty'; history: CellChange[] };
 
 const ROW_COUNT = 50;
 const FIELDS: ReadingField[] = ['temp', 'product'];
 let cachedAdminPublicKey: string | undefined;
 
-function toBase64Url(bytes: Uint8Array): string {
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+function changedCell(previous: RecordedCell | undefined, change: CellChange): RecordedCell {
+  const history = [...(previous?.history ?? []), change];
+  return change.state === 'value' ? { state: 'value', value: change.value, history } : { state: 'empty', history };
 }
-
-async function encryptReading(value: number | undefined, cell: FocusedCell, adminPublicKey: string, state: 'value' | 'empty' = 'value'): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    'spki', publicKeyBytesFromPem(adminPublicKey), { name: 'RSA-OAEP', hash: 'SHA-256' }, false, ['encrypt'],
-  );
-  const payload = JSON.stringify({
-    state,
-    ...(state === 'value' ? { value } : {}),
-    recordedAt: new Date().toISOString(),
-    row: cell.row + 1,
-    field: cell.field,
+async function uploadSessionDraft(cells: Array<Partial<Record<ReadingField, RecordedCell>>>, sessionId: string, deviceId: string, hourSlot: string, publicKey: string, token: string): Promise<void> {
+  const rows = cells.map((row, index) => ({ number: index + 1, temp: row.temp ?? { state: 'not-recorded', history: [] }, product: row.product ?? { state: 'not-recorded', history: [] } }));
+  const envelope = await encryptSession({ version: 1, hourSlot, rows }, publicKey);
+  const response = await fetch('/api/sessions/' + sessionId + '/draft', {
+    method: 'PUT', headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token },
+    body: JSON.stringify({ deviceId, hourSlot, envelope }),
   });
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: 'RSA-OAEP' }, key, new TextEncoder().encode(payload),
-  );
-  return toBase64Url(new Uint8Array(ciphertext));
+  const result = await response.json() as { error?: string };
+  if (!response.ok) throw new Error(result.error ?? 'Could not sync encrypted session draft.');
 }
-
-async function uploadCell(
-  cell: FocusedCell,
-  state: 'value' | 'empty',
-  value: number | undefined,
-  adminPublicKey: string,
-  token: string,
-): Promise<string> {
-  const ciphertext = await encryptReading(value, cell, adminPublicKey, state);
-  const response = await fetch('/api/readings', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ ciphertext }),
-  });
-  const result: { id?: string; error?: string } = await response.json();
-  if (!response.ok || !result.id) throw new Error(result.error ?? 'Could not save reading');
-  return result.id;
+function createDeviceId(): string {
+  const key = 'templog.device-id';
+  try {
+    const existing = localStorage.getItem(key);
+    if (existing && /^[0-9a-f-]{36}$/i.test(existing)) return existing;
+    const created = crypto.randomUUID(); localStorage.setItem(key, created); return created;
+  } catch { return crypto.randomUUID(); }
 }
-
 function fieldIndex(field: ReadingField): number {
   return FIELDS.indexOf(field);
 }
@@ -70,6 +52,11 @@ function cellAt(index: number): FocusedCell {
 type KeyTrustStatus = 'loading' | 'unverified' | 'trusted' | 'changed' | 'error';
 
 export function ReadingForm({ requireKeyVerification = false }: { requireKeyVerification?: boolean }) {
+  const [sessionId] = React.useState(() => crypto.randomUUID());
+  const [deviceId] = React.useState(createDeviceId);
+  const [hourSlot] = React.useState(() => {
+    const started = new Date(); started.setUTCMinutes(0, 0, 0); return started.toISOString();
+  });
   const [cells, setCells] = React.useState<Array<Partial<Record<ReadingField, RecordedCell>>>>(
     () => Array.from({ length: ROW_COUNT }, () => ({})),
   );
@@ -176,125 +163,61 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
     setStatus('');
   }
 
+  async function getUploadKey(token: string): Promise<string> {
+    if (requireKeyVerification) {
+      if (keyTrustStatus !== 'trusted' || !adminPublicKey) throw new Error('Verify the manager public key fingerprint before recording.');
+      return adminPublicKey;
+    }
+    if (cachedAdminPublicKey) return cachedAdminPublicKey;
+    const response = await fetch('/api/readings/public-key', { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' });
+    const result = await response.json() as { publicKeyPem?: string; error?: string };
+    if (!response.ok || !result.publicKeyPem) throw new Error(result.error ?? 'The manager encryption key is not available.');
+    cachedAdminPublicKey = result.publicKeyPem; return result.publicKeyPem;
+  }
+
   async function markProductEmpty() {
     const cell = focused;
     if (cell.field !== 'product') return;
-    setSaving(true);
-    setStatus('');
+    setSaving(true); setStatus('');
     try {
       const token = await getApiToken();
       if (!token) throw new Error('Sign-in is required to mark a product empty.');
-      let publicKeyToUse = cachedAdminPublicKey;
-      if (requireKeyVerification) {
-        if (keyTrustStatus !== 'trusted' || !adminPublicKey) {
-          throw new Error('Verify the manager public key fingerprint before recording.');
-        }
-        publicKeyToUse = adminPublicKey;
-      } else if (!publicKeyToUse) {
-        const keyResponse = await fetch('/api/readings/public-key', {
-          headers: { Authorization: `Bearer ${token}` },
-          cache: 'no-store',
-        });
-        const keyResult = await keyResponse.json() as { publicKeyPem?: string; error?: string };
-        if (!keyResponse.ok || !keyResult.publicKeyPem) {
-          throw new Error(keyResult.error ?? 'The manager encryption key is not available.');
-        }
-        publicKeyToUse = keyResult.publicKeyPem;
-        cachedAdminPublicKey = publicKeyToUse;
-      }
-      const readingId = await uploadCell(cell, 'empty', undefined, publicKeyToUse!, token);
-      setCells((current) => current.map((row, rowIndex) => rowIndex === cell.row
-        ? { ...row, product: { state: 'empty', readingId } }
-        : row));
-      setValue('');
-      if (cell.row < ROW_COUNT - 1) {
-        setFocused({ row: cell.row + 1, field: 'temp' });
-        setStatus('Product marked empty. Next row selected.');
-      } else {
-        setStatus('Product marked empty. All 50 rows are complete.');
-      }
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : 'Could not mark product empty.');
-    } finally {
-      setSaving(false);
-    }
+      const publicKey = await getUploadKey(token);
+      const nextCells = cells.map((row, rowIndex) => rowIndex === cell.row
+        ? { ...row, product: changedCell(row.product, { state: 'empty', recordedAt: new Date().toISOString() }) } : row);
+      await uploadSessionDraft(nextCells, sessionId, deviceId, hourSlot, publicKey, token);
+      setCells(nextCells); setValue('');
+      if (cell.row < ROW_COUNT - 1) { setFocused({ row: cell.row + 1, field: 'temp' }); setStatus('Product marked empty and session synced. Next row selected.'); }
+      else setStatus('Product marked empty and session synced. All 50 rows are complete.');
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not save the encrypted session.'); }
+    finally { setSaving(false); }
   }
 
   async function saveReading() {
-    const cell = focused;
-    const entered = value.trim();
-    const reading = Number(entered) * (negative ? -1 : 1);
-    if (!entered || !Number.isFinite(reading)) {
-      setStatus('Enter a valid temperature.');
-      return;
-    }
-
-    setSaving(true);
-    setStatus('');
+    const cell = focused, entered = value.trim(), reading = Number(entered) * (negative ? -1 : 1);
+    if (!entered || !Number.isFinite(reading)) { setStatus('Enter a valid temperature.'); return; }
+    setSaving(true); setStatus('');
     try {
       const token = await getApiToken();
       if (!token) throw new Error('Sign-in is required to submit a reading.');
-      let publicKeyToUse = cachedAdminPublicKey;
-      if (requireKeyVerification) {
-        if (keyTrustStatus !== 'trusted' || !adminPublicKey) {
-          throw new Error('Verify the manager public key fingerprint before recording.');
-        }
-        publicKeyToUse = adminPublicKey;
-      } else if (!publicKeyToUse) {
-        const keyResponse = await fetch('/api/readings/public-key', {
-          headers: { Authorization: `Bearer ${token}` },
-          cache: 'no-store',
-        });
-        const keyResult = await keyResponse.json() as { publicKeyPem?: string; error?: string };
-        if (!keyResponse.ok || !keyResult.publicKeyPem) {
-          throw new Error(keyResult.error ?? 'The manager encryption key is not available.');
-        }
-        publicKeyToUse = keyResult.publicKeyPem;
-        cachedAdminPublicKey = publicKeyToUse;
-      }
-      const readingId = await uploadCell(cell, 'value', reading, publicKeyToUse!, token);
+      const publicKey = await getUploadKey(token), now = new Date().toISOString();
+      let nextCells = cells.map((row, rowIndex) => rowIndex === cell.row
+        ? { ...row, [cell.field]: changedCell(row[cell.field], { state: 'value', value: reading, recordedAt: now }) } : row);
       const index = cell.row * FIELDS.length + fieldIndex(cell.field);
+      const productCell: FocusedCell = { row: cell.row, field: 'product' };
       if (skipProduct && cell.field === 'temp') {
-        setCells((current) => current.map((row, rowIndex) => rowIndex === cell.row
-          ? { ...row, temp: { state: 'value', value: reading, readingId } }
-          : row));
-        setValue('');
-        const productCell: FocusedCell = { row: cell.row, field: 'product' };
-        try {
-          const emptyId = await uploadCell(productCell, 'empty', undefined, publicKeyToUse!, token);
-          setCells((current) => current.map((row, rowIndex) => rowIndex === cell.row
-            ? { ...row, product: { state: 'empty', readingId: emptyId } }
-            : row));
-          if (cell.row < ROW_COUNT - 1) {
-            setFocused({ row: cell.row + 1, field: 'temp' });
-            setStatus('Temperature saved. Product marked empty. Next row selected.');
-          } else {
-            setFocused(productCell);
-            setStatus('Temperature saved. Product marked empty. All 50 rows are complete.');
-          }
-        } catch (error) {
-          setFocused(productCell);
-          setStatus(error instanceof Error
-            ? `Temperature saved, but product could not be marked empty: ${error.message}`
-            : 'Temperature saved, but product could not be marked empty.');
-        }
-      } else {
-        setCells((current) => current.map((row, rowIndex) => rowIndex === cell.row
-          ? { ...row, [cell.field]: { state: 'value', value: reading, readingId } }
-          : row));
-        setValue('');
-        if (index < ROW_COUNT * FIELDS.length - 1) {
-          setFocused(cellAt(index + 1));
-          setStatus('Reading saved. Next cell selected.');
-        } else {
-          setStatus('Reading saved. All 50 rows are complete.');
-        }
+        nextCells = nextCells.map((row, rowIndex) => rowIndex === cell.row
+          ? { ...row, product: changedCell(row.product, { state: 'empty', recordedAt: now }) } : row);
       }
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : 'Could not save reading.');
-    } finally {
-      setSaving(false);
-    }
+      await uploadSessionDraft(nextCells, sessionId, deviceId, hourSlot, publicKey, token);
+      setCells(nextCells); setValue('');
+      if (skipProduct && cell.field === 'temp') {
+        if (cell.row < ROW_COUNT - 1) { setFocused({ row: cell.row + 1, field: 'temp' }); setStatus('Temperature saved, product marked empty, and session synced. Next row selected.'); }
+        else { setFocused(productCell); setStatus('Temperature saved, product marked empty, and session synced. All 50 rows are complete.'); }
+      } else if (index < ROW_COUNT * FIELDS.length - 1) { setFocused(cellAt(index + 1)); setStatus('Reading saved and session synced. Next cell selected.'); }
+      else setStatus('Reading saved and session synced. All 50 rows are complete.');
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not save the encrypted session.'); }
+    finally { setSaving(false); }
   }
 
   return (

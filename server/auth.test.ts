@@ -8,7 +8,7 @@ import { createFakeAuthService } from './auth.js';
 const roles = new Map<string, { email: string; role: string; active: boolean }>();
 const database = {
   async query(sql: string, values: unknown[] = []) {
-    if (sql.includes('CREATE TABLE') || sql.includes('ALTER TABLE')) return { rows: [], rowCount: 0 };
+    if (sql.includes('CREATE TABLE') || sql.includes('ALTER TABLE') || sql.includes('DROP TABLE') || sql.includes('CREATE INDEX') || sql.includes('DELETE FROM sessions')) return { rows: [], rowCount: 0 };
     if (sql.includes('INSERT INTO app_users')) {
       roles.set(String(values[0]), { email: String(values[1]), role: String(values[2] ?? (sql.includes("'recorder'") ? 'recorder' : 'manager')), active: true });
       return { rows: [], rowCount: 1 };
@@ -22,8 +22,9 @@ const database = {
       if (user?.active && user.role === 'recorder') { user.active = false; return { rows: [{ firebase_uid: values[0] }], rowCount: 1 }; }
       return { rows: [], rowCount: 0 };
     }
-    if (sql.includes('SELECT id,ciphertext')) return { rows: [{ id: 'reading-1', ciphertext: 'A'.repeat(128) }], rowCount: 1 };
-    if (sql.includes('INSERT INTO readings')) return { rows: [], rowCount: 1 };
+    if (sql.includes('SELECT id,account_uid')) return { rows: [], rowCount: 0 };
+    if (sql.includes('INSERT INTO sessions')) return { rows: [{ id: values[0], status: 'draft', uploaded_at: new Date(), updated_at: new Date() }], rowCount: 1 };
+    if (sql.includes('UPDATE sessions')) return { rows: [{ id: values[0], status: 'final', uploaded_at: new Date(), updated_at: new Date() }], rowCount: 1 };
     throw new Error(`Unexpected test query: ${sql}`);
   },
 };
@@ -60,36 +61,53 @@ test('role returned by /me is resolved from PostgreSQL, not the browser', async 
   assert.equal(response.status, 200);
   assert.equal((await response.json() as { user: { role: string } }).user.role, 'recorder');
 });
-test('anonymous and recorder requests cannot retrieve sessions or encrypted readings', async () => {
+test('anonymous and recorder requests cannot retrieve encrypted sessions', async () => {
   assert.equal((await get('/api/sessions')).status, 401);
-  assert.equal((await get('/api/readings')).status, 401);
   const token = await login('recorder@example.test', 'recorder-password');
   assert.equal((await get('/api/sessions', token)).status, 403);
-  assert.equal((await get('/api/readings', token)).status, 403);
 });
-test('multiple active managers have identical access to encrypted readings and sessions', async () => {
+test('multiple active managers have identical access to encrypted sessions', async () => {
   for (const email of ['manager@example.test', 'manager2@example.test']) {
     const token = await login(email, 'manager-password');
-    assert.equal((await get('/api/sessions', token)).status, 200);
-    const response = await get('/api/readings', token);
+    const response = await get('/api/sessions', token);
     assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { readings: [{ id: 'reading-1', ciphertext: 'A'.repeat(128) }] });
+    assert.deepEqual(await response.json(), { sessions: [] });
   }
 });
-test('recorders can submit encrypted readings but managers cannot use the recorder submission endpoint', async () => {
+test('active recorders can create encrypted drafts but managers cannot upload them', async () => {
+  const envelope = { version: 1, wrappedKey: 'A'.repeat(342), iv: 'A'.repeat(16), ciphertext: 'A'.repeat(87_403) };
+  const body = { deviceId: '123e4567-e89b-42d3-a456-426614174000', hourSlot: '2026-12-07T12:00:00.000Z', envelope };
   const recorder = await login('recorder@example.test', 'recorder-password');
-  const response = await fetch(`${baseUrl}/api/readings`, { method: 'POST', headers: { Authorization: `Bearer ${recorder}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ ciphertext: 'A'.repeat(128) }) });
-  assert.equal(response.status, 201);
+  const response = await fetch(`${baseUrl}/api/sessions/123e4567-e89b-42d3-a456-426614174001/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${recorder}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json() as { session: { status: string } }).session.status, 'draft');
+  const finalized = await fetch(`${baseUrl}/api/sessions/123e4567-e89b-42d3-a456-426614174001/finalize`, {
+    method: 'POST', headers: { Authorization: `Bearer ${recorder}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId: body.deviceId, envelope }),
+  });
+  assert.equal(finalized.status, 200);
+  assert.equal((await finalized.json() as { session: { status: string } }).session.status, 'final');
   const manager = await login('manager@example.test', 'manager-password');
-  const forbidden = await fetch(`${baseUrl}/api/readings`, { method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ ciphertext: 'A'.repeat(128) }) });
+  const forbidden = await fetch(`${baseUrl}/api/sessions/123e4567-e89b-42d3-a456-426614174001/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
   assert.equal(forbidden.status, 403);
 });
-test('unknown and revoked identities are denied even with a valid authentication token', async () => {
+test('unknown and disabled accounts cannot upload encrypted sessions', async () => {
+  const envelope = { version: 1, wrappedKey: 'A'.repeat(342), iv: 'A'.repeat(16), ciphertext: 'A'.repeat(87_403) };
+  const body = { deviceId: '123e4567-e89b-42d3-a456-426614174000', hourSlot: '2026-12-07T12:00:00.000Z', envelope };
   const token = await login('recorder@example.test', 'recorder-password');
   roles.delete('recorder@example.test');
-  assert.equal((await get('/api/readings', token)).status, 403);
+  const path = '/api/sessions/123e4567-e89b-42d3-a456-426614174001/draft';
+  const request = () => fetch(baseUrl + path, {
+    method: 'PUT', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  assert.equal((await request()).status, 403);
   await login('recorder@example.test', 'recorder-password');
   roles.get('recorder@example.test')!.active = false;
+  assert.equal((await request()).status, 403);
   assert.equal((await get('/api/auth/me', token)).status, 403);
 });
 test('a manager can create a recorder and cannot create or promote a manager', async () => {
