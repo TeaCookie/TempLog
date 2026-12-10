@@ -312,6 +312,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
           ? { ...row, product: changedCell(row.product, { state: 'empty', recordedAt: now }) } : row);
       }
       await uploadSessionDraft(nextCells, sessionId, deviceId, hourSlot, publicKey, token);
+      persistDraft(nextCells);
       setCells(nextCells); setValue('');
       if (skipProduct && cell.field === 'temp') {
         if (cell.row < ROW_COUNT - 1) { setFocused({ row: cell.row + 1, field: 'temp' }); setStatus('Temperature saved, product marked empty, and session synced. Next row selected.'); }
