@@ -32,6 +32,38 @@ async function uploadSessionDraft(cells: Array<Partial<Record<ReadingField, Reco
   const result = await response.json() as { error?: string };
   if (!response.ok) throw new Error(result.error ?? 'Could not sync encrypted session draft.');
 }
+type LocalSessionDraft = {
+  sessionId: string;
+  hourSlot: string;
+  cells: Array<Partial<Record<ReadingField, RecordedCell>>>;
+};
+
+function currentHourSlot(): string {
+  const started = new Date();
+  started.setUTCMinutes(0, 0, 0);
+  return started.toISOString();
+}
+
+function localDraftKey(deviceId: string): string {
+  return 'templog.session-draft:' + deviceId;
+}
+
+function loadLocalDraft(deviceId: string): LocalSessionDraft | null {
+  try {
+    const raw = localStorage.getItem(localDraftKey(deviceId));
+    if (!raw) return null;
+    const draft = JSON.parse(raw) as Partial<LocalSessionDraft>;
+    if (typeof draft.sessionId !== 'string' || typeof draft.hourSlot !== 'string' ||
+      !Array.isArray(draft.cells) || draft.cells.length !== ROW_COUNT ||
+      Number.isNaN(Date.parse(draft.hourSlot))) return null;
+    return draft as LocalSessionDraft;
+  } catch { return null; }
+}
+
+function storeLocalDraft(deviceId: string, draft: LocalSessionDraft): void {
+  localStorage.setItem(localDraftKey(deviceId), JSON.stringify(draft));
+}
+
 function createDeviceId(): string {
   const key = 'templog.device-id';
   try {
@@ -52,14 +84,14 @@ function cellAt(index: number): FocusedCell {
 type KeyTrustStatus = 'loading' | 'unverified' | 'trusted' | 'changed' | 'error';
 
 export function ReadingForm({ requireKeyVerification = false }: { requireKeyVerification?: boolean }) {
-  const [sessionId] = React.useState(() => crypto.randomUUID());
   const [deviceId] = React.useState(createDeviceId);
-  const [hourSlot] = React.useState(() => {
-    const started = new Date(); started.setUTCMinutes(0, 0, 0); return started.toISOString();
-  });
+  const [initialDraft] = React.useState(() => loadLocalDraft(deviceId));
+  const [sessionId, setSessionId] = React.useState(() => initialDraft?.sessionId ?? crypto.randomUUID());
+  const [hourSlot, setHourSlot] = React.useState(() => initialDraft?.hourSlot ?? currentHourSlot());
   const [cells, setCells] = React.useState<Array<Partial<Record<ReadingField, RecordedCell>>>>(
-    () => Array.from({ length: ROW_COUNT }, () => ({})),
+    () => initialDraft?.cells ?? Array.from({ length: ROW_COUNT }, () => ({})),
   );
+  const [finished, setFinished] = React.useState(false);
   const [focused, setFocused] = React.useState<FocusedCell>({ row: 0, field: 'temp' });
   const [value, setValue] = React.useState('');
   const [negative, setNegative] = React.useState(true);
@@ -133,6 +165,75 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
     }
   }
 
+  function persistDraft(nextCells: Array<Partial<Record<ReadingField, RecordedCell>>>, nextSessionId = sessionId, nextHourSlot = hourSlot) {
+    try { storeLocalDraft(deviceId, { sessionId: nextSessionId, hourSlot: nextHourSlot, cells: nextCells }); }
+    catch { setStatus('This browser could not save a local recovery copy. Keep this session open until it is finished.'); }
+  }
+
+  function hasRecordedCells(source = cells): boolean {
+    return source.some(row => FIELDS.some(field => row[field] !== undefined));
+  }
+
+  async function switchToPreviousHour() {
+    if (saving || finished || hasRecordedCells()) return;
+    const previous = new Date(hourSlot);
+    previous.setUTCHours(previous.getUTCHours() - 1);
+    const previousSlot = previous.toISOString();
+    setSaving(true);
+    setStatus('');
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Sign-in is required to start a session.');
+      const response = await fetch('/api/sessions/mine?deviceId=' + encodeURIComponent(deviceId), {
+        headers: { Authorization: 'Bearer ' + token }, cache: 'no-store',
+      });
+      const result = await response.json() as { sessions?: Array<{ hourSlot: string; status: 'draft' | 'final' }>; error?: string };
+      if (!response.ok) throw new Error(result.error ?? 'Could not check this phone’s existing sessions.');
+      if (result.sessions?.some(session => new Date(session.hourSlot).toISOString() === previousSlot)) {
+        throw new Error('This phone already has a session for the previous hour.');
+      }
+      const nextId = crypto.randomUUID();
+      const emptyCells = Array.from({ length: ROW_COUNT }, () => ({}));
+      setSessionId(nextId);
+      setHourSlot(previousSlot);
+      setCells(emptyCells);
+      setValue('');
+      persistDraft(emptyCells, nextId, previousSlot);
+      setStatus('Session hour changed to ' + new Date(previousSlot).toLocaleString() + '.');
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not switch the session hour.');
+    } finally { setSaving(false); }
+  }
+
+  async function finishSession() {
+    if (saving || finished || !hasRecordedCells()) return;
+    setSaving(true);
+    setStatus('');
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Sign-in is required to finish this session.');
+      const publicKey = await getUploadKey(token);
+      const rows = cells.map((row, index) => ({
+        number: index + 1,
+        temp: row.temp ?? { state: 'not-recorded', history: [] },
+        product: row.product ?? { state: 'not-recorded', history: [] },
+      }));
+      const envelope = await encryptSession({ version: 1, hourSlot, rows }, publicKey);
+      const response = await fetch('/api/sessions/' + sessionId + '/finalize', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({ deviceId, envelope }),
+      });
+      const result = await response.json() as { error?: string };
+      if (!response.ok) throw new Error(result.error ?? 'Could not finish this session.');
+      try { localStorage.removeItem(localDraftKey(deviceId)); } catch { /* The server has finalized the session. */ }
+      setFinished(true);
+      setStatus('Session finished and removed from this phone. It can no longer be edited.');
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not finish this session.');
+    } finally { setSaving(false); }
+  }
+
   function focusCell(next: FocusedCell) {
     const recorded = cells[next.row][next.field];
     setFocused(next);
@@ -147,7 +248,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
   }
 
   function handleKeyDown(event: React.KeyboardEvent<HTMLElement>) {
-    if (saving) return;
+    if (saving || finished) return;
     const moves: Record<string, [number, number]> = {
       ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1],
     };
@@ -186,6 +287,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
       const nextCells = cells.map((row, rowIndex) => rowIndex === cell.row
         ? { ...row, product: changedCell(row.product, { state: 'empty', recordedAt: new Date().toISOString() }) } : row);
       await uploadSessionDraft(nextCells, sessionId, deviceId, hourSlot, publicKey, token);
+      persistDraft(nextCells);
       setCells(nextCells); setValue('');
       if (cell.row < ROW_COUNT - 1) { setFocused({ row: cell.row + 1, field: 'temp' }); setStatus('Product marked empty and session synced. Next row selected.'); }
       else setStatus('Product marked empty and session synced. All 50 rows are complete.');
@@ -222,7 +324,21 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
 
   return (
     <section className="recorder" aria-labelledby="reading-title" onKeyDown={handleKeyDown}>
-      <h2 id="reading-title">Record a session</h2>
+      <h2 id="reading-title">{finished ? 'Finished session' : initialDraft ? 'Resume session' : 'Record a session'}</h2>
+      <div className="session-toolbar" aria-label="Session controls">
+        <p>Hour: <time dateTime={hourSlot}>{new Date(hourSlot).toLocaleString()}</time></p>
+        {!finished && (
+          <>
+            <button type="button" disabled={saving || hasRecordedCells()} onClick={() => void switchToPreviousHour()}>
+              Use previous hour
+            </button>
+            <button type="button" disabled={saving || !hasRecordedCells()} onClick={() => void finishSession()}>
+              {saving ? 'Saving…' : 'Finish'}
+            </button>
+          </>
+        )}
+        {finished && <p role="status">Read-only · finalized</p>}
+      </div>
       {requireKeyVerification && (
         <section className="key-verification" aria-label="Admin public key verification">
           <h3>Verify manager encryption key</h3>
@@ -265,7 +381,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
                     <td key={field}>
                       <button
                         type="button"
-                        disabled={saving}
+                        disabled={saving || finished}
                         className={'recorder-cell' + (selected ? ' is-focused' : '')}
                         aria-label={'Row ' + (rowIndex + 1) + ' ' + (field === 'temp' ? 'temperature' : 'product') + (recorded?.state === 'value' ? ': ' + recorded.value + ' degrees' : recorded?.state === 'empty' ? ': empty' : ': not recorded')}
                         aria-pressed={selected}
@@ -285,15 +401,15 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
       <div className="recorder-controls" aria-label="Reading controls">
         <p className="focused-cell">{'Row ' + (focused.row + 1) + ' · ' + (focused.field === 'temp' ? 'Temp' : 'Product')}</p>
         <output className="numpad-display" aria-label="Temperature entry">{value || '0.0'}</output>
-        <button type="button" className="sign-toggle" disabled={saving} aria-pressed={negative} onClick={() => setNegative((current) => !current)}>
+        <button type="button" className="sign-toggle" disabled={saving || finished} aria-pressed={negative} onClick={() => setNegative((current) => !current)}>
           {'Negative: ' + (negative ? 'On' : 'Off')}
         </button>
-        <button type="button" className="sign-toggle" disabled={saving} aria-pressed={skipProduct} onClick={() => setSkipProduct((current) => !current)}>
+        <button type="button" className="sign-toggle" disabled={saving || finished} aria-pressed={skipProduct} onClick={() => setSkipProduct((current) => !current)}>
           {'Skip product: ' + (skipProduct ? 'On' : 'Off')}
         </button>
         <div className="numpad" aria-label="Number pad">
           {['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', '⌫'].map((key) => (
-            <button key={key} type="button" disabled={saving} aria-label={key === '⌫' ? 'Backspace' : key}
+            <button key={key} type="button" disabled={saving || finished} aria-label={key === '⌫' ? 'Backspace' : key}
               onClick={() => key === '⌫' ? setValue((current) => current.slice(0, -1)) : enterDigit(key)}>
               {key}
             </button>
@@ -301,15 +417,15 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
         </div>
         <div className="recorder-actions">
           {skipProduct && focused.field === 'product' && (
-            <button type="button" disabled={saving || (requireKeyVerification && keyTrustStatus !== 'trusted')}
+            <button type="button" disabled={saving || finished || (requireKeyVerification && keyTrustStatus !== 'trusted')}
               onClick={() => void markProductEmpty()}>Mark empty & next</button>
           )}
-          <button type="button" disabled={saving} onClick={() => moveFocus(0, -1)} aria-label="Previous cell">←</button>
-          <button type="button" disabled={saving} onClick={() => moveFocus(-1, 0)} aria-label="Previous row">↑</button>
-          <button type="button" disabled={saving} onClick={() => moveFocus(1, 0)} aria-label="Next row">↓</button>
-          <button type="button" disabled={saving} onClick={() => moveFocus(0, 1)} aria-label="Next cell">→</button>
-          <button type="button" disabled={saving} onClick={() => setValue('')}>Clear</button>
-          <button type="button" disabled={saving || (requireKeyVerification && keyTrustStatus !== 'trusted')}
+          <button type="button" disabled={saving || finished} onClick={() => moveFocus(0, -1)} aria-label="Previous cell">←</button>
+          <button type="button" disabled={saving || finished} onClick={() => moveFocus(-1, 0)} aria-label="Previous row">↑</button>
+          <button type="button" disabled={saving || finished} onClick={() => moveFocus(1, 0)} aria-label="Next row">↓</button>
+          <button type="button" disabled={saving || finished} onClick={() => moveFocus(0, 1)} aria-label="Next cell">→</button>
+          <button type="button" disabled={saving || finished} onClick={() => setValue('')}>Clear</button>
+          <button type="button" disabled={saving || finished || (requireKeyVerification && keyTrustStatus !== 'trusted')}
             onClick={() => void saveReading()}>{saving ? 'Saving…' : 'Save & next'}</button>
         </div>
         <p role="status">{status}</p>

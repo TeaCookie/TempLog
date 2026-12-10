@@ -53,6 +53,8 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await page.getByRole('button', { name: 'Verify fingerprint' }).click();
     await expect(page.getByRole('button', { name: 'Save & next' })).toBeEnabled();
 
+    await page.getByRole('button', { name: 'Use previous hour' }).click();
+    await expect(page.getByText(/Hour:/)).toBeVisible();
     await page.getByRole('button', { name: 'Skip product: Off' }).click();
     await page.getByRole('button', { name: '1', exact: true }).click();
     await page.getByRole('button', { name: '6', exact: true }).click();
@@ -78,6 +80,16 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     expect((await correction).ok()).toBe(true);
     await expect(page.getByRole('button', { name: 'Row 1 temperature: -15.4 degrees' })).toBeVisible();
 
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'Resume session' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Row 1 temperature: -15.4 degrees' })).toBeVisible();
+    const finishRequest = page.waitForResponse(response =>
+      response.url().includes('/api/sessions/') && response.request().method() === 'POST');
+    await page.getByRole('button', { name: 'Finish' }).click();
+    expect((await finishRequest).ok()).toBe(true);
+    await expect(page.getByText('Session finished and removed from this phone. It can no longer be edited.')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Save & next' })).toBeDisabled();
+
     const stored = await database.query<{
       id: string; account_uid: string; device_id: string; hour_slot: Date; status: string;
       wrapped_key: string; iv: string; ciphertext: string; uploaded_at: Date; updated_at: Date;
@@ -86,7 +98,7 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     const session = stored.rows[0];
     sessionId = session.id;
     expect(session.account_uid).toBe('recorder@example.test');
-    expect(session.status).toBe('draft');
+    expect(session.status).toBe('final');
     expect(session.hour_slot.getUTCMinutes()).toBe(0);
     expect(session.wrapped_key).toMatch(/^[A-Za-z0-9_-]{342}$/);
     expect(session.iv).toMatch(/^[A-Za-z0-9_-]{16}$/);

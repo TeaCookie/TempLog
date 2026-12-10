@@ -162,6 +162,40 @@ output {
   margin: 0;
 }
 
+.session-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  padding: 0.85rem;
+  background: #f7f8fa;
+  border: 1px solid #dce2e8;
+  border-radius: 0.45rem;
+}
+
+.session-toolbar p {
+  margin: 0;
+  color: #536178;
+  font-variant-numeric: tabular-nums;
+}
+
+.session-toolbar button {
+  min-height: 2.75rem;
+  padding: 0.55rem 0.8rem;
+  font: inherit;
+}
+
+.session-toolbar button:last-of-type {
+  color: #fff;
+  background: #153d4b;
+  border-color: #153d4b;
+}
+
+.session-toolbar button:disabled {
+  opacity: 0.55;
+}
+
 .recorder-table-wrap {
   max-height: 31rem;
   overflow: auto;

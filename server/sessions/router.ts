@@ -65,6 +65,23 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
   };
 
 
+  router.get('/mine', requireRecorder, enforceRetention, async (request, response) => {
+    const deviceId = request.query.deviceId;
+    if (!validDeviceId(deviceId)) {
+      response.status(400).json({ error: 'A valid device ID is required' });
+      return;
+    }
+    try {
+      const result = await pool.query<{ id: string; hour_slot: Date; status: 'draft' | 'final' }>(
+        'SELECT id, hour_slot, status FROM sessions WHERE account_uid=$1 AND device_id=$2 ORDER BY hour_slot DESC',
+        [request.authUser!.uid, deviceId],
+      );
+      response.set('Cache-Control', 'no-store').json({
+        sessions: result.rows.map(row => ({ id: row.id, hourSlot: row.hour_slot, status: row.status })),
+      });
+    } catch { response.status(503).json({ error: 'Could not load this phone’s sessions' }); }
+  });
+
   router.put('/:id/draft', requireRecorder, enforceRetention, async (request, response) => {
     const id = request.params.id;
     const body = request.body as { deviceId?: unknown; hourSlot?: unknown; envelope?: SessionEnvelope } | undefined;
