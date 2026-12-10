@@ -227,6 +227,8 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
       const result = await response.json() as { error?: string };
       if (!response.ok) throw new Error(result.error ?? 'Could not finish this session.');
       try { localStorage.removeItem(localDraftKey(deviceId)); } catch { /* The server has finalized the session. */ }
+      setCells(Array.from({ length: ROW_COUNT }, () => ({})));
+      setValue('');
       setFinished(true);
       setStatus('Session finished and removed from this phone. It can no longer be edited.');
     } catch (error) {
