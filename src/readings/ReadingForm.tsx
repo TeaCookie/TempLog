@@ -340,8 +340,22 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
       });
       const result = await response.json() as { error?: string; finalizationAck?: boolean; syncCompleteAck?: boolean };
       if (!response.ok) throw new Error(result.error ?? 'Could not finish this session.');
-      if (!result.finalizationAck || !result.syncCompleteAck) {
-        throw new Error('The server has not confirmed that this session is fully uploaded.');
+      if (!result.finalizationAck) {
+        throw new Error('The server has not confirmed finalization of this session.');
+      }
+      if (!result.syncCompleteAck) {
+        // Recording is finalized but post-final sync is not confirmed yet:
+        // confirm completion (the snapshot uploaded with finalize is already
+        // durable server-side) before deleting the local copy.
+        const syncResponse = await fetch('/api/sessions/' + state.sessionId + '/sync-complete', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token },
+          body: JSON.stringify({ deviceId }),
+        });
+        const syncResult = await syncResponse.json() as { error?: string; syncCompleteAck?: boolean };
+        if (!syncResponse.ok || !syncResult.syncCompleteAck) {
+          throw new Error('The server has not confirmed that this session is fully uploaded.');
+        }
       }
       clearSyncTimer();
       await store.clear(deviceId);

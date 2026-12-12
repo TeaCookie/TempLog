@@ -148,7 +148,10 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     const finishResponse = await finishRequest;
     expect(finishResponse.ok()).toBe(true);
     const finishBody = await finishResponse.json() as { recordingStatus: string; syncStatus: string; syncCompleteAck: boolean };
-    expect(finishBody).toMatchObject({ recordingStatus: 'finalized', syncStatus: 'complete', syncCompleteAck: true });
+    // Finalize ack and sync-complete ack are distinct (#76): the finalize
+    // response itself is sync-pending; the client then confirms sync-complete
+    // before clearing local state (asserted below via UI + DB state).
+    expect(finishBody).toMatchObject({ recordingStatus: 'finalized', syncStatus: 'pending', syncCompleteAck: false });
     await expect(page.getByRole('heading', { name: 'Record a session' })).toBeVisible();
     await expect(page.getByText('Session finished and uploaded.')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Row 1 temperature: -15.4 degrees' })).toHaveCount(0);
@@ -298,9 +301,16 @@ test('session API assigns slots, resumes drafts, and guards snapshot versions', 
     const finalized = await finalize();
     expect(finalized.status()).toBe(200);
     expect(await finalized.json()).toMatchObject({
-      recordingStatus: 'finalized', syncStatus: 'complete', finalizationAck: true, syncCompleteAck: true,
+      recordingStatus: 'finalized', syncStatus: 'pending', finalizationAck: true, syncCompleteAck: false,
     });
     expect((await finalize()).status()).toBe(200);
+    const syncComplete = await request.post(`/api/sessions/${sessionId}/sync-complete`, {
+      headers: headers(token), data: { deviceId: deviceA },
+    });
+    expect(syncComplete.status()).toBe(200);
+    expect(await syncComplete.json()).toMatchObject({
+      ack: 'sync-complete', recordingStatus: 'finalized', syncStatus: 'complete', syncCompleteAck: true,
+    });
     const immutable = await putDraft(4, 'D');
     expect(immutable.status()).toBe(409);
     expect((await immutable.json()).code).toBe('session-complete');
