@@ -201,3 +201,50 @@ test('deadline filtering keeps the in-window empty state and drops bad timestamp
   });
   assert.deepEqual(filterCellToWindow(undefined, deadline), { state: 'not-recorded', history: [] });
 });
+
+test('offline recording survives reload on the registered device (#21)', async () => {
+  const { adapter, snapshots } = memoryAdapter();
+  const store = createLocalSessionStore(adapter);
+  // Offline commits after online creation: each bumps the monotonic version
+  // and persists locally before any network call would be made.
+  const v1 = { ...sampleState(), snapshotVersion: 1, lastSyncedVersion: 0, pendingEnvelope: null, syncedEnvelope: null };
+  await store.save(deviceId, v1);
+  const cellsV2 = v1.cells.map((row, index) => index === 1
+    ? { temp: { state: 'value' as const, value: -20.5, history: [{ state: 'value' as const, value: -20.5, recordedAt: '2026-12-07T12:05:00.000Z' }] } }
+    : row);
+  const v2 = { ...v1, cells: cellsV2, snapshotVersion: 2 };
+  await store.save(deviceId, v2);
+  // Durable offline Finish: queued locally with its pending envelope.
+  const v3: LocalSessionState = {
+    ...v2, snapshotVersion: 3, finishRequested: true,
+    pendingEnvelope: { version: 1, wrappedKey: 'W'.repeat(342), iv: 'I'.repeat(16), ciphertext: 'C'.repeat(87_403) },
+  };
+  await store.save(deviceId, v3);
+  assert.equal(snapshots.get(deviceId)!.snapshotVersion, 3);
+  // Reload/restart: a fresh store over the same adapter (same device key)
+  // resumes the unfinished session decrypting locally, no sign-in needed.
+  const reloaded = await createLocalSessionStore(adapter).load(deviceId);
+  assert.deepEqual(reloaded, v3);
+  assert.equal(reloaded!.finishRequested, true);
+  // Nothing plaintext at rest, queued envelope included.
+  const atRest = JSON.stringify([...snapshots.values()]);
+  for (const secret of ['-15.4', '15.4', '-20.5', '20.5', v3.sessionId, v3.hourSlot]) {
+    assert.equal(atRest.includes(secret), false, `plaintext leaked at rest: ${secret}`);
+  }
+});
+
+test('snapshot payload is a complete replacement with all 50 rows at every fill level (#21)', () => {
+  const empty = { ...sampleState(), cells: Array.from({ length: 50 }, () => ({})) };
+  const emptyPayload = buildSnapshotPayload(empty);
+  assert.equal(emptyPayload.rows.length, 50);
+  assert.deepEqual(emptyPayload.rows.map(row => row.number), Array.from({ length: 50 }, (_, i) => i + 1));
+  assert.ok(emptyPayload.rows.every(row => row.temp.state === 'not-recorded' && row.product.state === 'not-recorded'));
+  assert.equal(emptyPayload.hourSlot, empty.hourSlot);
+  assert.equal(emptyPayload.version, 1);
+
+  const oneFilled = buildSnapshotPayload(sampleState());
+  assert.equal(oneFilled.rows.length, 50);
+  assert.equal(oneFilled.rows[0].temp.state, 'value');
+  assert.equal(oneFilled.rows[0].product.state, 'empty');
+  assert.ok(oneFilled.rows.slice(1).every(row => row.temp.state === 'not-recorded' && row.product.state === 'not-recorded'));
+});

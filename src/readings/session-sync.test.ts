@@ -63,6 +63,42 @@ test('a revoked recorder sign-in (401) surfaces the take-over message', () => {
   assert.equal(conflict.status, 409);
 });
 
+test('a draft ack alone never permits local deletion (#21)', () => {
+  // Server-shaped draft ack (spec Sections 4.2 and 10): accepted as a draft
+  // sync, but neither finalize nor sync-complete is confirmed.
+  const draftOnly = {
+    ack: 'draft', draftAck: true, finalizationAck: false, syncCompleteAck: false,
+    recordingStatus: 'draft', syncStatus: 'pending',
+  };
+  assert.equal(draftAckAccepted(draftOnly), true);
+  assert.equal(finalizeAckAccepted(draftOnly), false);
+  assert.equal(syncCompleteAckAccepted(draftOnly), false);
+  assert.equal(mayDeleteLocalAfterFinalize(draftOnly), false);
+});
+
+test('Finish while sync is still pending never permits local deletion (#21)', () => {
+  // Server-shaped #76 finalize ack: finalization confirmed, sync pending.
+  // The encrypted local copy must stay until sync-complete is confirmed.
+  const finalizePending = {
+    ack: 'finalize', finalizationAck: true, syncCompleteAck: false,
+    recordingStatus: 'finalized', syncStatus: 'pending', finalizationReason: 'finish',
+  };
+  assert.equal(finalizeAckAccepted(finalizePending), true);
+  assert.equal(syncCompleteAckAccepted(finalizePending), false);
+  assert.equal(mayDeleteLocalAfterFinalize(finalizePending), false);
+});
+
+test('only the sync-complete confirmation together with finalize permits deletion (#21)', () => {
+  const complete = {
+    ack: 'sync-complete', finalizationAck: true, syncCompleteAck: true,
+    recordingStatus: 'finalized', syncStatus: 'complete',
+  };
+  assert.equal(syncCompleteAckAccepted(complete), true);
+  assert.equal(mayDeleteLocalAfterFinalize(complete), true);
+  // Sync-complete shape without the finalize confirmation still keeps data.
+  assert.equal(mayDeleteLocalAfterFinalize({ ack: 'sync-complete', syncCompleteAck: true }), false);
+});
+
 test('server session parsing prefers the nested session object', () => {
   const nested = { session: { id: 'a', hourSlot: 'h' }, id: 'b' };
   assert.equal(serverSessionOf(nested)?.id, 'a');
