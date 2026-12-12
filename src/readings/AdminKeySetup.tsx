@@ -31,13 +31,16 @@ function AdminPublicKeyFingerprint({ publicKeyPem }: { publicKeyPem: string }) {
   }, [publicKeyPem]);
   return (
     <div className="key-fingerprint">
-      <p>Share this SHA-256 fingerprint with recorder users. They must compare it with the fingerprint on their device before recording.</p>
+      <p>Share this SHA-256 fingerprint with recorder users. Each recorder device must compare the full set of manager fingerprints with the values on their device before recording.</p>
       <code aria-label="Admin public key fingerprint">{fingerprint || 'Calculating fingerprint…'}</code>
     </div>
   );
 }
 
 type StoredAdminKey = KeyEnvelope & {
+  managerIdentityId?: string;
+  keyId?: string;
+  isOwner?: boolean;
   publicKeyPem: string;
   recoveryEncryptedPrivateKey?: string | null;
   recoverySalt?: string | null;
@@ -100,13 +103,13 @@ export function AdminKeySetup() {
 
   React.useEffect(() => {
     let active = true;
-    void apiRequest('/api/readings/admin-key')
+    void apiRequest('/api/readings/manager-identity')
       .then(async (response) => {
-        const result = await response.json() as { key?: StoredAdminKey | null; error?: string };
+        const result = await response.json() as { identity?: StoredAdminKey | null; error?: string };
         if (!response.ok) throw new Error(result.error ?? 'Could not load admin key status.');
         if (!active) return;
-        setStoredKey(result.key ?? null);
-        setStatus(result.key ? 'Enter your admin key passphrase to unlock the dashboard.' : 'Create your admin encryption key.');
+        setStoredKey(result.identity ?? null);
+        setStatus(result.identity ? 'Enter your admin key passphrase to unlock the dashboard.' : 'Create your admin encryption key.');
         setCheckingKey(false);
       })
       .catch((error: unknown) => {
@@ -138,7 +141,7 @@ export function AdminKeySetup() {
       const passphraseEnvelope = await createPassphraseEnvelope(privatePem, passphrase);
       const recoveryKey = generateRecoveryKey();
       const recoveryEnvelope = await createRecoveryEnvelope(privatePem, recoveryKey);
-      const response = await apiRequest('/api/readings/admin-key', jsonBody({
+      const response = await apiRequest('/api/readings/manager-identity', jsonBody({
         publicKeyPem,
         ...passphraseEnvelope,
         recoveryEncryptedPrivateKey: recoveryEnvelope.encryptedPrivateKey,
@@ -146,8 +149,9 @@ export function AdminKeySetup() {
         recoveryIv: recoveryEnvelope.iv,
         recoveryKdfIterations: recoveryEnvelope.kdfIterations,
       }));
-      await requireSuccess(response, 'Could not save the admin key.');
-      setStoredKey({
+      const created = await response.json() as { identity?: StoredAdminKey; error?: string };
+      if (!response.ok) throw new Error(created.error ?? 'Could not save the admin key.');
+      setStoredKey(created.identity ?? {
         publicKeyPem,
         ...passphraseEnvelope,
         recoveryEncryptedPrivateKey: recoveryEnvelope.encryptedPrivateKey,
@@ -264,7 +268,7 @@ export function AdminKeySetup() {
       const recoveredPrivateKey = await unlockWithRecoveryKey(recoveryEnvelope, recoveryInput.trim());
       await verifyAdminKeyPair(storedKey.publicKeyPem, recoveredPrivateKey);
       const passphraseEnvelope = await createPassphraseEnvelope(recoveredPrivateKey, newPassphrase);
-      const response = await apiRequest('/api/readings/admin-key/passphrase', jsonBody(passphraseEnvelope));
+      const response = await apiRequest('/api/readings/manager-identity/passphrase', jsonBody(passphraseEnvelope));
       await requireSuccess(response, 'Could not update the admin passphrase.');
       setStoredKey({ ...storedKey, ...passphraseEnvelope });
       setPrivateKeyPem(recoveredPrivateKey);
@@ -287,7 +291,7 @@ export function AdminKeySetup() {
     try {
       const recoveryKey = generateRecoveryKey();
       const envelope = await createRecoveryEnvelope(privateKeyPem, recoveryKey);
-      const response = await apiRequest('/api/readings/admin-key/recovery', jsonBody(envelope));
+      const response = await apiRequest('/api/readings/manager-identity/recovery', jsonBody(envelope));
       await requireSuccess(response, 'Could not save the recovery key.');
       setStoredKey(storedKey ? {
         ...storedKey,
@@ -364,7 +368,7 @@ export function AdminKeySetup() {
             <p>Checking biometric unlock support on this device…</p>
           )}
         </div>
-        <AdminReadings privateKeyPem={privateKeyPem} />
+        <AdminReadings privateKeyPem={privateKeyPem} managerIdentityId={storedKey?.managerIdentityId} />
       </section>
     );
   }
