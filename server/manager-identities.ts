@@ -142,14 +142,32 @@ export const MANAGER_IDENTITY_SCHEMA_SQL = [
     PRIMARY KEY (operation_id, session_id, manager_identity_id)
   )`,
   `CREATE TABLE IF NOT EXISTS security_events (
-    id UUID PRIMARY KEY,
-    actor_uid TEXT NOT NULL,
-    target TEXT NOT NULL,
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    actor_uid TEXT,
+    actor_email TEXT,
+    target_uid TEXT,
+    target_id TEXT,
+    target TEXT,
     action TEXT NOT NULL,
     outcome TEXT NOT NULL,
+    event_class TEXT,
     operation_id UUID,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  // Converge databases created by either the #71 classified-events schema
+  // (BIGSERIAL id, outcome/event_class checks) or this module's earlier
+  // shape; see ensureSecurityEventSchema in security-events.ts.
+  'ALTER TABLE security_events ADD COLUMN IF NOT EXISTS actor_email TEXT',
+  'ALTER TABLE security_events ADD COLUMN IF NOT EXISTS target_uid TEXT',
+  'ALTER TABLE security_events ADD COLUMN IF NOT EXISTS target_id TEXT',
+  'ALTER TABLE security_events ADD COLUMN IF NOT EXISTS target TEXT',
+  'ALTER TABLE security_events ADD COLUMN IF NOT EXISTS event_class TEXT',
+  'ALTER TABLE security_events ADD COLUMN IF NOT EXISTS operation_id UUID',
+  'ALTER TABLE security_events ALTER COLUMN actor_uid DROP NOT NULL',
+  'ALTER TABLE security_events ALTER COLUMN target DROP NOT NULL',
+  'ALTER TABLE security_events ALTER COLUMN event_class DROP NOT NULL',
+  'ALTER TABLE security_events DROP CONSTRAINT IF EXISTS security_events_outcome_check',
+  'ALTER TABLE security_events DROP CONSTRAINT IF EXISTS security_events_event_class_check',
 ];
 
 export function isValidKeyEnvelope(value: unknown): value is KeyEnvelope {
@@ -234,12 +252,13 @@ export async function writeSecurityEvent(
   database: IdentityDatabase,
   event: { actorUid: string; target: string; action: string; outcome: string; operationId?: string | null },
 ): Promise<string> {
-  const id = randomUUID();
-  await database.query(
-    'INSERT INTO security_events (id,actor_uid,target,action,outcome,operation_id) VALUES ($1,$2,$3,$4,$5,$6)',
-    [id, event.actorUid, event.target, event.action, event.outcome, event.operationId ?? null],
+  // No explicit id: the unified schema defaults it (gen_random_uuid() on
+  // new databases, the BIGSERIAL sequence on pre-unification ones).
+  const result = await database.query(
+    'INSERT INTO security_events (actor_uid,target,action,outcome,operation_id) VALUES ($1,$2,$3,$4,$5) RETURNING id::text AS id',
+    [event.actorUid, event.target, event.action, event.outcome, event.operationId ?? null],
   );
-  return id;
+  return String(result.rows[0]?.id ?? '');
 }
 
 /** The designated owner is the active manager flagged `is_owner` on `app_users` at provisioning. */
