@@ -1,0 +1,695 @@
+import { createHash, createPublicKey, randomUUID } from 'node:crypto';
+
+/**
+ * Per-manager cryptographic identities and the atomic rewrapping operation (issue #69).
+ *
+ * This module is the identity-record API surface that issue #74 (unlock timeout and
+ * recovery rotation) stacks on. Records are keyed by a server-generated
+ * `managerIdentityId` (UUID) bound to the manager's account `firebaseUid`; one account
+ * has at most one `current` identity at a time, and rotation retires the old record
+ * instead of mutating it in place.
+ *
+ * Storage choices (documented for integrators):
+ * - Authoritative session wraps live in the `sessions.key_wraps` JSONB column as
+ *   `[{managerIdentityId, keyId, wrappedKey}]` (envelope_version 2). Version 1 rows keep
+ *   `wrapped_key` and no JSONB wraps. The server treats wraps as opaque strings.
+ * - Rewrap staging lives in normalized tables (`rewrap_operations`,
+ *   `rewrap_staged_wraps`, `rewrap_verifications`) keyed by operation ID, because
+ *   staging must be partial, resumable, and invisible until commit.
+ * - Significant security events use the minimal `security_events` table
+ *   (actor, target, action, outcome, timestamp; never secrets). Issue #71 may unify
+ *   this into a broader audit/security-event mechanism later.
+ */
+
+export const KEY_KDF_ITERATIONS = 600_000;
+
+export type KeyEnvelope = {
+  encryptedPrivateKey: string;
+  salt: string;
+  iv: string;
+  kdfIterations: number;
+};
+
+export type ManagerIdentityRecord = {
+  managerIdentityId: string;
+  firebaseUid: string;
+  publicKeyPem: string;
+  /** Compact uppercase SHA-256 fingerprint of the public key (the envelope v2 keyId). */
+  keyId: string;
+  isOwner: boolean;
+  status: 'current' | 'retired';
+  passphraseEnvelope: KeyEnvelope;
+  recoveryEnvelope: KeyEnvelope | null;
+  createdAt: string;
+  retiredAt: string | null;
+};
+
+export type RewrapKind = 'onboarding' | 'removal' | 'recovery' | 'migration';
+export type RewrapState = 'prepared' | 'wraps-uploaded' | 'verified' | 'committed';
+
+export type RewrapOperation = {
+  id: string;
+  kind: RewrapKind;
+  state: RewrapState;
+  initiatedBy: string;
+  targetManagerIdentityIds: string[];
+  sessionIds: string[];
+  retireManagerIdentityId: string | null;
+  sessionKeyHashes: Record<string, string>;
+  createdAt: string;
+  committedAt: string | null;
+};
+
+export type RewrapOperationSummary = RewrapOperation & {
+  missingWraps: number;
+  missingVerifications: number;
+};
+
+export type SecurityEventRecord = {
+  id: string;
+  actorUid: string;
+  target: string;
+  action: string;
+  outcome: string;
+  operationId: string | null;
+  createdAt: string;
+};
+
+type QueryResult = { rows: Array<Record<string, unknown>>; rowCount: number | null };
+export type IdentityDatabase = { query(sql: string, values?: unknown[]): Promise<QueryResult> };
+export type IdentityPoolClient = IdentityDatabase & { release(): void };
+export type IdentityPool = { connect(): Promise<IdentityPoolClient> };
+
+export class IdentityServiceError extends Error {
+  constructor(message: string, readonly status: number) { super(message); }
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const KEY_ID_PATTERN = /^[A-F0-9]{64}$/;
+const IDENTITY_COLUMNS = 'id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations,created_at,retired_at';
+const OPERATION_COLUMNS = 'id,kind,state,initiated_by,target_manager_identity_ids,session_ids,retire_manager_identity_id,session_key_hashes,created_at,committed_at';
+
+/** DDL owned by this module; the readings router runs it during schema setup. */
+export const MANAGER_IDENTITY_SCHEMA_SQL = [
+  `CREATE TABLE IF NOT EXISTS manager_identities (
+    id UUID PRIMARY KEY,
+    firebase_uid TEXT NOT NULL,
+    public_key_pem TEXT NOT NULL,
+    key_id TEXT NOT NULL,
+    is_owner BOOLEAN NOT NULL DEFAULT FALSE,
+    status TEXT NOT NULL DEFAULT 'current' CHECK (status IN ('current', 'retired')),
+    encrypted_private_key TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    iv TEXT NOT NULL,
+    kdf_iterations INTEGER NOT NULL CHECK (kdf_iterations = ${KEY_KDF_ITERATIONS}),
+    recovery_encrypted_private_key TEXT,
+    recovery_salt TEXT,
+    recovery_iv TEXT,
+    recovery_kdf_iterations INTEGER,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    retired_at TIMESTAMPTZ
+  )`,
+  'CREATE UNIQUE INDEX IF NOT EXISTS manager_identities_current_uidx ON manager_identities (firebase_uid) WHERE status = \'current\'',
+  'CREATE UNIQUE INDEX IF NOT EXISTS manager_identities_key_id_uidx ON manager_identities (key_id) WHERE status = \'current\'',
+  `CREATE TABLE IF NOT EXISTS rewrap_operations (
+    id UUID PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('onboarding', 'removal', 'recovery', 'migration')),
+    state TEXT NOT NULL DEFAULT 'prepared' CHECK (state IN ('prepared', 'wraps-uploaded', 'verified', 'committed')),
+    initiated_by TEXT NOT NULL,
+    target_manager_identity_ids JSONB NOT NULL,
+    session_ids JSONB NOT NULL,
+    retire_manager_identity_id TEXT,
+    session_key_hashes JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    committed_at TIMESTAMPTZ
+  )`,
+  `CREATE TABLE IF NOT EXISTS rewrap_staged_wraps (
+    operation_id UUID NOT NULL REFERENCES rewrap_operations(id) ON DELETE CASCADE,
+    session_id UUID NOT NULL,
+    manager_identity_id TEXT NOT NULL,
+    key_id TEXT NOT NULL,
+    wrapped_key TEXT NOT NULL,
+    PRIMARY KEY (operation_id, session_id, manager_identity_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS rewrap_verifications (
+    operation_id UUID NOT NULL REFERENCES rewrap_operations(id) ON DELETE CASCADE,
+    session_id UUID NOT NULL,
+    manager_identity_id TEXT NOT NULL,
+    key_hash TEXT NOT NULL,
+    verified_by TEXT NOT NULL,
+    PRIMARY KEY (operation_id, session_id, manager_identity_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS security_events (
+    id UUID PRIMARY KEY,
+    actor_uid TEXT NOT NULL,
+    target TEXT NOT NULL,
+    action TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    operation_id UUID,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+];
+
+export function isValidKeyEnvelope(value: unknown): value is KeyEnvelope {
+  if (!value || typeof value !== 'object') return false;
+  const envelope = value as Partial<KeyEnvelope>;
+  return typeof envelope.encryptedPrivateKey === 'string' &&
+    /^[A-Za-z0-9_-]{100,4096}$/.test(envelope.encryptedPrivateKey) &&
+    typeof envelope.salt === 'string' && /^[A-Za-z0-9_-]{22}$/.test(envelope.salt) &&
+    typeof envelope.iv === 'string' && /^[A-Za-z0-9_-]{16}$/.test(envelope.iv) &&
+    envelope.kdfIterations === KEY_KDF_ITERATIONS;
+}
+
+export function normalizeKeyId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const normalized = value.replace(/[^A-Fa-f0-9]/g, '').toUpperCase();
+  return KEY_ID_PATTERN.test(normalized) ? normalized : null;
+}
+
+/** SHA-256 fingerprint of a manager public key (DER SPKI), compact uppercase hex. */
+export function computeKeyId(publicKeyPem: string): string {
+  let keyObject: ReturnType<typeof createPublicKey>;
+  try { keyObject = createPublicKey(publicKeyPem); }
+  catch { throw new IdentityServiceError('A valid RSA public key is required', 400); }
+  const details = keyObject.asymmetricKeyDetails;
+  if (keyObject.asymmetricKeyType !== 'rsa' || details?.modulusLength !== 2048) {
+    throw new IdentityServiceError('Manager public keys must be RSA-2048', 400);
+  }
+  const der = keyObject.export({ format: 'der', type: 'spki' });
+  return createHash('sha256').update(der).digest('hex').toUpperCase();
+}
+
+function parseJsonField<T>(value: unknown, fallback: T): T {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value === 'string') {
+    try { return JSON.parse(value) as T; } catch { return fallback; }
+  }
+  return value as T;
+}
+
+function identityRecordFromRow(row: Record<string, unknown>): ManagerIdentityRecord {
+  const recoveryEncrypted = row.recovery_encrypted_private_key;
+  return {
+    managerIdentityId: String(row.id),
+    firebaseUid: String(row.firebase_uid),
+    publicKeyPem: String(row.public_key_pem),
+    keyId: String(row.key_id),
+    isOwner: row.is_owner === true,
+    status: row.status === 'retired' ? 'retired' : 'current',
+    passphraseEnvelope: {
+      encryptedPrivateKey: String(row.encrypted_private_key ?? ''),
+      salt: String(row.salt ?? ''),
+      iv: String(row.iv ?? ''),
+      kdfIterations: Number(row.kdf_iterations),
+    },
+    recoveryEnvelope: typeof recoveryEncrypted === 'string' && recoveryEncrypted ? {
+      encryptedPrivateKey: recoveryEncrypted,
+      salt: String(row.recovery_salt ?? ''),
+      iv: String(row.recovery_iv ?? ''),
+      kdfIterations: Number(row.recovery_kdf_iterations),
+    } : null,
+    createdAt: row.created_at ? new Date(String(row.created_at)).toISOString() : '',
+    retiredAt: row.retired_at ? new Date(String(row.retired_at)).toISOString() : null,
+  };
+}
+
+function operationFromRow(row: Record<string, unknown>): RewrapOperation {
+  return {
+    id: String(row.id),
+    kind: row.kind as RewrapKind,
+    state: row.state as RewrapState,
+    initiatedBy: String(row.initiated_by),
+    targetManagerIdentityIds: parseJsonField<string[]>(row.target_manager_identity_ids, []),
+    sessionIds: parseJsonField<string[]>(row.session_ids, []),
+    retireManagerIdentityId: row.retire_manager_identity_id ? String(row.retire_manager_identity_id) : null,
+    sessionKeyHashes: parseJsonField<Record<string, string>>(row.session_key_hashes, {}),
+    createdAt: row.created_at ? new Date(String(row.created_at)).toISOString() : '',
+    committedAt: row.committed_at ? new Date(String(row.committed_at)).toISOString() : null,
+  };
+}
+
+export async function writeSecurityEvent(
+  database: IdentityDatabase,
+  event: { actorUid: string; target: string; action: string; outcome: string; operationId?: string | null },
+): Promise<string> {
+  const id = randomUUID();
+  await database.query(
+    'INSERT INTO security_events (id,actor_uid,target,action,outcome,operation_id) VALUES ($1,$2,$3,$4,$5,$6)',
+    [id, event.actorUid, event.target, event.action, event.outcome, event.operationId ?? null],
+  );
+  return id;
+}
+
+/** The designated owner is the active manager flagged `is_owner` on `app_users` at provisioning. */
+export async function isDesignatedOwner(database: IdentityDatabase, uid: string): Promise<boolean> {
+  const result = await database.query(
+    "SELECT is_owner FROM app_users WHERE firebase_uid = $1 AND role = 'manager' AND active = TRUE",
+    [uid],
+  );
+  return result.rows[0]?.is_owner === true;
+}
+
+export async function getCurrentIdentityForUser(database: IdentityDatabase, uid: string): Promise<ManagerIdentityRecord | null> {
+  const result = await database.query(
+    `SELECT ${IDENTITY_COLUMNS} FROM manager_identities WHERE firebase_uid = $1 AND status = 'current' ORDER BY created_at DESC LIMIT 1`,
+    [uid],
+  );
+  return result.rows[0] ? identityRecordFromRow(result.rows[0]) : null;
+}
+
+export async function getIdentityById(database: IdentityDatabase, managerIdentityId: string): Promise<ManagerIdentityRecord | null> {
+  const result = await database.query(
+    `SELECT ${IDENTITY_COLUMNS} FROM manager_identities WHERE id = $1`,
+    [managerIdentityId],
+  );
+  return result.rows[0] ? identityRecordFromRow(result.rows[0]) : null;
+}
+
+export async function listCurrentManagerIdentities(database: IdentityDatabase): Promise<ManagerIdentityRecord[]> {
+  const result = await database.query(
+    `SELECT ${IDENTITY_COLUMNS} FROM manager_identities WHERE status = 'current' ORDER BY created_at ASC`,
+  );
+  return result.rows.map(identityRecordFromRow);
+}
+
+export async function createManagerIdentity(
+  database: IdentityDatabase,
+  uid: string,
+  input: { publicKeyPem: unknown; passphraseEnvelope: unknown; recoveryEnvelope?: unknown },
+): Promise<ManagerIdentityRecord> {
+  if (typeof input.publicKeyPem !== 'string' ||
+    !/^-----BEGIN PUBLIC KEY-----[\s\S]+-----END PUBLIC KEY-----\s*$/.test(input.publicKeyPem) ||
+    input.publicKeyPem.length > 2048 ||
+    !isValidKeyEnvelope(input.passphraseEnvelope) ||
+    (input.recoveryEnvelope !== undefined && input.recoveryEnvelope !== null && !isValidKeyEnvelope(input.recoveryEnvelope))) {
+    throw new IdentityServiceError('A valid public key, passphrase envelope, and recovery envelope are required', 400);
+  }
+  const keyId = computeKeyId(input.publicKeyPem);
+  const existing = await getCurrentIdentityForUser(database, uid);
+  if (existing) throw new IdentityServiceError('This manager already has a cryptographic identity', 409);
+  const isOwner = await isDesignatedOwner(database, uid);
+  const recovery = isValidKeyEnvelope(input.recoveryEnvelope) ? input.recoveryEnvelope : null;
+  const result = await database.query(
+    `INSERT INTO manager_identities (id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations)
+     VALUES ($1,$2,$3,$4,$5,'current',$6,$7,$8,$9,$10,$11,$12,$13) RETURNING ${IDENTITY_COLUMNS}`,
+    [
+      randomUUID(), uid, input.publicKeyPem, keyId, isOwner,
+      input.passphraseEnvelope.encryptedPrivateKey, input.passphraseEnvelope.salt, input.passphraseEnvelope.iv, input.passphraseEnvelope.kdfIterations,
+      recovery?.encryptedPrivateKey ?? null, recovery?.salt ?? null, recovery?.iv ?? null, recovery?.kdfIterations ?? null,
+    ],
+  );
+  if (!result.rows[0]) throw new IdentityServiceError('Could not create the manager identity', 503);
+  return identityRecordFromRow(result.rows[0]);
+}
+
+/** Update only the caller's own passphrase envelope. Issue #74 builds unlock timeout on this record. */
+export async function updatePassphraseEnvelope(database: IdentityDatabase, uid: string, envelope: unknown): Promise<void> {
+  if (!isValidKeyEnvelope(envelope)) throw new IdentityServiceError('A valid passphrase-protected key envelope is required', 400);
+  const result = await database.query(
+    `UPDATE manager_identities SET encrypted_private_key = $1, salt = $2, iv = $3, kdf_iterations = $4, updated_at = NOW()
+     WHERE firebase_uid = $5 AND status = 'current' RETURNING id`,
+    [envelope.encryptedPrivateKey, envelope.salt, envelope.iv, envelope.kdfIterations, uid],
+  );
+  if (!result.rowCount) throw new IdentityServiceError('This manager has no current cryptographic identity', 404);
+}
+
+/** Update only the caller's own recovery envelope. */
+export async function updateRecoveryEnvelope(database: IdentityDatabase, uid: string, envelope: unknown): Promise<void> {
+  if (!isValidKeyEnvelope(envelope)) throw new IdentityServiceError('A valid recovery key envelope is required', 400);
+  const result = await database.query(
+    `UPDATE manager_identities SET recovery_encrypted_private_key = $1, recovery_salt = $2, recovery_iv = $3, recovery_kdf_iterations = $4, updated_at = NOW()
+     WHERE firebase_uid = $5 AND status = 'current' RETURNING id`,
+    [envelope.encryptedPrivateKey, envelope.salt, envelope.iv, envelope.kdfIterations, uid],
+  );
+  if (!result.rowCount) throw new IdentityServiceError('This manager has no current cryptographic identity', 404);
+}
+
+async function getOperationRow(database: IdentityDatabase, operationId: string): Promise<RewrapOperation | null> {
+  const result = await database.query(`SELECT ${OPERATION_COLUMNS} FROM rewrap_operations WHERE id = $1`, [operationId]);
+  return result.rows[0] ? operationFromRow(result.rows[0]) : null;
+}
+
+type StagedWrapRow = { session_id: string; manager_identity_id: string; key_id: string; wrapped_key: string };
+type VerificationRow = { session_id: string; manager_identity_id: string; key_hash: string };
+
+async function fetchStagedWraps(database: IdentityDatabase, operationId: string): Promise<StagedWrapRow[]> {
+  const result = await database.query(
+    'SELECT session_id,manager_identity_id,key_id,wrapped_key FROM rewrap_staged_wraps WHERE operation_id = $1',
+    [operationId],
+  );
+  return result.rows as unknown as StagedWrapRow[];
+}
+
+async function fetchVerifications(database: IdentityDatabase, operationId: string): Promise<VerificationRow[]> {
+  const result = await database.query(
+    'SELECT session_id,manager_identity_id,key_hash FROM rewrap_verifications WHERE operation_id = $1',
+    [operationId],
+  );
+  return result.rows as unknown as VerificationRow[];
+}
+
+function coverage(operation: RewrapOperation, staged: StagedWrapRow[], verifications: VerificationRow[]) {
+  const sessions = new Set(operation.sessionIds);
+  const targets = new Set(operation.targetManagerIdentityIds);
+  const validStaged = staged.filter(row => sessions.has(row.session_id) && targets.has(row.manager_identity_id));
+  const validVerifications = verifications.filter(row => sessions.has(row.session_id) && targets.has(row.manager_identity_id));
+  const total = operation.sessionIds.length * operation.targetManagerIdentityIds.length;
+  return {
+    missingWraps: Math.max(0, total - validStaged.length),
+    missingVerifications: Math.max(0, total - validVerifications.length),
+  };
+}
+
+export async function getRewrapOperation(database: IdentityDatabase, operationId: string): Promise<RewrapOperationSummary> {
+  const operation = await getOperationRow(database, operationId);
+  if (!operation) throw new IdentityServiceError('Rewrap operation not found', 404);
+  const [staged, verifications] = await Promise.all([fetchStagedWraps(database, operationId), fetchVerifications(database, operationId)]);
+  return { ...operation, ...coverage(operation, staged, verifications) };
+}
+
+async function requireInitiatingOwner(database: IdentityDatabase, actorUid: string, operation: RewrapOperation): Promise<void> {
+  if (operation.initiatedBy !== actorUid) {
+    throw new IdentityServiceError('Only the manager who initiated this rewrap operation may continue it', 403);
+  }
+  if (!(await isDesignatedOwner(database, actorUid))) {
+    throw new IdentityServiceError('Only the designated owner may initiate onboarding or rewrapping', 403);
+  }
+}
+
+function validateExpectedKeyHashes(value: unknown, sessionIds: string[]): Record<string, string> {
+  if (value === undefined || value === null) return {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new IdentityServiceError('Expected session key hashes must be an object keyed by session ID', 400);
+  }
+  const allowed = new Set(sessionIds);
+  const normalized: Record<string, string> = {};
+  for (const [sessionId, hash] of Object.entries(value as Record<string, unknown>)) {
+    if (!allowed.has(sessionId)) throw new IdentityServiceError('Session key hash references a session outside this operation', 400);
+    const keyHash = normalizeKeyId(hash);
+    if (!keyHash) throw new IdentityServiceError('Session key hashes must be SHA-256 hex digests', 400);
+    normalized[sessionId] = keyHash;
+  }
+  return normalized;
+}
+
+/**
+ * Prepare a rewrap operation. Owner-only on the server. For manager removal the
+ * account is disabled immediately here, while the crypto identity stays current
+ * (and old wraps stay authoritative) until verification and commit retire it.
+ */
+export async function prepareRewrapOperation(
+  database: IdentityDatabase,
+  actorUid: string,
+  input: {
+    kind: unknown;
+    targetManagerIdentityIds: unknown;
+    sessionIds: unknown;
+    retireManagerIdentityId?: unknown;
+    expectedKeyHashes?: unknown;
+  },
+): Promise<RewrapOperationSummary> {
+  if (!(await isDesignatedOwner(database, actorUid))) {
+    throw new IdentityServiceError('Only the designated owner may initiate onboarding or rewrapping', 403);
+  }
+  const kinds: RewrapKind[] = ['onboarding', 'removal', 'recovery', 'migration'];
+  if (typeof input.kind !== 'string' || !(kinds as string[]).includes(input.kind)) {
+    throw new IdentityServiceError('A valid rewrap operation kind is required', 400);
+  }
+  if (!Array.isArray(input.targetManagerIdentityIds) || !input.targetManagerIdentityIds.length ||
+    !input.targetManagerIdentityIds.every(value => typeof value === 'string' && value.length > 0) ||
+    new Set(input.targetManagerIdentityIds).size !== input.targetManagerIdentityIds.length) {
+    throw new IdentityServiceError('Target manager identities must be a non-empty unique list', 400);
+  }
+  if (!Array.isArray(input.sessionIds) || !input.sessionIds.length ||
+    !input.sessionIds.every(value => typeof value === 'string' && UUID_PATTERN.test(value)) ||
+    new Set(input.sessionIds).size !== input.sessionIds.length) {
+    throw new IdentityServiceError('Session IDs must be a non-empty unique list of UUIDs', 400);
+  }
+  const targetManagerIdentityIds = input.targetManagerIdentityIds as string[];
+  const sessionIds = input.sessionIds as string[];
+  const retireManagerIdentityId = input.retireManagerIdentityId === undefined || input.retireManagerIdentityId === null
+    ? null : input.retireManagerIdentityId;
+  if (retireManagerIdentityId !== null && (typeof retireManagerIdentityId !== 'string' || targetManagerIdentityIds.includes(retireManagerIdentityId))) {
+    throw new IdentityServiceError('The retiring identity must not be in the target set', 400);
+  }
+  const expectedKeyHashes = validateExpectedKeyHashes(input.expectedKeyHashes, sessionIds);
+  for (const targetId of targetManagerIdentityIds) {
+    const target = await getIdentityById(database, targetId);
+    if (!target || target.status !== 'current') throw new IdentityServiceError(`Target manager identity is not current: ${targetId}`, 400);
+  }
+  let retireRecord: ManagerIdentityRecord | null = null;
+  if (retireManagerIdentityId) {
+    retireRecord = await getIdentityById(database, retireManagerIdentityId as string);
+    if (!retireRecord || retireRecord.status !== 'current') throw new IdentityServiceError('Retiring manager identity is not current', 400);
+  }
+  const id = randomUUID();
+  const result = await database.query(
+    `INSERT INTO rewrap_operations (id,kind,state,initiated_by,target_manager_identity_ids,session_ids,retire_manager_identity_id,session_key_hashes)
+     VALUES ($1,$2,'prepared',$3,$4,$5,$6,$7) RETURNING ${OPERATION_COLUMNS}`,
+    [id, input.kind, actorUid, JSON.stringify(targetManagerIdentityIds), JSON.stringify(sessionIds), retireManagerIdentityId, JSON.stringify(expectedKeyHashes)],
+  );
+  const operation = operationFromRow(result.rows[0]);
+  if (input.kind === 'removal' && retireRecord) {
+    await database.query(
+      "UPDATE app_users SET active = FALSE, updated_at = NOW() WHERE firebase_uid = $1 AND role = 'manager' AND active = TRUE",
+      [retireRecord.firebaseUid],
+    );
+  }
+  await writeSecurityEvent(database, {
+    actorUid,
+    target: retireManagerIdentityId ? String(retireManagerIdentityId) : targetManagerIdentityIds.join(','),
+    action: input.kind === 'removal' ? 'manager.removal' : 'rewrap.started',
+    outcome: 'prepared',
+    operationId: id,
+  });
+  return { ...operation, missingWraps: sessionIds.length * targetManagerIdentityIds.length, missingVerifications: sessionIds.length * targetManagerIdentityIds.length };
+}
+
+export async function setExpectedKeyHashes(
+  database: IdentityDatabase,
+  actorUid: string,
+  operationId: string,
+  value: unknown,
+): Promise<RewrapOperationSummary> {
+  const operation = await getOperationRow(database, operationId);
+  if (!operation) throw new IdentityServiceError('Rewrap operation not found', 404);
+  await requireInitiatingOwner(database, actorUid, operation);
+  if (operation.state === 'committed') throw new IdentityServiceError('Rewrap operation is already committed', 409);
+  const incoming = validateExpectedKeyHashes(value, operation.sessionIds);
+  const merged = { ...operation.sessionKeyHashes, ...incoming };
+  await database.query(
+    'UPDATE rewrap_operations SET session_key_hashes = $1, updated_at = NOW() WHERE id = $2',
+    [JSON.stringify(merged), operationId],
+  );
+  return getRewrapOperation(database, operationId);
+}
+
+export type StagedWrapInput = { sessionId: unknown; managerIdentityId: unknown; keyId: unknown; wrappedKey: unknown };
+
+/** Upload staged wraps idempotently; old authoritative wraps are untouched until commit. */
+export async function uploadRewrapWraps(
+  database: IdentityDatabase,
+  actorUid: string,
+  operationId: string,
+  wraps: unknown,
+): Promise<RewrapOperationSummary> {
+  const operation = await getOperationRow(database, operationId);
+  if (!operation) throw new IdentityServiceError('Rewrap operation not found', 404);
+  await requireInitiatingOwner(database, actorUid, operation);
+  if (operation.state !== 'prepared' && operation.state !== 'wraps-uploaded') {
+    throw new IdentityServiceError(`Cannot upload wraps while the operation is ${operation.state}`, 409);
+  }
+  if (!Array.isArray(wraps) || !wraps.length || wraps.length > 500) {
+    throw new IdentityServiceError('Wraps must be a non-empty batch', 400);
+  }
+  const targets = new Map<string, ManagerIdentityRecord>();
+  for (const targetId of operation.targetManagerIdentityIds) {
+    const target = await getIdentityById(database, targetId);
+    if (target) targets.set(targetId, target);
+  }
+  const sessions = new Set(operation.sessionIds);
+  for (const wrap of wraps as StagedWrapInput[]) {
+    if (!wrap || typeof wrap !== 'object') throw new IdentityServiceError('Each staged wrap must be an object', 400);
+    const sessionId = wrap.sessionId, managerIdentityId = wrap.managerIdentityId;
+    if (typeof sessionId !== 'string' || !sessions.has(sessionId)) throw new IdentityServiceError('Staged wrap session is outside this operation', 400);
+    if (typeof managerIdentityId !== 'string' || !targets.has(managerIdentityId)) throw new IdentityServiceError('Staged wrap manager is outside the target set', 400);
+    const keyId = normalizeKeyId(wrap.keyId);
+    if (!keyId || keyId !== targets.get(managerIdentityId)!.keyId) {
+      throw new IdentityServiceError('Staged wrap key ID does not match the target manager public key', 400);
+    }
+    if (typeof wrap.wrappedKey !== 'string' || wrap.wrappedKey.length !== 342 || !/^[A-Za-z0-9_-]+$/.test(wrap.wrappedKey)) {
+      throw new IdentityServiceError('Staged wrap wrappedKey must be a 2048-bit RSA-OAEP wrap', 400);
+    }
+    await database.query(
+      `INSERT INTO rewrap_staged_wraps (operation_id,session_id,manager_identity_id,key_id,wrapped_key)
+       VALUES ($1,$2,$3,$4,$5)
+       ON CONFLICT (operation_id,session_id,manager_identity_id) DO UPDATE SET key_id = EXCLUDED.key_id, wrapped_key = EXCLUDED.wrapped_key`,
+      [operationId, sessionId, managerIdentityId, keyId, wrap.wrappedKey],
+    );
+  }
+  const summary = await getRewrapOperation(database, operationId);
+  if (summary.missingWraps === 0 && operation.state === 'prepared') {
+    await database.query("UPDATE rewrap_operations SET state = 'wraps-uploaded', updated_at = NOW() WHERE id = $1", [operationId]);
+    return getRewrapOperation(database, operationId);
+  }
+  return summary;
+}
+
+export async function listStagedWrapsForManager(
+  database: IdentityDatabase,
+  operationId: string,
+  managerIdentityId: string,
+): Promise<Array<{ sessionId: string; managerIdentityId: string; keyId: string; wrappedKey: string }>> {
+  const operation = await getOperationRow(database, operationId);
+  if (!operation) throw new IdentityServiceError('Rewrap operation not found', 404);
+  const result = await database.query(
+    'SELECT session_id,manager_identity_id,key_id,wrapped_key FROM rewrap_staged_wraps WHERE operation_id = $1 AND manager_identity_id = $2',
+    [operationId, managerIdentityId],
+  );
+  return result.rows.map(row => ({
+    sessionId: String(row.session_id),
+    managerIdentityId: String(row.manager_identity_id),
+    keyId: String(row.key_id),
+    wrappedKey: String(row.wrapped_key),
+  }));
+}
+
+/**
+ * Record one target manager's verification of their own staged wrap. The manager
+ * unwraps locally and submits the SHA-256 hash of the raw session key; the server
+ * compares it with the hash recorded by the initiating owner. When the full target
+ * set has verified every session, the operation advances to `verified`.
+ */
+export async function recordRewrapVerification(
+  database: IdentityDatabase,
+  actorUid: string,
+  operationId: string,
+  input: { sessionId: unknown; managerIdentityId: unknown; keyHash: unknown },
+): Promise<RewrapOperationSummary> {
+  const operation = await getOperationRow(database, operationId);
+  if (!operation) throw new IdentityServiceError('Rewrap operation not found', 404);
+  if (operation.state !== 'wraps-uploaded' && operation.state !== 'verified') {
+    throw new IdentityServiceError('Wraps have not been fully uploaded for verification', 409);
+  }
+  if (typeof input.managerIdentityId !== 'string' || !operation.targetManagerIdentityIds.includes(input.managerIdentityId)) {
+    throw new IdentityServiceError('Verifying manager is outside the target set', 400);
+  }
+  const identity = await getIdentityById(database, input.managerIdentityId);
+  if (!identity || identity.firebaseUid !== actorUid) {
+    throw new IdentityServiceError('A manager may verify only their own staged wraps', 403);
+  }
+  if (typeof input.sessionId !== 'string' || !operation.sessionIds.includes(input.sessionId)) {
+    throw new IdentityServiceError('Verification session is outside this operation', 400);
+  }
+  const expected = operation.sessionKeyHashes[input.sessionId];
+  if (!expected) throw new IdentityServiceError('Expected session key hashes have not been recorded for this session', 409);
+  const keyHash = normalizeKeyId(input.keyHash);
+  if (!keyHash || keyHash !== expected) {
+    throw new IdentityServiceError('Verification hash does not match the expected session key hash', 400);
+  }
+  await database.query(
+    `INSERT INTO rewrap_verifications (operation_id,session_id,manager_identity_id,key_hash,verified_by)
+     VALUES ($1,$2,$3,$4,$5)
+     ON CONFLICT (operation_id,session_id,manager_identity_id) DO UPDATE SET key_hash = EXCLUDED.key_hash, verified_by = EXCLUDED.verified_by`,
+    [operationId, input.sessionId, input.managerIdentityId, keyHash, actorUid],
+  );
+  const summary = await getRewrapOperation(database, operationId);
+  if (summary.missingVerifications === 0 && operation.state === 'wraps-uploaded') {
+    await database.query("UPDATE rewrap_operations SET state = 'verified', updated_at = NOW() WHERE id = $1", [operationId]);
+    return getRewrapOperation(database, operationId);
+  }
+  return summary;
+}
+
+/**
+ * Commit a verified rewrap in one transaction: swap staged wraps into
+ * `sessions.key_wraps` (envelope_version 2, legacy wrap cleared), retire the
+ * old identity material when requested, mark the operation committed, and
+ * write the significant security event. A crash before COMMIT rolls back, so
+ * old wraps stay authoritative and the operation can resume idempotently.
+ * Committing an already-committed operation is a no-op success.
+ */
+export async function commitRewrapOperation(
+  pool: IdentityPool,
+  actorUid: string,
+  operationId: string,
+): Promise<{ operation: RewrapOperationSummary; alreadyCommitted: boolean }> {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const operationResult = await client.query(
+      `SELECT ${OPERATION_COLUMNS} FROM rewrap_operations WHERE id = $1 FOR UPDATE`,
+      [operationId],
+    );
+    if (!operationResult.rows[0]) throw new IdentityServiceError('Rewrap operation not found', 404);
+    const operation = operationFromRow(operationResult.rows[0]);
+    if (operation.state === 'committed') {
+      await client.query('ROLLBACK');
+      return { operation: { ...operation, missingWraps: 0, missingVerifications: 0 }, alreadyCommitted: true };
+    }
+    await requireInitiatingOwner(client, actorUid, operation);
+    if (operation.state !== 'verified') {
+      throw new IdentityServiceError('Rewrap operation must be verified before commit', 409);
+    }
+    const staged = await fetchStagedWraps(client, operationId);
+    const verifications = await fetchVerifications(client, operationId);
+    const currentCoverage = coverage(operation, staged, verifications);
+    if (currentCoverage.missingWraps > 0) throw new IdentityServiceError('Staged wraps are incomplete', 409);
+    if (currentCoverage.missingVerifications > 0) throw new IdentityServiceError('Verifications are incomplete', 409);
+    for (const verification of verifications) {
+      if (operation.sessionKeyHashes[verification.session_id] !== verification.key_hash.toUpperCase()) {
+        throw new IdentityServiceError('A verification hash does not match the expected session key hash', 409);
+      }
+    }
+    const wrapsBySession = new Map<string, Array<{ managerIdentityId: string; keyId: string; wrappedKey: string }>>();
+    for (const row of staged) {
+      const list = wrapsBySession.get(row.session_id) ?? [];
+      list.push({ managerIdentityId: row.manager_identity_id, keyId: row.key_id, wrappedKey: row.wrapped_key });
+      wrapsBySession.set(row.session_id, list);
+    }
+    for (const sessionId of operation.sessionIds) {
+      const wraps = wrapsBySession.get(sessionId) ?? [];
+      const updated = await client.query(
+        'UPDATE sessions SET key_wraps = $2, envelope_version = 2, wrapped_key = NULL, updated_at = NOW() WHERE id = $1',
+        [sessionId, JSON.stringify(wraps)],
+      );
+      if (!updated.rowCount) throw new IdentityServiceError(`Session not found during rewrap commit: ${sessionId}`, 409);
+    }
+    if (operation.retireManagerIdentityId) {
+      await client.query(
+        `UPDATE manager_identities SET status = 'retired', retired_at = NOW(),
+           encrypted_private_key = '', salt = '', iv = '',
+           recovery_encrypted_private_key = '', recovery_salt = '', recovery_iv = '', updated_at = NOW()
+         WHERE id = $1 AND status = 'current'`,
+        [operation.retireManagerIdentityId],
+      );
+    }
+    await client.query(
+      "UPDATE rewrap_operations SET state = 'committed', committed_at = NOW(), updated_at = NOW() WHERE id = $1",
+      [operationId],
+    );
+    const target = operation.retireManagerIdentityId ?? operation.targetManagerIdentityIds.join(',');
+    await writeSecurityEvent(client, { actorUid, target, action: 'rewrap.committed', outcome: 'committed', operationId });
+    if (operation.kind === 'removal' && operation.retireManagerIdentityId) {
+      await writeSecurityEvent(client, { actorUid, target: operation.retireManagerIdentityId, action: 'manager.removal', outcome: 'identity-retired', operationId });
+    } else if (operation.kind === 'onboarding') {
+      await writeSecurityEvent(client, { actorUid, target, action: 'manager.onboarding', outcome: 'committed', operationId });
+    } else if (operation.kind === 'recovery') {
+      await writeSecurityEvent(client, { actorUid, target, action: 'owner.master-recovery', outcome: 'committed', operationId });
+    }
+    await client.query('COMMIT');
+    return {
+      operation: { ...operation, state: 'committed', missingWraps: 0, missingVerifications: 0 },
+      alreadyCommitted: false,
+    };
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch { /* Nothing to roll back after a failed BEGIN. */ }
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+

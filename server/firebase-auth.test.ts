@@ -45,4 +45,5 @@ test('Firebase verification rejects first-factor-only tokens and accepts an enro
   assert.equal(user?.uid, 'manager-uid');
   assert.equal(user?.email, 'manager@example.test');
   assert.equal(user?.role, undefined);
+  assert.equal(user?.smsAuthTime, now);
 });

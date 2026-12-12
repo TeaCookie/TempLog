@@ -3,7 +3,8 @@ import { createRoot } from 'react-dom/client';
 import './style.css';
 import { PushProof } from './push/PushProof';
 import { AdminKeySetup } from './readings/AdminKeySetup';
-import { beginRecorderSmsEnrollment, completeRecorderSmsEnrollment, getApiToken, sendRecorderSmsEnrollment, observeUser, signIn, signOutUser, SmsSecondFactorRequired, type SignedInUser } from './auth';
+import { beginManagerSmsEnrollment, beginRecorderSmsEnrollment, completeManagerSmsEnrollment, completeRecorderSmsEnrollment, getApiToken, sendManagerSmsEnrollment, sendRecorderSmsEnrollment, observeUser, signIn, signOutUser, SmsEnrollmentRequired, SmsSecondFactorRequired, type SignedInUser } from './auth';
+import { SecurityActivity } from './security/SecurityActivity';
 import { ReadingForm } from './readings/ReadingForm';
 
 function App() {
@@ -27,6 +28,14 @@ function App() {
   const [recorderEnrollmentCode, setRecorderEnrollmentCode] = React.useState('');
   const [recorderMode, setRecorderMode] = React.useState<'create' | 'resume'>('create');
   const [recorderBusy, setRecorderBusy] = React.useState(false);
+  const [managerEnrollmentOpen, setManagerEnrollmentOpen] = React.useState(false);
+  const [managerEnrollEmail, setManagerEnrollEmail] = React.useState('');
+  const [managerEnrollPassword, setManagerEnrollPassword] = React.useState('');
+  const [managerEnrollPhone, setManagerEnrollPhone] = React.useState('');
+  const [managerEnrollCode, setManagerEnrollCode] = React.useState('');
+  const [managerEnrollStep, setManagerEnrollStep] = React.useState<'email' | 'sms' | null>(null);
+  const [managerEnrollStatus, setManagerEnrollStatus] = React.useState('');
+  const [managerEnrollBusy, setManagerEnrollBusy] = React.useState(false);
 
   React.useEffect(() => {
     const stopObserving = observeUser((signedInUser) => {
@@ -93,6 +102,10 @@ function App() {
         setSmsRequired(true);
         setSmsPhone(error.phoneNumber);
         setSmsCode('');
+      } else if (error instanceof SmsEnrollmentRequired) {
+        setManagerEnrollmentOpen(true);
+        setManagerEnrollEmail(email);
+        setManagerEnrollStatus('This manager account has no SMS second factor yet. Enroll SMS verification below, then sign in again. If enrollment fails, you can retry here without recreating the account.');
       } else {
         setAuthError(error instanceof Error ? error.message : 'Sign-in failed');
       }
@@ -226,6 +239,72 @@ function App() {
     }
   }
 
+  async function submitBeginManagerEnrollment(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setManagerEnrollStatus('');
+    setManagerEnrollBusy(true);
+    setManagerEnrollStep('email');
+    try {
+      const step = await beginManagerSmsEnrollment(managerEnrollEmail, managerEnrollPassword, managerEnrollPhone);
+      setManagerEnrollStep(step === 'email-verification-required' ? 'email' : 'sms');
+      setManagerEnrollStatus(step === 'email-verification-required'
+        ? `Verify the email sent to ${managerEnrollEmail}, then return here and continue SMS setup.`
+        : `SMS verification code sent to ${managerEnrollPhone}. Verify it to finish manager SMS enrollment.`);
+    } catch (error) {
+      setManagerEnrollStatus(error instanceof Error ? error.message : 'Could not start manager SMS enrollment.');
+    } finally {
+      setManagerEnrollBusy(false);
+    }
+  }
+
+  async function submitContinueManagerEnrollment(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setManagerEnrollStatus('');
+    setManagerEnrollBusy(true);
+    try {
+      await sendManagerSmsEnrollment(managerEnrollPhone);
+      setManagerEnrollStep('sms');
+      setManagerEnrollCode('');
+      setManagerEnrollStatus(`SMS verification code sent to ${managerEnrollPhone}. Verify it to finish manager SMS enrollment.`);
+    } catch (error) {
+      setManagerEnrollStatus(error instanceof Error ? error.message : 'Email verification is still required before SMS enrollment can continue.');
+    } finally {
+      setManagerEnrollBusy(false);
+    }
+  }
+
+  async function submitResendManagerSms() {
+    setManagerEnrollStatus('');
+    setManagerEnrollBusy(true);
+    try {
+      await sendManagerSmsEnrollment(managerEnrollPhone);
+      setManagerEnrollStep('sms');
+      setManagerEnrollCode('');
+      setManagerEnrollStatus(`A new SMS verification code was sent to ${managerEnrollPhone}.`);
+    } catch (error) {
+      setManagerEnrollStatus(error instanceof Error ? error.message : 'Could not send another SMS verification code.');
+    } finally {
+      setManagerEnrollBusy(false);
+    }
+  }
+
+  async function submitVerifyManagerEnrollment(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setManagerEnrollStatus('');
+    setManagerEnrollBusy(true);
+    try {
+      await completeManagerSmsEnrollment(managerEnrollCode);
+      setManagerEnrollStatus('Manager SMS verification enrolled. Sign in now; you will enter an SMS code for daily sign-in on each new device or day.');
+      setManagerEnrollPassword('');
+      setManagerEnrollCode('');
+      setManagerEnrollStep(null);
+    } catch (error) {
+      setManagerEnrollStatus(error instanceof Error ? error.message : 'SMS enrollment could not be completed. You can request a new code and retry without recreating the account.');
+    } finally {
+      setManagerEnrollBusy(false);
+    }
+  }
+
   return (
     <main>
       <h1>TempLog</h1>
@@ -296,6 +375,7 @@ function App() {
                 {currentTime && <time data-testid="api-time" dateTime={currentTime}>API time: {new Date(currentTime).toLocaleString()}</time>}
               </section>
               <AdminKeySetup />
+              <SecurityActivity />
               <PushProof />
             </section>
           ) : (
@@ -307,6 +387,7 @@ function App() {
           <button type="button" onClick={() => void submitSignOut()}>Sign out</button>
         </section>
       ) : (
+        <>
         <form aria-label="Sign in" onSubmit={(event) => void submitSignIn(event)}>
           <h2>Sign in</h2>
           <label>
@@ -325,6 +406,55 @@ function App() {
           {authError && <p role="alert">{authError}</p>}
           <button type="submit">{smsRequired ? 'Verify code' : 'Sign in'}</button>
         </form>
+        <button type="button" onClick={() => { setManagerEnrollmentOpen(!managerEnrollmentOpen); setManagerEnrollStatus(''); }}>
+          {managerEnrollmentOpen ? 'Hide manager SMS enrollment' : 'New manager? Enroll SMS verification'}
+        </button>
+        {managerEnrollmentOpen && (
+          <form aria-label="Manager SMS enrollment" onSubmit={(event) => void (
+            !managerEnrollStep ? submitBeginManagerEnrollment(event)
+            : managerEnrollStep === 'email' ? submitContinueManagerEnrollment(event)
+            : submitVerifyManagerEnrollment(event)
+          )}>
+            <h2>Manager SMS enrollment</h2>
+            <div id="manager-mfa-recaptcha" aria-hidden="true" />
+            {!managerEnrollStep ? (
+              <>
+                <label>
+                  Manager email
+                  <input autoComplete="email" type="email" value={managerEnrollEmail} onChange={(event) => setManagerEnrollEmail(event.target.value)} required />
+                </label>
+                <label>
+                  Manager password
+                  <input autoComplete="current-password" type="password" value={managerEnrollPassword} onChange={(event) => setManagerEnrollPassword(event.target.value)} required />
+                </label>
+                <label>
+                  Phone number (E.164)
+                  <input autoComplete="tel" type="tel" placeholder="+14155550123" value={managerEnrollPhone} onChange={(event) => setManagerEnrollPhone(event.target.value)} required />
+                </label>
+              </>
+            ) : managerEnrollStep === 'email' ? (
+              <p>Verify the email sent to {managerEnrollEmail}, if needed, then continue. If SMS setup previously failed, continuing retries the SMS request without creating another account.</p>
+            ) : (
+              <label>
+                SMS verification code sent to {managerEnrollPhone}
+                <input autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]*" value={managerEnrollCode} onChange={(event) => setManagerEnrollCode(event.target.value)} required />
+              </label>
+            )}
+            {managerEnrollStatus && <p role="status">{managerEnrollStatus}</p>}
+            <button type="submit" disabled={managerEnrollBusy}>
+              {managerEnrollBusy ? 'Working…' : !managerEnrollStep
+                ? 'Start SMS enrollment and send code'
+                : managerEnrollStep === 'email' ? 'Continue / retry SMS'
+                : 'Verify SMS and finish enrollment'}
+            </button>
+            {managerEnrollStep === 'sms' && (
+              <button type="button" disabled={managerEnrollBusy} onClick={() => void submitResendManagerSms()}>
+                Send a new SMS code
+              </button>
+            )}
+          </form>
+        )}
+        </>
       )}
     </main>
   );

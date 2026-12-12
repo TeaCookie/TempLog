@@ -84,6 +84,10 @@ export function createRecoveryEnvelope(privateKeyPem: string, recoveryKey: strin
   return encryptPrivateKey(privateKeyBytesFromPem(privateKeyPem), recoveryKey);
 }
 
+// Seam for #69/#74: this passphrase release point and the biometric release
+// point in biometric-unlock.ts (`unlock`) both return the same private-key
+// PEM. Callers verify the key pair and own the unlocked-key lifecycle, so a
+// new proof or a lock timeout never changes what gets released here.
 export async function unlockWithPassphrase(envelope: KeyEnvelope, passphrase: string): Promise<string> {
   return pemFromBytes(await decryptPrivateKey(envelope, passphrase), 'PRIVATE KEY');
 }
@@ -94,6 +98,7 @@ export async function unlockWithRecoveryKey(envelope: KeyEnvelope, recoveryKey: 
 }
 
 
+/** @deprecated Singleton-era pin. Use MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY; read only to seed a re-verification prompt. */
 export const ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY = 'templog.admin-public-key-fingerprint';
 
 export function publicKeyBytesFromPem(pem: string): Uint8Array<ArrayBuffer> {
@@ -112,6 +117,54 @@ export async function getPublicKeyFingerprint(publicKeyPem: string): Promise<str
 
 export function normalizeFingerprint(value: string): string {
   return value.replace(/[^A-Fa-f0-9]/g, '').toUpperCase();
+}
+
+/** Compact key ID used in envelope v2 wraps: the fingerprint without grouping spaces. */
+export async function getPublicKeyKeyId(publicKeyPem: string): Promise<string> {
+  return normalizeFingerprint(await getPublicKeyFingerprint(publicKeyPem));
+}
+
+export type PinnedManagerKey = { managerIdentityId: string; keyId: string };
+
+/**
+ * Recorder pinning for the full current manager set (issue #69). The pinned value is a
+ * JSON list of `{managerIdentityId, keyId}` so enrollment detects an added, removed, or
+ * rotated manager key instead of trusting only the first downloaded key.
+ */
+export const MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY = 'templog.manager-public-key-fingerprints-v2';
+
+export function parsePinnedManagerKeys(value: string | null): PinnedManagerKey[] {
+  if (!value) return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.flatMap((entry) => {
+      if (!entry || typeof entry !== 'object') return [];
+      const candidate = entry as Partial<PinnedManagerKey>;
+      if (typeof candidate.managerIdentityId !== 'string' || typeof candidate.keyId !== 'string') return [];
+      const keyId = normalizeFingerprint(candidate.keyId);
+      return /^[A-F0-9]{64}$/.test(keyId) ? [{ managerIdentityId: candidate.managerIdentityId, keyId }] : [];
+    });
+  } catch { return []; }
+}
+
+export function serializePinnedManagerKeys(keys: PinnedManagerKey[]): string {
+  const sorted = [...keys]
+    .map(key => ({ managerIdentityId: key.managerIdentityId, keyId: normalizeFingerprint(key.keyId) }))
+    .sort((a, b) => a.managerIdentityId.localeCompare(b.managerIdentityId));
+  return JSON.stringify(sorted);
+}
+
+export function pinnedManagerKeysMatch(pinned: PinnedManagerKey[], current: PinnedManagerKey[]): boolean {
+  const normalize = (keys: PinnedManagerKey[]) => serializePinnedManagerKeys(keys);
+  return pinned.length > 0 && normalize(pinned) === normalize(current);
+}
+
+/** Extract every 64-hex fingerprint from free text entered by a recorder. */
+export function extractFingerprints(value: string): string[] {
+  return (value.match(/[A-Fa-f0-9]{64}|(?:[A-Fa-f0-9]{4}[ :]?){16}/g) ?? [])
+    .map(normalizeFingerprint)
+    .filter((keyId, index, all) => /^[A-F0-9]{64}$/.test(keyId) && all.indexOf(keyId) === index);
 }
 
 

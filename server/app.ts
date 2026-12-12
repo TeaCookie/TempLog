@@ -4,7 +4,10 @@ import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { createPushRouter } from './push/router.js';
 import { createReadingsRouter } from './readings/router.js';
 import { createSessionsRouter } from './sessions/router.js';
+import { createSecurityRouter } from './security/router.js';
 import { createAuthService, type AuthService, type AuthUser, type UserRole } from './auth.js';
+import { createMailProviderFromEnv, type MailProvider } from './mail.js';
+import { ensureSecurityEventSchema, recordSecurityEvent, type SecurityEventInput } from './security-events.js';
 
 const { Pool } = pg;
 export const pool = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -25,10 +28,14 @@ function ensureRoleSchema(database: pg.Pool) {
         email TEXT NOT NULL,
         role TEXT NOT NULL CHECK (role IN ('manager', 'recorder')),
         active BOOLEAN NOT NULL DEFAULT TRUE,
+        is_owner BOOLEAN NOT NULL DEFAULT FALSE,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
-    `);
+    `).then(async () => {
+      await database.query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS is_owner BOOLEAN NOT NULL DEFAULT FALSE');
+      await database.query('CREATE UNIQUE INDEX IF NOT EXISTS app_users_single_owner_uidx ON app_users (is_owner) WHERE is_owner');
+    });
     try { await ready; next(); }
     catch { ready = undefined; response.status(503).json({ error: 'Authorization storage is unavailable' }); }
   };
@@ -43,12 +50,12 @@ export function requireUser(auth: AuthService, database: pg.Pool): RequestHandle
       const identity = await auth.verify(token);
       if (!identity) { response.status(401).json({ error: 'Your sign-in has expired or is invalid' }); return; }
       try {
-        const result = await database.query<{ role: UserRole }>(
-          'SELECT role FROM app_users WHERE firebase_uid = $1 AND active = TRUE', [identity.uid],
+        const result = await database.query<{ role: UserRole; is_owner?: boolean }>(
+          'SELECT role, is_owner FROM app_users WHERE firebase_uid = $1 AND active = TRUE', [identity.uid],
         );
         const role = result.rows[0]?.role;
         if (!role) { response.status(403).json({ error: 'This account has no active TempLog role' }); return; }
-        request.authUser = { ...identity, role };
+        request.authUser = { ...identity, role, isOwner: result.rows[0]?.is_owner === true };
         next();
       } catch { response.status(503).json({ error: 'Authorization storage is unavailable' }); }
     });
@@ -74,33 +81,76 @@ export function requireManager(auth: AuthService, database: pg.Pool): RequestHan
     next();
   });
 }
-export function createApp(auth: AuthService, database: pg.Pool = pool) {
+export type CreateAppOptions = {
+  mailProvider?: MailProvider;
+  now?: () => Date;
+};
+
+export function createApp(auth: AuthService, database: pg.Pool = pool, options: CreateAppOptions = {}) {
   const app = express();
+  const now = options.now ?? (() => clock.now());
+  const mailProvider = options.mailProvider ?? createMailProviderFromEnv();
+  let securitySchemaReady: Promise<void> | undefined;
+  const recordEvent = async (event: SecurityEventInput): Promise<void> => {
+    securitySchemaReady ??= ensureSecurityEventSchema(database).catch((error) => { securitySchemaReady = undefined; throw error; });
+    await securitySchemaReady;
+    await recordSecurityEvent(database, event);
+  };
+  // Security-event recording must never break the request it describes; a
+  // storage failure is reported on the server log, not silently swallowed.
+  const recordEventBestEffort = async (event: SecurityEventInput): Promise<void> => {
+    try { await recordEvent(event); }
+    catch { console.error(`Failed to record security event ${event.action}`); }
+  };
   const requireAuthenticatedUser = requireUser(auth, database);
   const requireManagerUser = requireManager(auth, database);
   app.use(express.json());
   app.use(ensureRoleSchema(database));
   app.use('/api/push', createPushRouter(database));
-  app.use('/api/readings', createReadingsRouter(database, requireManagerUser, requireAuthenticatedUser));
+  app.use('/api/readings', createReadingsRouter(database, requireManagerUser, requireAuthenticatedUser, async (actor, outcome) => {
+    await recordEvent({ actorUid: actor.uid, actorEmail: actor.email, targetUid: actor.uid, action: 'envelope.fetch', outcome });
+  }));
   const sessionsRouter = createSessionsRouter(database, requireManagerUser, requireRole(auth, database, 'recorder'), () => clock.now());
   app.use('/api/sessions', sessionsRouter);
   // Frozen #76 contract mount used by the #67 client.
   app.use('/api/readings/sessions', sessionsRouter);
+  app.use('/api', createSecurityRouter(database, requireManagerUser, { mail: mailProvider, now }));
   app.post('/api/auth/login', async (request, response) => {
     if (!auth.signIn) { response.status(404).json({ error: 'Use Firebase Auth to sign in' }); return; }
     const body = request.body as { email?: unknown; password?: unknown } | undefined;
     if (typeof body?.email !== 'string' || typeof body.password !== 'string') { response.status(400).json({ error: 'Email and password are required' }); return; }
+    let result: Awaited<ReturnType<NonNullable<AuthService['signIn']>>>;
     try {
-      const result = await auth.signIn(body.email, body.password);
-      if (auth.provider === 'fake' && result.user.role) {
-        await database.query(`INSERT INTO app_users (firebase_uid, email, role, active) VALUES ($1,$2,$3,TRUE)
-          ON CONFLICT (firebase_uid) DO UPDATE SET email=EXCLUDED.email, role=EXCLUDED.role, active=TRUE, updated_at=NOW()`,
-          [result.user.uid, result.user.email, result.user.role]);
-      }
-      response.set('Cache-Control', 'no-store').json(result);
-    } catch { response.status(401).json({ error: 'Invalid email or password' }); }
+      result = await auth.signIn(body.email, body.password);
+    } catch {
+      await recordEventBestEffort({
+        actorUid: null, actorEmail: body.email.trim().toLowerCase(), targetUid: null,
+        action: 'login.failure', outcome: 'failure',
+      });
+      response.status(401).json({ error: 'Invalid email or password' });
+      return;
+    }
+    if (auth.provider === 'fake' && result.user.role) {
+      await database.query(`INSERT INTO app_users (firebase_uid, email, role, active) VALUES ($1,$2,$3,TRUE)
+        ON CONFLICT (firebase_uid) DO UPDATE SET email=EXCLUDED.email, role=EXCLUDED.role, active=TRUE, updated_at=NOW()`,
+        [result.user.uid, result.user.email, result.user.role]);
+    }
+    await recordEventBestEffort({
+      actorUid: result.user.uid, actorEmail: result.user.email,
+      targetUid: result.user.uid, action: 'login.success', outcome: 'success',
+    });
+    response.set('Cache-Control', 'no-store').json(result);
   });
   app.get('/api/auth/me', requireAuthenticatedUser, (request, response) => response.set('Cache-Control', 'no-store').json({ user: request.authUser }));
+  // Firebase sign-in completes client-side, so the client reports a verified
+  // login here; the server derives the actor from the token, never the body.
+  app.post('/api/auth/login-event', requireAuthenticatedUser, async (request, response) => {
+    await recordEventBestEffort({
+      actorUid: request.authUser!.uid, actorEmail: request.authUser!.email,
+      targetUid: request.authUser!.uid, action: 'login.success', outcome: 'success',
+    });
+    response.status(204).end();
+  });
   app.post('/api/recorders', requireManagerUser, async (request, response) => {
     if (!auth.createRecorder) { response.status(501).json({ error: 'Recorder account creation is not available' }); return; }
     const body = request.body as { email?: unknown; password?: unknown; phoneNumber?: unknown } | undefined;

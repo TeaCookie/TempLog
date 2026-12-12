@@ -12,6 +12,7 @@ type FakeRow = {
   recording_status: string; sync_status: string; snapshot_version: number;
   finalized_at: Date | null; finalization_reason: string | null; sync_completed_at: Date | null;
   wrapped_key: string | null; iv: string | null; ciphertext: string | null;
+  envelope_version: number; key_wraps: unknown;
   uploaded_at: Date; updated_at: Date;
 };
 type FakeVoidRow = {
@@ -101,9 +102,15 @@ async function fakeQuery(sql: string, values: unknown[] = []) {
     roles.set(String(values[0]), String(values[2]));
     return { rows: [], rowCount: 1 };
   }
-  if (sql.includes('SELECT role FROM app_users')) {
+  if (sql.includes('SELECT role') && sql.includes('FROM app_users')) {
     const role = roles.get(String(values[0]));
-    return { rows: role ? [{ role }] : [], rowCount: role ? 1 : 0 };
+    return { rows: role ? [{ role, is_owner: false }] : [], rowCount: role ? 1 : 0 };
+  }
+  if (sql.includes('SELECT is_owner FROM app_users')) {
+    return { rows: [{ is_owner: false }], rowCount: 1 };
+  }
+  if (sql.includes('FROM manager_identities')) {
+    return { rows: [], rowCount: 0 };
   }
   if (sql.includes('INSERT INTO sessions')) {
     const [id, accountUid, deviceId, hourSlot] = values as [string, string, string | null, string];
@@ -115,6 +122,7 @@ async function fakeQuery(sql: string, values: unknown[] = []) {
       recording_status: 'draft', sync_status: 'pending', snapshot_version: 0,
       finalized_at: null, finalization_reason: null, sync_completed_at: null,
       wrapped_key: null, iv: null, ciphertext: null,
+      envelope_version: 1, key_wraps: null,
       uploaded_at: new Date(), updated_at: new Date(),
     };
     sessions.set(id, row);
@@ -140,13 +148,19 @@ async function fakeQuery(sql: string, values: unknown[] = []) {
     return { rows: [row], rowCount: 1 };
   }
   if (sql.includes('UPDATE sessions')) {
-    const [id, accountUid, wrappedKey, iv, ciphertext, version, nowIso] =
-      values as [string, string, string | null, string, string, number, string];
+    const [id, accountUid, wrappedKey, iv, ciphertext, version, nowIso, envelopeVersion, keyWraps] =
+      values as [string, string, string | null, string, string, number, string, number | null, string | null];
     const row = sessions.get(id);
     if (!row || row.account_uid !== accountUid || row.sync_status === 'complete' || version <= row.snapshot_version) {
       return { rows: [], rowCount: 0 };
     }
-    if (wrappedKey !== null) row.wrapped_key = wrappedKey;
+    if (envelopeVersion === 2) {
+      row.wrapped_key = null; row.envelope_version = 2;
+      row.key_wraps = keyWraps ? JSON.parse(keyWraps) as unknown : null;
+    } else if (wrappedKey !== null) {
+      row.wrapped_key = wrappedKey;
+      if (envelopeVersion === 1) { row.envelope_version = 1; row.key_wraps = null; }
+    }
     row.iv = iv; row.ciphertext = ciphertext; row.snapshot_version = version;
     row.sync_status = 'pending'; row.sync_completed_at = null;
     row.updated_at = new Date(nowIso);

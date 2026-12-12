@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getApiToken } from '../auth';
-import { encryptSession, type EncryptedSession } from './session-crypto';
+import { encryptSession, type EncryptedSession, type SessionKeyRecipient } from './session-crypto';
 import {
   buildSnapshotPayload,
   createBrowserLocalSessionStore,
@@ -62,11 +62,11 @@ function createDeviceId(): string {
 }
 
 export function useRecorderSession(options: {
-  getUploadKey: (token: string) => Promise<string>;
+  getUploadRecipients: (token: string) => Promise<SessionKeyRecipient[]>;
   keyTrustStatus: KeyTrustStatus;
   callbacksRef: { current: RecorderSessionCallbacks | undefined };
 }) {
-  const { getUploadKey, keyTrustStatus, callbacksRef } = options;
+  const { getUploadRecipients, keyTrustStatus, callbacksRef } = options;
   const [deviceId] = useState(createDeviceId);
   const [localStore] = useState<LocalSessionStore | null>(() => {
     try { return createBrowserLocalSessionStore(); } catch { return null; }
@@ -195,10 +195,10 @@ export function useRecorderSession(options: {
   }
 
   async function encryptStateEnvelope(state: LocalSessionState, token: string): Promise<EncryptedSession> {
-    const publicKey = await getUploadKey(token);
+    const recipients = await getUploadRecipients(token);
     // buildSnapshotPayload drops any change recorded at/after the deadline,
     // so post-deadline entries never enter an uploaded snapshot.
-    return encryptSession(buildSnapshotPayload(state), publicKey);
+    return encryptSession(buildSnapshotPayload(state), recipients);
   }
 
   async function ensurePendingEnvelope(state: LocalSessionState, token: string): Promise<LocalSessionState> {
@@ -230,14 +230,12 @@ export function useRecorderSession(options: {
       const current = localStateRef.current;
       if (!current || current.snapshotVersion !== state.snapshotVersion || !current.pendingEnvelope) return;
       const envelope = current.pendingEnvelope;
-      // Frozen #76 draft upload. `wrappedKey` rides along so the manager can
-      // unwrap this snapshot's fresh session key; the server also accepts
-      // the legacy nested envelope, but recorders use the frozen shape.
+      // Frozen #76 draft upload carrying the nested envelope (v2 wraps for
+      // every current manager since #69).
       const response = await fetch(SESSIONS_BASE + '/' + state.sessionId + '/draft', {
         method: 'PUT', headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token },
         body: JSON.stringify({
-          deviceId, snapshotVersion: state.snapshotVersion,
-          ciphertext: envelope.ciphertext, iv: envelope.iv, wrappedKey: envelope.wrappedKey,
+          deviceId, snapshotVersion: state.snapshotVersion, envelope,
         }),
       });
       const result = await response.json() as SessionAckBody & { error?: string };
@@ -302,9 +300,7 @@ export function useRecorderSession(options: {
           envelope = current.pendingEnvelope;
         }
         finalizeBody.snapshotVersion = state.snapshotVersion;
-        finalizeBody.ciphertext = envelope.ciphertext;
-        finalizeBody.iv = envelope.iv;
-        finalizeBody.wrappedKey = envelope.wrappedKey;
+        finalizeBody.envelope = envelope;
       }
       const response = await fetch(SESSIONS_BASE + '/' + state.sessionId + '/finalize', {
         method: 'POST',

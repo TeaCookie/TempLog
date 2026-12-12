@@ -10,13 +10,14 @@ let lastSnapshotVersion = 0;
 const database = {
   async query(sql: string, values: unknown[] = []) {
     if (sql.includes('CREATE TABLE') || sql.includes('ALTER TABLE') || sql.includes('DROP TABLE') || sql.includes('CREATE INDEX') || sql.includes('CREATE UNIQUE INDEX') || sql.includes('DELETE FROM sessions') || sql.includes('UPDATE sessions SET sync_completed_at = finalized_at')) return { rows: [], rowCount: 0 };
+    if (sql.includes('security_events') || sql.includes('device_registrations')) return { rows: [], rowCount: 1 };
     if (sql.includes('INSERT INTO app_users')) {
       roles.set(String(values[0]), { email: String(values[1]), role: String(values[2] ?? (sql.includes("'recorder'") ? 'recorder' : 'manager')), active: true });
       return { rows: [], rowCount: 1 };
     }
-    if (sql.includes('SELECT role FROM app_users')) {
+    if (sql.includes('SELECT role') && sql.includes('FROM app_users')) {
       const user = roles.get(String(values[0]));
-      return { rows: user?.active ? [{ role: user.role }] : [], rowCount: user?.active ? 1 : 0 };
+      return { rows: user?.active ? [{ role: user.role, is_owner: false }] : [], rowCount: user?.active ? 1 : 0 };
     }
     if (sql.includes('UPDATE app_users')) {
       const user = roles.get(String(values[0]));

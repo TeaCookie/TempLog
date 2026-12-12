@@ -59,7 +59,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
 
   const keyTrust = useAdminKeyTrust(requireKeyVerification);
   const session = useRecorderSession({
-    getUploadKey: keyTrust.getUploadKey,
+    getUploadRecipients: keyTrust.getUploadRecipients,
     keyTrustStatus: keyTrust.keyTrustStatus,
     callbacksRef: sessionCallbacksRef,
   });
@@ -215,12 +215,16 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
     if (entryClosed && voice.listening) void voice.stop();
   }, [entryClosed, voice.listening, voice.stop]);
 
+  React.useEffect(() => {
+    if (entryClosed && voice.listening) void voice.stop();
+  }, [entryClosed, voice.listening, voice.stop]);
+
   return (
     <section className="recorder" aria-labelledby="reading-title" onKeyDown={handleKeyDown}>
       <h2 id="reading-title">{finishRequested ? 'Finish queued' : resumedAtLoad && localState ? 'Resume session' : 'Record a session'}</h2>
       {loaded && localStore && !finishRequested && requireKeyVerification && (
         <KeyVerificationPanel
-          keyFingerprint={keyTrust.keyFingerprint}
+          managers={keyTrust.managers}
           keyTrustStatus={keyTrust.keyTrustStatus}
           keyTrustMessage={keyTrust.keyTrustMessage}
           fingerprintEntry={keyTrust.fingerprintEntry}
