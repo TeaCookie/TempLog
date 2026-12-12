@@ -1,0 +1,97 @@
+/**
+ * Pure decision helpers for the frozen #76 session contract
+ * (`/api/readings/sessions/...`). ReadingForm owns the network calls; these
+ * functions decide what each acknowledgement means so the rules stay
+ * unit-testable without a DOM or a server:
+ *
+ * - a draft ack never permits local deletion;
+ * - local deletion requires a finalization ack AND a sync-complete ack
+ *   (finalize alone leaves sync pending under #76);
+ * - conflict codes map to honest recorder-facing messages, including the
+ *   take-over device case where another device owns the slot.
+ */
+
+export type SessionAckBody = {
+  ack?: string;
+  draftAck?: boolean;
+  finalizationAck?: boolean;
+  syncCompleteAck?: boolean;
+  recordingStatus?: string;
+  syncStatus?: string;
+  code?: string;
+  error?: string;
+};
+
+export type ServerSessionFields = {
+  id?: string;
+  sessionId?: string;
+  hourSlot?: string;
+  hourSlotUtc?: string;
+  deadline?: string;
+  snapshotVersion?: number;
+  recordingStatus?: string;
+  syncStatus?: string;
+};
+
+/** Nested `session` object wins; top-level frozen fields are the fallback. */
+export function serverSessionOf(body: ServerSessionFields & { session?: ServerSessionFields }): ServerSessionFields | undefined {
+  return body.session ?? (body.id || body.sessionId ? body : undefined);
+}
+
+export function draftAckAccepted(result: SessionAckBody): boolean {
+  return result.ack === 'draft' || result.draftAck === true;
+}
+
+export function finalizeAckAccepted(result: SessionAckBody): boolean {
+  return result.ack === 'finalize' || result.finalizationAck === true;
+}
+
+export function syncCompleteAckAccepted(result: SessionAckBody): boolean {
+  return result.ack === 'sync-complete' || result.syncCompleteAck === true;
+}
+
+/**
+ * The single rule for deleting the encrypted local copy: the server must
+ * have confirmed both finalization and that every valid reading is durably
+ * synchronized. A finalize-only ack (sync still pending) keeps local data.
+ */
+export function mayDeleteLocalAfterFinalize(result: SessionAckBody): boolean {
+  return finalizeAckAccepted(result) && syncCompleteAckAccepted(result);
+}
+
+export const REVOKED_SIGN_IN_MESSAGE =
+  'Your sign-in has expired or was replaced by a sign-in on another device. Sign in again on this device to continue.';
+
+export function isRevokedStatus(status: number): boolean {
+  return status === 401;
+}
+
+export type SyncHttpError = Error & { status?: number };
+
+export function httpSyncError(status: number, serverMessage: string | undefined, fallback: string): SyncHttpError {
+  const error = new Error(
+    isRevokedStatus(status) ? REVOKED_SIGN_IN_MESSAGE : (serverMessage ?? fallback),
+  ) as SyncHttpError;
+  error.status = status;
+  return error;
+}
+
+/** Recorder-facing message for a server conflict code (or HTTP status). */
+export function conflictMessage(code: string | undefined, fallback: string): string {
+  switch (code) {
+    case 'slot-finalized':
+      return 'This hour slot has already been finalized.';
+    case 'slot-in-progress':
+      return 'This hour already has a session in progress on another device. Continue on that device; readings recorded there cannot be recovered here.';
+    case 'stale-snapshot':
+      return 'A newer copy of this session is already on the server, so this older snapshot was not uploaded.';
+    case 'snapshot-version-conflict':
+      return 'A different snapshot already uses this version on the server. Your readings stay saved on this phone.';
+    case 'session-complete':
+      return 'This finalized session is already fully uploaded and cannot be changed.';
+    case 'not-finalized':
+      return 'This session is not finalized yet.';
+    default:
+      return fallback;
+  }
+}

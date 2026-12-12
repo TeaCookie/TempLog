@@ -60,7 +60,7 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
 
     await expect(page.getByRole('heading', { name: 'Record a session' })).toBeVisible();
     const creation = page.waitForResponse(response =>
-      response.url().endsWith('/api/sessions') && response.request().method() === 'POST', { timeout: 15_000 });
+      response.url().endsWith('/api/readings/sessions/create') && response.request().method() === 'POST', { timeout: 15_000 });
     await page.getByRole('button', { name: 'Use previous hour' }).click();
     const creationResponse = await creation;
     expect(creationResponse.ok()).toBe(true);
@@ -76,7 +76,7 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await page.getByRole('button', { name: '.', exact: true }).click();
     await page.getByRole('button', { name: '4', exact: true }).click();
     const upload = page.waitForResponse(response =>
-      response.url().includes('/api/sessions/') && response.request().method() === 'PUT', { timeout: 15_000 });
+      response.url().includes('/api/readings/sessions/') && response.request().method() === 'PUT', { timeout: 15_000 });
     await page.getByRole('button', { name: 'Save & next' }).click();
     const response = await upload;
     expect(response.ok()).toBe(true);
@@ -90,7 +90,7 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await page.getByRole('button', { name: '.', exact: true }).click();
     await page.getByRole('button', { name: '4', exact: true }).click();
     const correction = page.waitForResponse(response =>
-      response.url().includes('/api/sessions/') && response.request().method() === 'PUT', { timeout: 15_000 });
+      response.url().includes('/api/readings/sessions/') && response.request().method() === 'PUT', { timeout: 15_000 });
     await page.getByRole('button', { name: 'Save & next' }).click();
     expect((await correction).ok()).toBe(true);
     await expect(page.getByRole('button', { name: 'Row 1 temperature: -15.4 degrees' })).toBeVisible();
@@ -121,7 +121,7 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     expect(localDump).not.toContain('-15.4');
     expect(localDump).not.toContain('15.4');
 
-    await page.route('**/api/sessions/**', route => route.abort());
+    await page.route('**/api/readings/sessions/**', route => route.abort());
     await page.getByRole('button', { name: 'Row 1 temperature: -15.4 degrees' }).click();
     await page.getByRole('button', { name: 'Clear' }).click();
     await page.getByRole('button', { name: '1', exact: true }).click();
@@ -135,8 +135,8 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await expect(page.getByRole('heading', { name: 'Resume session' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Row 1 temperature: -14.4 degrees' })).toBeVisible();
     const resync = page.waitForResponse(response =>
-      response.url().includes('/api/sessions/') && response.request().method() === 'PUT', { timeout: 15_000 });
-    await page.unroute('**/api/sessions/**');
+      response.url().includes('/api/readings/sessions/') && response.request().method() === 'PUT', { timeout: 15_000 });
+    await page.unroute('**/api/readings/sessions/**');
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
     expect((await resync).ok()).toBe(true);
 
@@ -195,23 +195,28 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await expect(page.getByRole('button', { name: 'Start voice entry' }))
       .toHaveAttribute('data-voice-listening', 'false');
 
-    await page.route('**/api/sessions/**', route => route.abort());
+    await page.route('**/api/readings/sessions/**', route => route.abort());
     await page.getByRole('button', { name: 'Finish' }).click();
     await expect(page.getByRole('heading', { name: 'Finish queued' })).toBeVisible();
     await page.reload();
     await expect(page.getByRole('heading', { name: 'Finish queued' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Retry upload' })).toBeVisible();
     const finishRequest = page.waitForResponse(response =>
-      response.url().includes('/api/sessions/') && response.request().method() === 'POST' && response.url().includes('/finalize'), { timeout: 15_000 });
-    await page.unroute('**/api/sessions/**');
+      response.url().includes('/api/readings/sessions/') && response.request().method() === 'POST' && response.url().includes('/finalize'), { timeout: 15_000 });
+    const syncCompleteRequest = page.waitForResponse(response =>
+      response.url().includes('/api/readings/sessions/') && response.request().method() === 'POST' && response.url().includes('/sync-complete'), { timeout: 15_000 });
+    await page.unroute('**/api/readings/sessions/**');
     await page.getByRole('button', { name: 'Retry upload' }).click();
     const finishResponse = await finishRequest;
     expect(finishResponse.ok()).toBe(true);
-    const finishBody = await finishResponse.json() as { recordingStatus: string; syncStatus: string; syncCompleteAck: boolean };
-    // Finalize ack and sync-complete ack are distinct (#76): the finalize
-    // response itself is sync-pending; the client then confirms sync-complete
-    // before clearing local state (asserted below via UI + DB state).
-    expect(finishBody).toMatchObject({ recordingStatus: 'finalized', syncStatus: 'pending', syncCompleteAck: false });
+    // Frozen #76 contract: finalize acknowledges finalization only; the
+    // client must then confirm sync completion before deleting local data.
+    const finishBody = await finishResponse.json() as { ack: string; recordingStatus: string; syncCompleteAck: boolean; finalizationAck: boolean };
+    expect(finishBody).toMatchObject({ ack: 'finalize', recordingStatus: 'finalized', finalizationAck: true, syncCompleteAck: false });
+    const syncCompleteResponse = await syncCompleteRequest;
+    expect(syncCompleteResponse.ok()).toBe(true);
+    const syncCompleteBody = await syncCompleteResponse.json() as { ack: string; syncCompleteAck: boolean };
+    expect(syncCompleteBody).toMatchObject({ ack: 'sync-complete', syncCompleteAck: true });
     await expect(page.getByRole('heading', { name: 'Record a session' })).toBeVisible();
     await expect(page.getByText('Session finished and uploaded.')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Row 1 temperature: -15.4 degrees' })).toHaveCount(0);
@@ -320,7 +325,7 @@ test('session API assigns slots, resumes drafts, and guards snapshot versions', 
     }
     expect(login.ok()).toBe(true);
     const token = (await login.json()).token as string;
-    const create = (deviceId: string, previousHour = false) => request.post('/api/sessions', {
+    const create = (deviceId: string, previousHour = false) => request.post('/api/readings/sessions/create', {
       headers: headers(token), data: { deviceId, previousHour },
     });
 
@@ -346,16 +351,16 @@ test('session API assigns slots, resumes drafts, and guards snapshot versions', 
     expect(otherDevice.status()).toBe(409);
     expect((await otherDevice.json()).code).toBe('slot-in-progress');
 
-    const invalid = await request.post('/api/sessions', {
+    const invalid = await request.post('/api/readings/sessions/create', {
       headers: headers(token), data: { deviceId: deviceA, previousHour: 'yes' },
     });
     expect(invalid.status()).toBe(400);
-    const managerCreate = await request.post('/api/sessions', {
+    const managerCreate = await request.post('/api/readings/sessions/create', {
       headers: headers(managerToken), data: { deviceId: deviceA },
     });
     expect(managerCreate.status()).toBe(403);
 
-    const putDraft = (version: number, character: string) => request.put(`/api/sessions/${sessionId}/draft`, {
+    const putDraft = (version: number, character: string) => request.put(`/api/readings/sessions/${sessionId}/draft`, {
       headers: headers(token), data: { deviceId: deviceA, snapshotVersion: version, envelope: envelope(character) },
     });
     const first = await putDraft(1, 'A');
@@ -370,25 +375,28 @@ test('session API assigns slots, resumes drafts, and guards snapshot versions', 
     expect(stale.status()).toBe(409);
     expect(await stale.json()).toMatchObject({ code: 'stale-snapshot', currentVersion: 2 });
 
-    const otherState = await request.get(`/api/sessions/${sessionId}/state?deviceId=${deviceB}`, { headers: headers(token) });
+    const otherState = await request.get(`/api/readings/sessions/${sessionId}/state?deviceId=${deviceB}`, { headers: headers(token) });
     expect(otherState.status()).toBe(403);
 
-    const finalize = () => request.post(`/api/sessions/${sessionId}/finalize`, {
+    const finalize = () => request.post(`/api/readings/sessions/${sessionId}/finalize`, {
       headers: headers(token), data: { deviceId: deviceA, snapshotVersion: 3, envelope: envelope('C') },
     });
+    // Frozen #76 lifecycle: finalize alone does not complete sync.
     const finalized = await finalize();
     expect(finalized.status()).toBe(200);
     expect(await finalized.json()).toMatchObject({
-      recordingStatus: 'finalized', syncStatus: 'pending', finalizationAck: true, syncCompleteAck: false,
+      ack: 'finalize', recordingStatus: 'finalized', syncStatus: 'pending', finalizationAck: true, syncCompleteAck: false,
     });
     expect((await finalize()).status()).toBe(200);
-    const syncComplete = await request.post(`/api/sessions/${sessionId}/sync-complete`, {
+    const syncComplete = () => request.post(`/api/readings/sessions/${sessionId}/sync-complete`, {
       headers: headers(token), data: { deviceId: deviceA },
     });
-    expect(syncComplete.status()).toBe(200);
-    expect(await syncComplete.json()).toMatchObject({
-      ack: 'sync-complete', recordingStatus: 'finalized', syncStatus: 'complete', syncCompleteAck: true,
+    const completed = await syncComplete();
+    expect(completed.status()).toBe(200);
+    expect(await completed.json()).toMatchObject({
+      ack: 'sync-complete', recordingStatus: 'finalized', syncStatus: 'complete', finalizationAck: true, syncCompleteAck: true,
     });
+    expect((await syncComplete()).status()).toBe(200);
     const immutable = await putDraft(4, 'D');
     expect(immutable.status()).toBe(409);
     expect((await immutable.json()).code).toBe('session-complete');
