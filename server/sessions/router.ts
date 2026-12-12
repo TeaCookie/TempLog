@@ -173,6 +173,37 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
       await pool.query('CREATE INDEX IF NOT EXISTS sessions_hour_slot_idx ON sessions (hour_slot DESC)');
       await pool.query('CREATE INDEX IF NOT EXISTS sessions_uploaded_at_idx ON sessions (uploaded_at)');
       await pool.query('CREATE INDEX IF NOT EXISTS sessions_sweep_idx ON sessions (recording_status, hour_slot)');
+      // Manager void annotations (#72, spec Sections 8.1-8.4). Void state is
+      // stored unencrypted in this administrative layer against
+      // (session, row, field): the one exception to keeping cell identifiers
+      // off the server (spec Section 1). Rows cascade-delete with the session
+      // so audit history lives exactly as long as the session exists.
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS cell_voids (
+          session_id UUID NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          row_number INTEGER NOT NULL CHECK (row_number BETWEEN 1 AND 50),
+          field TEXT NOT NULL CHECK (field IN ('temp', 'product')),
+          voided BOOLEAN NOT NULL DEFAULT FALSE,
+          updated_by TEXT,
+          updated_by_email TEXT,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (session_id, row_number, field)
+        )
+      `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS cell_void_audit (
+          id UUID PRIMARY KEY,
+          session_id UUID NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          row_number INTEGER NOT NULL CHECK (row_number BETWEEN 1 AND 50),
+          field TEXT NOT NULL CHECK (field IN ('temp', 'product')),
+          manager_uid TEXT NOT NULL,
+          manager_email TEXT,
+          previous_voided BOOLEAN NOT NULL,
+          new_voided BOOLEAN NOT NULL,
+          changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+      await pool.query('CREATE INDEX IF NOT EXISTS cell_void_audit_cell_idx ON cell_void_audit (session_id, row_number, field, changed_at)');
     })();
     try {
       await schemaReady;
@@ -606,17 +637,254 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
   };
   router.put('/:id/manager-replacement', requireManager, enforceRetention, handleManagerReplacement);
 
+  // Manager voiding (#72, spec Sections 8.1-8.4): reversible review
+  // annotations stored unencrypted against (session, row, field), separate
+  // from the encrypted blob. Managers cannot void while the session is a
+  // draft; after server finalization any manager may void/restore any cell
+  // at any time. Every accepted state change appends an audit row (manager
+  // identity, timestamp, cell, previous/new state); audit rows cascade with
+  // the session and are not security events. Concurrent edits are
+  // server-authoritative last-write-wins: the write transaction locks the
+  // session row, so previous-state reads and audit appends are serialized.
+  type VoidRow = {
+    session_id: string; row_number: number; field: string; voided: boolean;
+    updated_by: string | null; updated_by_email: string | null; updated_at: Date | string;
+  };
+  type VoidAuditRow = {
+    id: string; session_id: string; row_number: number; field: string;
+    manager_uid: string; manager_email: string | null;
+    previous_voided: boolean; new_voided: boolean; changed_at: Date | string;
+  };
+  type VoidQuery = (sql: string, values?: unknown[]) => Promise<{ rows: never[]; rowCount: number | null }>;
+
+  function parseCellRef(rowParam: string | string[] | undefined, fieldParam: string | string[] | undefined):
+    { row: number; field: 'temp' | 'product' } | null {
+    const rowRaw = Array.isArray(rowParam) ? rowParam[0] : rowParam;
+    const fieldRaw = Array.isArray(fieldParam) ? fieldParam[0] : fieldParam;
+    if (typeof rowRaw !== 'string' || !/^\d+$/.test(rowRaw)) return null;
+    const row = Number(rowRaw);
+    if (!Number.isInteger(row) || row < 1 || row > 50) return null;
+    if (fieldRaw !== 'temp' && fieldRaw !== 'product') return null;
+    return { row, field: fieldRaw };
+  }
+
+  async function loadSessionForManager(id: string, nowDate: Date): Promise<{ row: SessionRow } | { error: string; status: 404 }> {
+    const result = await pool.query<SessionRow>(`SELECT ${SESSION_COLUMNS},account_uid FROM sessions WHERE id = $1`, [id]);
+    const loaded = result.rows[0];
+    if (!loaded) return { error: 'Session not found', status: 404 as const };
+    return { row: await lazyFinalize(loaded, nowDate) };
+  }
+
+  async function withVoidTransaction<T>(work: (query: VoidQuery) => Promise<T>): Promise<T> {
+    const connectable = pool as unknown as {
+      connect?: () => Promise<{ query: VoidQuery; release(): void }>;
+    };
+    if (typeof connectable.connect !== 'function') {
+      return work(((sql: string, values?: unknown[]) => pool.query(sql, values)) as VoidQuery);
+    }
+    const client = await connectable.connect();
+    try {
+      await client.query('BEGIN');
+      const outcome = await work(client.query.bind(client));
+      await client.query('COMMIT');
+      return outcome;
+    } catch (error) {
+      try { await client.query('ROLLBACK'); } catch { /* already rolled back */ }
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  function voidJson(row: VoidRow) {
+    return {
+      row: row.row_number,
+      field: row.field,
+      voided: row.voided,
+      updatedBy: row.updated_by,
+      updatedByEmail: row.updated_by_email,
+      updatedAt: isoOrNull(row.updated_at),
+    };
+  }
+
+  const handleSetVoid: RequestHandler = async (request, response) => {
+    const id = request.params.id;
+    const cell = parseCellRef(request.params.row, request.params.field);
+    const body = request.body as { voided?: unknown } | undefined;
+    if (typeof id !== 'string' || !UUID_PATTERN.test(id) || !cell || typeof body?.voided !== 'boolean') {
+      response.status(400).json({ error: 'A valid session, cell (row 1-50, temp or product), and voided flag are required', code: 'invalid-void' });
+      return;
+    }
+    const desired = body.voided;
+    const nowDate = now();
+    const managerUid = request.authUser!.uid;
+    const managerEmail = request.authUser!.email;
+    try {
+      const loaded = await loadSessionForManager(id, nowDate);
+      if ('error' in loaded) { response.status(loaded.status).json({ error: loaded.error }); return; }
+      if (loaded.row.recording_status !== 'finalized') {
+        response.status(409).json({ error: 'Cells cannot be voided while the session is still a draft', code: 'session-not-finalized', recordingStatus: loaded.row.recording_status });
+        return;
+      }
+      const outcome = await withVoidTransaction(async query => {
+        const locked = await query(
+          'SELECT recording_status FROM sessions /* void-lock-session */ WHERE id = $1 FOR UPDATE',
+          [id],
+        ) as unknown as { rows: Array<{ recording_status: string }>; rowCount: number | null };
+        if (!locked.rows[0] || locked.rows[0].recording_status !== 'finalized') return { draft: true as const };
+        const current = await query(
+          'SELECT voided FROM cell_voids /* void-current */ WHERE session_id = $1 AND row_number = $2 AND field = $3',
+          [id, cell.row, cell.field],
+        ) as unknown as { rows: Array<{ voided: boolean }>; rowCount: number | null };
+        const previousVoided = current.rows[0]?.voided ?? false;
+        const changed = desired !== previousVoided;
+        if (changed) {
+          await query(
+            `INSERT INTO cell_void_audit /* void-audit-insert */ (id, session_id, row_number, field, manager_uid, manager_email, previous_voided, new_voided, changed_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+            [randomUUID(), id, cell.row, cell.field, managerUid, managerEmail, previousVoided, desired, nowDate.toISOString()],
+          );
+        }
+        await query(
+          `INSERT INTO cell_voids /* void-upsert */ (session_id, row_number, field, voided, updated_by, updated_by_email, updated_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
+           ON CONFLICT (session_id, row_number, field)
+           DO UPDATE SET voided = EXCLUDED.voided, updated_by = EXCLUDED.updated_by,
+             updated_by_email = EXCLUDED.updated_by_email, updated_at = EXCLUDED.updated_at`,
+          [id, cell.row, cell.field, desired, managerUid, managerEmail, nowDate.toISOString()],
+        );
+        return { draft: false as const, previousVoided, changed };
+      });
+      if (outcome.draft) {
+        response.status(409).json({ error: 'Cells cannot be voided while the session is still a draft', code: 'session-not-finalized' });
+        return;
+      }
+      response.set('Cache-Control', 'no-store').json({
+        sessionId: id,
+        row: cell.row,
+        field: cell.field,
+        voided: desired,
+        previousVoided: outcome.previousVoided,
+        changed: outcome.changed,
+        changedBy: managerUid,
+        changedByEmail: managerEmail,
+        changedAt: nowDate.toISOString(),
+      });
+    } catch { response.status(503).json({ error: 'Could not update the void state' }); }
+  };
+  router.put('/:id/cells/:row/:field/void', requireManager, enforceRetention, handleSetVoid);
+
+  const handleGetCellVoid: RequestHandler = async (request, response) => {
+    const id = request.params.id;
+    const cell = parseCellRef(request.params.row, request.params.field);
+    if (typeof id !== 'string' || !UUID_PATTERN.test(id) || !cell) {
+      response.status(400).json({ error: 'A valid session and cell (row 1-50, temp or product) are required', code: 'invalid-void' });
+      return;
+    }
+    try {
+      const loaded = await loadSessionForManager(id, now());
+      if ('error' in loaded) { response.status(loaded.status).json({ error: loaded.error }); return; }
+      const result = await pool.query<VoidRow>(
+        'SELECT session_id,row_number,field,voided,updated_by,updated_by_email,updated_at FROM cell_voids /* void-current-full */ WHERE session_id = $1 AND row_number = $2 AND field = $3',
+        [id, cell.row, cell.field],
+      );
+      const row = result.rows[0];
+      response.set('Cache-Control', 'no-store').json({
+        sessionId: id,
+        row: cell.row,
+        field: cell.field,
+        voided: row?.voided ?? false,
+        updatedBy: row?.updated_by ?? null,
+        updatedByEmail: row?.updated_by_email ?? null,
+        updatedAt: row ? isoOrNull(row.updated_at) : null,
+        recordingStatus: loaded.row.recording_status,
+      });
+    } catch { response.status(503).json({ error: 'Could not load the void state' }); }
+  };
+  router.get('/:id/cells/:row/:field/void', requireManager, enforceRetention, handleGetCellVoid);
+
+  const handleListVoids: RequestHandler = async (request, response) => {
+    const id = request.params.id;
+    if (typeof id !== 'string' || !UUID_PATTERN.test(id)) {
+      response.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    try {
+      const loaded = await loadSessionForManager(id, now());
+      if ('error' in loaded) { response.status(loaded.status).json({ error: loaded.error }); return; }
+      const result = await pool.query<VoidRow>(
+        'SELECT session_id,row_number,field,voided,updated_by,updated_by_email,updated_at FROM cell_voids /* void-list */ WHERE session_id = $1 AND voided = TRUE ORDER BY row_number ASC, field ASC',
+        [id],
+      );
+      response.set('Cache-Control', 'no-store').json({
+        sessionId: id,
+        recordingStatus: loaded.row.recording_status,
+        voids: result.rows.map(voidJson),
+      });
+    } catch { response.status(503).json({ error: 'Could not load void annotations' }); }
+  };
+  router.get('/:id/cells/voids', requireManager, enforceRetention, handleListVoids);
+
+  const handleVoidHistory: RequestHandler = async (request, response) => {
+    const id = request.params.id;
+    const cell = parseCellRef(request.params.row, request.params.field);
+    if (typeof id !== 'string' || !UUID_PATTERN.test(id) || !cell) {
+      response.status(400).json({ error: 'A valid session and cell (row 1-50, temp or product) are required', code: 'invalid-void' });
+      return;
+    }
+    try {
+      const loaded = await loadSessionForManager(id, now());
+      if ('error' in loaded) { response.status(loaded.status).json({ error: loaded.error }); return; }
+      const result = await pool.query<VoidAuditRow>(
+        'SELECT id,session_id,row_number,field,manager_uid,manager_email,previous_voided,new_voided,changed_at FROM cell_void_audit /* void-history */ WHERE session_id = $1 AND row_number = $2 AND field = $3 ORDER BY changed_at ASC, id ASC',
+        [id, cell.row, cell.field],
+      );
+      response.set('Cache-Control', 'no-store').json({
+        sessionId: id,
+        row: cell.row,
+        field: cell.field,
+        history: result.rows.map(row => ({
+          id: row.id,
+          managerUid: row.manager_uid,
+          managerEmail: row.manager_email,
+          previousVoided: row.previous_voided,
+          newVoided: row.new_voided,
+          changedAt: isoOrNull(row.changed_at),
+        })),
+      });
+    } catch { response.status(503).json({ error: 'Could not load the void audit history' }); }
+  };
+  router.get('/:id/cells/:row/:field/void/history', requireManager, enforceRetention, handleVoidHistory);
+
   router.get('/', requireManager, enforceRetention, async (_request, response) => {
     try {
       const result = await pool.query<SessionRow>(`
         SELECT id,account_uid,device_id,hour_slot,recording_status,sync_status,snapshot_version,finalized_at,finalization_reason,sync_completed_at,wrapped_key,iv,ciphertext,uploaded_at,updated_at
         FROM sessions WHERE ciphertext IS NOT NULL ORDER BY hour_slot DESC, uploaded_at DESC, id DESC
       `);
+      // Additive (#72): current void annotations per session so the manager
+      // view can join them at decrypt/presentation time in the same load.
+      // Failure to read annotations degrades to an empty list rather than
+      // hiding already-stored encrypted sessions.
+      let voidRows: VoidRow[] = [];
+      try {
+        const voids = await pool.query<VoidRow>(
+          'SELECT session_id,row_number,field,voided,updated_by,updated_by_email,updated_at FROM cell_voids /* void-list-all */ WHERE voided = TRUE ORDER BY row_number ASC, field ASC',
+        );
+        voidRows = voids.rows;
+      } catch { voidRows = []; }
+      const voidsBySession = new Map<string, VoidRow[]>();
+      for (const voidRow of voidRows) {
+        const list = voidsBySession.get(voidRow.session_id) ?? [];
+        list.push(voidRow);
+        voidsBySession.set(voidRow.session_id, list);
+      }
       response.set('Cache-Control', 'no-store').json({
         sessions: result.rows.map(row => ({
           ...sessionJson(row),
           accountId: row.account_uid,
           envelope: { version: 1, wrappedKey: row.wrapped_key, iv: row.iv, ciphertext: row.ciphertext },
+          voids: (voidsBySession.get(row.id) ?? []).map(voidJson),
         })),
       });
     } catch { response.status(503).json({ error: 'Could not load encrypted sessions' }); }
