@@ -5,6 +5,7 @@ import type { RequestHandler } from 'express';
 import {
   IdentityServiceError,
   MANAGER_IDENTITY_SCHEMA_SQL,
+  authorizeEnvelopeFetch,
   commitRewrapOperation,
   computeKeyId,
   createManagerIdentity,
@@ -16,6 +17,7 @@ import {
   prepareRewrapOperation,
   recordRewrapVerification,
   setExpectedKeyHashes,
+  updateEnvelopesAfterRecovery,
   updatePassphraseEnvelope,
   updateRecoveryEnvelope,
   uploadRewrapWraps,
@@ -30,11 +32,21 @@ import {
  * - PUT  /manager-identity      -> create the caller's own identity (409 if one exists)
  * - PUT  /manager-identity/passphrase  -> replace caller's passphrase envelope
  * - PUT  /manager-identity/recovery    -> replace caller's recovery envelope
+ * - PUT  /manager-identity/recovery-rotation -> atomically replace passphrase +
+ *   recovery envelopes after a successful personal recovery (issue #74);
+ *   body {passphraseEnvelope, recoveryEnvelope}; the used recovery key is
+ *   invalidated and the replacement audited (`recovery.key-rotated`)
  * - POST /rewrap/operations, PUT .../wraps, PUT .../key-hashes,
  *   GET  .../wraps?managerIdentityId=..., POST .../verify, POST .../commit
  * The legacy /admin-key* routes remain as aliases of the per-manager routes and
  * no longer read the singleton `admin_key_vault` table, which is migrated once
  * into the owner identity record during schema setup when possible.
+ *
+ * Issue #74: GET /manager-identity is the private-key envelope fetch. It is
+ * throttled and audited per account (`key-envelope.fetch`, routine 90-day
+ * class for issue #71) via `authorizeEnvelopeFetch`; over-limit fetches get
+ * 429 with `Retry-After`. This throttles online fetching as an anomaly
+ * signal only; it cannot stop offline guessing against a stolen envelope.
  */
 
 function identityJson(identity: ManagerIdentityRecord) {
@@ -76,6 +88,7 @@ export function createReadingsRouter(
   pool: Pool,
   requireManager: RequestHandler,
   requireUser: RequestHandler,
+  options: { now?: () => Date; envelopeFetchLimit?: number; envelopeFetchWindowMs?: number } = {},
 ): Router {
   const router = Router();
   let schemaReady: Promise<unknown> | undefined;
@@ -142,6 +155,21 @@ export function createReadingsRouter(
 
   const getOwnIdentity: RequestHandler = async (request, response) => {
     try {
+      // Envelope fetch: throttle + audit per account before returning any
+      // envelope material (issue #74, spec 12.1). Fails closed if the audit
+      // store is unavailable, rather than serving envelopes unaudited.
+      const decision = await authorizeEnvelopeFetch(pool, request.authUser!.uid, {
+        now: (options.now ?? (() => new Date()))(),
+        limit: options.envelopeFetchLimit,
+        windowMs: options.envelopeFetchWindowMs,
+      });
+      if (!decision.allowed) {
+        response.status(429)
+          .set('Cache-Control', 'no-store')
+          .set('Retry-After', String(decision.retryAfterSeconds))
+          .json({ error: 'Too many key-envelope fetches. Wait and try again.', retryAfterSeconds: decision.retryAfterSeconds });
+        return;
+      }
       const identity = await getCurrentIdentityForUser(pool, request.authUser!.uid);
       response.set('Cache-Control', 'no-store').json({ identity: identity ? identityJson(identity) : null });
     } catch { response.status(503).json({ error: 'Could not load the manager identity' }); }
@@ -190,6 +218,19 @@ export function createReadingsRouter(
   };
   router.put('/manager-identity/recovery', requireManager, ensureSchema, updateRecovery);
   router.put('/admin-key/recovery', requireManager, ensureSchema, updateRecovery);
+
+  const rotateAfterRecovery: RequestHandler = async (request, response) => {
+    try {
+      const body = request.body as { passphraseEnvelope?: unknown; recoveryEnvelope?: unknown } | undefined;
+      await updateEnvelopesAfterRecovery(pool, request.authUser!.uid, {
+        passphraseEnvelope: body?.passphraseEnvelope,
+        recoveryEnvelope: body?.recoveryEnvelope,
+      });
+      response.set('Cache-Control', 'no-store').json({ saved: true, rotated: true });
+    } catch (error) { handleServiceError(error, response, 'Could not rotate the recovery key'); }
+  };
+  router.put('/manager-identity/recovery-rotation', requireManager, ensureSchema, rotateAfterRecovery);
+  router.put('/admin-key/recovery-rotation', requireManager, ensureSchema, rotateAfterRecovery);
 
   router.post('/rewrap/operations', requireManager, ensureSchema, async (request, response) => {
     try {

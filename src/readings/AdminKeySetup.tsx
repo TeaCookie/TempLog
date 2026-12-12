@@ -12,6 +12,16 @@ import {
   verifyAdminKeyPair,
   type KeyEnvelope,
 } from './admin-key-crypto';
+import { UnlockSession } from './unlock-session';
+import {
+  MIN_PASSPHRASE_LENGTH,
+  assessPassphrase,
+  backoffRemainingMs,
+  defaultBackoffStorage,
+  readBackoffState,
+  recordFailedUnlock,
+  resetUnlockBackoff,
+} from './unlock-attempts';
 
 function AdminPublicKeyFingerprint({ publicKeyPem }: { publicKeyPem: string }) {
   const [fingerprint, setFingerprint] = React.useState('');
@@ -55,6 +65,10 @@ function jsonBody(value: unknown): RequestInit {
   return { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) };
 }
 
+function backoffKeyFor(key: StoredAdminKey | null): string {
+  return key?.managerIdentityId ?? 'current-admin-key';
+}
+
 async function requireSuccess(response: Response, fallback: string): Promise<void> {
   const result = await response.json() as { error?: string };
   if (!response.ok) throw new Error(result.error ?? fallback);
@@ -74,6 +88,65 @@ export function AdminKeySetup() {
   const [busy, setBusy] = React.useState(false);
   const [checkingKey, setCheckingKey] = React.useState(true);
   const [keyLoadFailed, setKeyLoadFailed] = React.useState(false);
+  const [nowMs, setNowMs] = React.useState(() => Date.now());
+
+  const backoffStorage = React.useMemo(() => defaultBackoffStorage(), []);
+  // Single cryptographic-unlock lifecycle (issue #74, spec 6.3): passphrase
+  // unlock today and biometric unlock (#11) both funnel through
+  // acceptUnlockedPrivateKey below. Locking here never signs the account
+  // session out; it only drops key material and unmounts decrypted readings.
+  const unlockSessionRef = React.useRef<UnlockSession | null>(null);
+  if (unlockSessionRef.current === null) {
+    unlockSessionRef.current = new UnlockSession({
+      onLock: (reason) => {
+        setPrivateKeyPem('');
+        setStatus(reason === 'manual'
+          ? 'Admin key locked.'
+          : 'Admin key locked after inactivity. Enter your passphrase to unlock again.');
+      },
+    });
+  }
+  const unlockSession = unlockSessionRef.current;
+
+  function acceptUnlockedPrivateKey(unlocked: string) {
+    unlockSession.unlock({ privateKeyPem: unlocked });
+    setPrivateKeyPem(unlocked);
+  }
+
+  const backoffRemaining = backoffRemainingMs(
+    readBackoffState(backoffStorage, backoffKeyFor(storedKey)),
+    nowMs,
+  );
+
+  // Refresh the backoff countdown while a wait is active.
+  React.useEffect(() => {
+    if (backoffRemaining <= 0) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(timer);
+  }, [backoffRemaining > 0]);
+
+  // While unlocked: user activity defers the 15-minute idle lock (never the
+  // 8-hour absolute lock), and a periodic check locks even without activity.
+  // Tab switch / focus loss alone deliberately does not lock; becoming
+  // visible again only re-checks the time-based limits.
+  React.useEffect(() => {
+    if (!privateKeyPem) return;
+    const recordActivity = () => { unlockSession.recordActivity(); };
+    const onVisibilityChange = () => { unlockSession.onVisibilityChange(document.hidden); };
+    window.addEventListener('pointerdown', recordActivity);
+    window.addEventListener('keydown', recordActivity);
+    window.addEventListener('touchstart', recordActivity, { passive: true });
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    unlockSession.checkExpiry();
+    const timer = window.setInterval(() => { unlockSession.checkExpiry(); }, 5000);
+    return () => {
+      window.removeEventListener('pointerdown', recordActivity);
+      window.removeEventListener('keydown', recordActivity);
+      window.removeEventListener('touchstart', recordActivity);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.clearInterval(timer);
+    };
+  }, [privateKeyPem, unlockSession]);
 
   React.useEffect(() => {
     let active = true;
@@ -98,7 +171,7 @@ export function AdminKeySetup() {
 
   async function setupKey(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (passphrase.length < 12) { setStatus('Use a passphrase with at least 12 characters.'); return; }
+    if (passphrase.length < MIN_PASSPHRASE_LENGTH) { setStatus(`Use a passphrase with at least ${MIN_PASSPHRASE_LENGTH} characters.`); return; }
     if (passphrase !== confirmation) { setStatus('The passphrases do not match.'); return; }
     setBusy(true);
     setStatus('Generating and protecting your admin key…');
@@ -133,7 +206,8 @@ export function AdminKeySetup() {
         recoveryIv: recoveryEnvelope.iv,
         recoveryKdfIterations: recoveryEnvelope.kdfIterations,
       });
-      setPrivateKeyPem(privatePem);
+      resetUnlockBackoff(backoffStorage, created.identity?.managerIdentityId ?? 'current-admin-key');
+      acceptUnlockedPrivateKey(privatePem);
       setRecoveryKeyToPrint(recoveryKey);
       setPassphrase('');
       setConfirmation('');
@@ -146,18 +220,29 @@ export function AdminKeySetup() {
   async function unlockKey(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!storedKey) return;
+    const key = backoffKeyFor(storedKey);
+    const remaining = backoffRemainingMs(readBackoffState(backoffStorage, key), Date.now());
+    if (remaining > 0) {
+      setNowMs(Date.now());
+      setStatus(`Too many failed unlock attempts. Try again in ${Math.ceil(remaining / 1000)} seconds.`);
+      return;
+    }
     setBusy(true);
     setStatus('Unlocking admin key…');
     try {
       const unlocked = await unlockWithPassphrase(storedKey, passphrase);
       await verifyAdminKeyPair(storedKey.publicKeyPem, unlocked);
-      setPrivateKeyPem(unlocked);
+      resetUnlockBackoff(backoffStorage, key);
+      acceptUnlockedPrivateKey(unlocked);
       setPassphrase('');
       setStatus('Admin key unlocked on this device.');
     } catch (error) {
+      const state = recordFailedUnlock(backoffStorage, key, Date.now());
+      setNowMs(Date.now());
+      const waitSeconds = Math.ceil(backoffRemainingMs(state, Date.now()) / 1000);
       setStatus(error instanceof Error && error.message.includes('does not match')
         ? error.message
-        : 'Could not unlock the admin key. Check your passphrase and try again.');
+        : `Could not unlock the admin key. Check your passphrase and try again. Wait ${waitSeconds} seconds before retrying.`);
     } finally { setBusy(false); }
   }
 
@@ -168,8 +253,15 @@ export function AdminKeySetup() {
       setStatus('A recovery key has not been configured for this admin key.');
       return;
     }
-    if (newPassphrase.length < 12) { setStatus('Use a new passphrase with at least 12 characters.'); return; }
+    if (newPassphrase.length < MIN_PASSPHRASE_LENGTH) { setStatus(`Use a new passphrase with at least ${MIN_PASSPHRASE_LENGTH} characters.`); return; }
     if (newPassphrase !== newConfirmation) { setStatus('The new passphrases do not match.'); return; }
+    const key = backoffKeyFor(storedKey);
+    const remaining = backoffRemainingMs(readBackoffState(backoffStorage, key), Date.now());
+    if (remaining > 0) {
+      setNowMs(Date.now());
+      setStatus(`Too many failed attempts. Try again in ${Math.ceil(remaining / 1000)} seconds.`);
+      return;
+    }
     setBusy(true);
     setStatus('Recovering and re-protecting the admin key…');
     try {
@@ -179,22 +271,45 @@ export function AdminKeySetup() {
         iv: storedKey.recoveryIv,
         kdfIterations: storedKey.recoveryKdfIterations,
       };
+      // Recovery restores the existing identity: the same private key is
+      // re-protected under the new passphrase below (spec 7.1).
       const recoveredPrivateKey = await unlockWithRecoveryKey(recoveryEnvelope, recoveryInput.trim());
       await verifyAdminKeyPair(storedKey.publicKeyPem, recoveredPrivateKey);
       const passphraseEnvelope = await createPassphraseEnvelope(recoveredPrivateKey, newPassphrase);
-      const response = await apiRequest('/api/readings/manager-identity/passphrase', jsonBody(passphraseEnvelope));
-      await requireSuccess(response, 'Could not update the admin passphrase.');
-      setStoredKey({ ...storedKey, ...passphraseEnvelope });
-      setPrivateKeyPem(recoveredPrivateKey);
+      // Rotate the recovery key on use: issue a replacement for the same
+      // private key so the just-used key is invalidated. Both envelopes are
+      // installed in one server update, so there is no window where the old
+      // recovery key remains valid alongside the new passphrase.
+      const replacementRecoveryKey = generateRecoveryKey();
+      const replacementRecoveryEnvelope = await createRecoveryEnvelope(recoveredPrivateKey, replacementRecoveryKey);
+      const response = await apiRequest('/api/readings/manager-identity/recovery-rotation', jsonBody({
+        passphraseEnvelope,
+        recoveryEnvelope: replacementRecoveryEnvelope,
+      }));
+      await requireSuccess(response, 'Could not recover the admin key.');
+      setStoredKey({
+        ...storedKey,
+        ...passphraseEnvelope,
+        recoveryEncryptedPrivateKey: replacementRecoveryEnvelope.encryptedPrivateKey,
+        recoverySalt: replacementRecoveryEnvelope.salt,
+        recoveryIv: replacementRecoveryEnvelope.iv,
+        recoveryKdfIterations: replacementRecoveryEnvelope.kdfIterations,
+      });
+      resetUnlockBackoff(backoffStorage, key);
+      acceptUnlockedPrivateKey(recoveredPrivateKey);
       setRecoveryInput('');
       setNewPassphrase('');
       setNewConfirmation('');
       setShowRecovery(false);
-      setStatus('Admin key recovered. Your new passphrase is now active.');
+      setRecoveryKeyToPrint(replacementRecoveryKey);
+      setStatus('Admin key recovered. Your previous recovery key was invalidated; store the replacement recovery key now.');
     } catch (error) {
+      const state = recordFailedUnlock(backoffStorage, key, Date.now());
+      setNowMs(Date.now());
+      const waitSeconds = Math.ceil(backoffRemainingMs(state, Date.now()) / 1000);
       setStatus(error instanceof Error && error.message.includes('does not match')
         ? error.message
-        : 'Recovery failed. Check the printed recovery key and try again.');
+        : `Recovery failed. Check the printed recovery key and try again. Wait ${waitSeconds} seconds before retrying.`);
     } finally { setBusy(false); }
   }
 
@@ -222,8 +337,10 @@ export function AdminKeySetup() {
   }
 
   function lockKey() {
-    setPrivateKeyPem('');
-    setStatus('Admin key locked.');
+    // Clears key material in the unlock session; onLock clears React state,
+    // which unmounts the dashboard and its decrypted readings. The account
+    // session stays signed in.
+    unlockSession.lock('manual');
   }
 
   if (checkingKey || keyLoadFailed) {
@@ -255,6 +372,7 @@ export function AdminKeySetup() {
         <p role="status">{status}</p>
         {storedKey && <AdminPublicKeyFingerprint publicKeyPem={storedKey.publicKeyPem} />}
         <button type="button" onClick={lockKey}>Lock admin key</button>
+        <p>For safety this unlock locks automatically after 15 minutes without activity, or 8 hours after unlocking, whichever comes first. Switching tabs does not lock it. Locking does not sign you out.</p>
         <p>{storedKey?.recoveryEncryptedPrivateKey
           ? 'A printed recovery key is configured. You can replace it if you need a fresh copy.'
           : 'No printed recovery key is configured yet. Create one before relying on this device as your only way to access historical readings.'}</p>
@@ -278,7 +396,10 @@ export function AdminKeySetup() {
                 <label htmlFor="admin-key-passphrase">Admin key passphrase</label>
                 <input id="admin-key-passphrase" type="password" autoComplete="current-password"
                   value={passphrase} onChange={(event) => setPassphrase(event.target.value)} required />
-                <button type="submit" disabled={busy}>{busy ? 'Unlocking…' : 'Unlock admin key'}</button>
+                {backoffRemaining > 0 && (
+                  <p>Too many failed attempts. Try again in {Math.ceil(backoffRemaining / 1000)} seconds.</p>
+                )}
+                <button type="submit" disabled={busy || backoffRemaining > 0}>{busy ? 'Unlocking…' : 'Unlock admin key'}</button>
               </form>
               {storedKey.recoveryEncryptedPrivateKey && (
                 <button type="button" disabled={busy} onClick={() => { setShowRecovery(true); setStatus('Enter your printed recovery key and choose a new passphrase.'); }}>
@@ -291,13 +412,18 @@ export function AdminKeySetup() {
               <label htmlFor="admin-recovery-key">Printed recovery key</label>
               <input id="admin-recovery-key" type="text" autoComplete="off" spellCheck={false}
                 value={recoveryInput} onChange={(event) => setRecoveryInput(event.target.value)} required />
+              <p>Successful recovery invalidates the recovery key you just used and issues a replacement to print. The same private key is re-protected under your new passphrase.</p>
               <label htmlFor="admin-recovery-new-passphrase">Create a new admin key passphrase</label>
               <input id="admin-recovery-new-passphrase" type="password" autoComplete="new-password"
-                minLength={12} value={newPassphrase} onChange={(event) => setNewPassphrase(event.target.value)} required />
+                minLength={MIN_PASSPHRASE_LENGTH} value={newPassphrase} onChange={(event) => setNewPassphrase(event.target.value)} required />
+              <p>At least {MIN_PASSPHRASE_LENGTH} characters. {assessPassphrase(newPassphrase).suggestions.join(' ')}</p>
               <label htmlFor="admin-recovery-confirm-passphrase">Confirm new passphrase</label>
               <input id="admin-recovery-confirm-passphrase" type="password" autoComplete="new-password"
-                minLength={12} value={newConfirmation} onChange={(event) => setNewConfirmation(event.target.value)} required />
-              <button type="submit" disabled={busy}>{busy ? 'Recovering…' : 'Recover admin key'}</button>
+                minLength={MIN_PASSPHRASE_LENGTH} value={newConfirmation} onChange={(event) => setNewConfirmation(event.target.value)} required />
+              {backoffRemaining > 0 && (
+                <p>Too many failed attempts. Try again in {Math.ceil(backoffRemaining / 1000)} seconds.</p>
+              )}
+              <button type="submit" disabled={busy || backoffRemaining > 0}>{busy ? 'Recovering…' : 'Recover admin key'}</button>
               <button type="button" disabled={busy} onClick={() => { setShowRecovery(false); setRecoveryInput(''); setNewPassphrase(''); setNewConfirmation(''); }}>
                 Cancel recovery
               </button>
@@ -308,10 +434,11 @@ export function AdminKeySetup() {
         <form onSubmit={(event) => void setupKey(event)}>
           <label htmlFor="admin-key-new-passphrase">Create a separate admin key passphrase</label>
           <input id="admin-key-new-passphrase" type="password" autoComplete="new-password"
-            value={passphrase} onChange={(event) => setPassphrase(event.target.value)} minLength={12} required />
+            value={passphrase} onChange={(event) => setPassphrase(event.target.value)} minLength={MIN_PASSPHRASE_LENGTH} required />
+          <p>At least {MIN_PASSPHRASE_LENGTH} characters. {assessPassphrase(passphrase).suggestions.join(' ')}</p>
           <label htmlFor="admin-key-confirm-passphrase">Confirm passphrase</label>
           <input id="admin-key-confirm-passphrase" type="password" autoComplete="new-password"
-            value={confirmation} onChange={(event) => setConfirmation(event.target.value)} minLength={12} required />
+            value={confirmation} onChange={(event) => setConfirmation(event.target.value)} minLength={MIN_PASSPHRASE_LENGTH} required />
           <button type="submit" disabled={busy}>{busy ? 'Creating…' : 'Create admin key'}</button>
         </form>
       )}
