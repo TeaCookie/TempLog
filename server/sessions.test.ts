@@ -536,3 +536,36 @@ test('manager replacement bumps the version after sync-complete; recorder upload
   });
   assert.equal(recomplete.status, 200);
 });
+
+test('frozen draft uploads: idempotent retries accepted, stale and conflicting versions rejected (#21)', async () => {
+  await setClock('2026-12-09T08:10:00.000Z');
+  const token = await login('recorder@example.test', 'recorder-password');
+  const created = await frozenCreate(token, { deviceId: deviceA });
+  assert.equal(created.status, 201);
+  const sessionId = (await created.json() as { id: string }).id;
+  const putFrozen = (version: number, character: string) => fetch(`${baseUrl}/api/readings/sessions/${sessionId}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId: deviceA, snapshotVersion: version, ...frozenSnapshot(character) }),
+  });
+  const first = await putFrozen(1, 'X');
+  assert.equal(first.status, 200);
+  const firstBody = await first.json() as Record<string, unknown>;
+  assert.equal(firstBody.ack, 'draft');
+  assert.equal(firstBody.snapshotVersion, 1);
+  assert.equal(firstBody.syncCompleteAck, false);
+  // Retry of the same version with identical ciphertext is idempotent.
+  assert.equal((await putFrozen(1, 'X')).status, 200);
+  // Same version with different ciphertext conflicts; higher replaces.
+  const conflict = await putFrozen(1, 'Y');
+  assert.equal(conflict.status, 409);
+  const conflictBody = await conflict.json() as { code: string; currentVersion: number };
+  assert.equal(conflictBody.code, 'snapshot-version-conflict');
+  assert.equal(conflictBody.currentVersion, 1);
+  assert.equal((await putFrozen(2, 'Y')).status, 200);
+  // A delayed older snapshot cannot overwrite the newer accepted state.
+  const stale = await putFrozen(1, 'X');
+  assert.equal(stale.status, 409);
+  const staleBody = await stale.json() as { code: string; currentVersion: number };
+  assert.equal(staleBody.code, 'stale-snapshot');
+  assert.equal(staleBody.currentVersion, 2);
+});
