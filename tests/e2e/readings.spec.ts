@@ -182,7 +182,7 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     expect(session.ciphertext).toMatch(/^[A-Za-z0-9_-]{87403}$/);
     expect(Object.keys(session).sort()).toEqual([
       'account_uid','ciphertext','device_id','finalization_reason','finalized_at','hour_slot','id','iv',
-      'recording_status','snapshot_version','sync_status','updated_at','uploaded_at','wrapped_key',
+      'recording_status','snapshot_version','sync_completed_at','sync_status','updated_at','uploaded_at','wrapped_key',
     ]);
     expect(session.ciphertext).not.toContain('-14.4');
     await page.getByRole('button', { name: 'Sign out' }).click();
