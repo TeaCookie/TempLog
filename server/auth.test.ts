@@ -6,9 +6,10 @@ import { createApp } from './app.js';
 import { createFakeAuthService } from './auth.js';
 
 const roles = new Map<string, { email: string; role: string; active: boolean }>();
+let lastSnapshotVersion = 0;
 const database = {
   async query(sql: string, values: unknown[] = []) {
-    if (sql.includes('CREATE TABLE') || sql.includes('ALTER TABLE') || sql.includes('DROP TABLE') || sql.includes('CREATE INDEX') || sql.includes('CREATE UNIQUE INDEX') || sql.includes('DELETE FROM sessions')) return { rows: [], rowCount: 0 };
+    if (sql.includes('CREATE TABLE') || sql.includes('ALTER TABLE') || sql.includes('DROP TABLE') || sql.includes('CREATE INDEX') || sql.includes('CREATE UNIQUE INDEX') || sql.includes('DELETE FROM sessions') || sql.includes('UPDATE sessions SET sync_completed_at = finalized_at')) return { rows: [], rowCount: 0 };
     if (sql.includes('INSERT INTO app_users')) {
       roles.set(String(values[0]), { email: String(values[1]), role: String(values[2] ?? (sql.includes("'recorder'") ? 'recorder' : 'manager')), active: true });
       return { rows: [], rowCount: 1 };
@@ -22,10 +23,20 @@ const database = {
       if (user?.active && user.role === 'recorder') { user.active = false; return { rows: [{ firebase_uid: values[0] }], rowCount: 1 }; }
       return { rows: [], rowCount: 0 };
     }
-    if (sql.includes('FROM sessions WHERE id')) return { rows: [{ id: values[0], account_uid: 'recorder@example.test', device_id: '123e4567-e89b-42d3-a456-426614174000', recording_status: 'draft', sync_status: 'pending', snapshot_version: 0, ciphertext: null }], rowCount: 1 };
+    if (sql.includes('FROM sessions WHERE id')) return { rows: [{ id: values[0], account_uid: 'recorder@example.test', device_id: '123e4567-e89b-42d3-a456-426614174000', hour_slot: '2999-01-01T00:00:00.000Z', recording_status: 'draft', sync_status: 'pending', snapshot_version: lastSnapshotVersion, finalized_at: null, finalization_reason: null, sync_completed_at: null, wrapped_key: null, iv: null, ciphertext: null, uploaded_at: new Date(), updated_at: new Date() }], rowCount: 1 };
     if (sql.includes('SELECT id,account_uid')) return { rows: [], rowCount: 0 };
-    if (sql.includes('INSERT INTO sessions')) return { rows: [{ id: values[0], recording_status: 'draft', uploaded_at: new Date(), updated_at: new Date() }], rowCount: 1 };
-    if (sql.includes('UPDATE sessions')) return { rows: [{ id: values[0], recording_status: sql.includes("recording_status = 'finalized'") ? 'finalized' : 'draft', sync_status: sql.includes("recording_status = 'finalized'") ? 'complete' : 'pending', snapshot_version: values[5], uploaded_at: new Date(), updated_at: new Date() }], rowCount: 1 };
+    if (sql.includes('INSERT INTO sessions')) return { rows: [{ id: values[0], account_uid: values[1], device_id: values[2], hour_slot: values[3], recording_status: 'draft', sync_status: 'pending', snapshot_version: 0, finalized_at: null, finalization_reason: null, sync_completed_at: null, wrapped_key: null, iv: null, ciphertext: null, uploaded_at: new Date(), updated_at: new Date() }], rowCount: 1 };
+    if (sql.includes('/* draft */')) {
+      lastSnapshotVersion = Number(values[5]);
+      return { rows: [{ id: values[0], recording_status: 'draft', sync_status: 'pending', snapshot_version: lastSnapshotVersion, finalized_at: null, finalization_reason: null, sync_completed_at: null, hour_slot: '2999-01-01T00:00:00.000Z', device_id: values[6], uploaded_at: new Date(), updated_at: new Date() }], rowCount: 1 };
+    }
+    if (sql.includes('/* finalize-only */')) return { rows: [{ id: values[0], recording_status: 'finalized', sync_status: 'pending', snapshot_version: lastSnapshotVersion, finalized_at: new Date(), finalization_reason: 'finish', sync_completed_at: null, hour_slot: '2999-01-01T00:00:00.000Z', device_id: '123e4567-e89b-42d3-a456-426614174000', uploaded_at: new Date(), updated_at: new Date() }], rowCount: 1 };
+    if (sql.includes('/* sync-complete */')) return { rows: [{ id: values[0], recording_status: 'finalized', sync_status: 'complete', snapshot_version: lastSnapshotVersion, finalized_at: new Date(), finalization_reason: 'finish', sync_completed_at: new Date(), hour_slot: '2999-01-01T00:00:00.000Z', device_id: '123e4567-e89b-42d3-a456-426614174000', uploaded_at: new Date(), updated_at: new Date() }], rowCount: 1 };
+    if (sql.includes('/* manager-replacement */')) {
+      lastSnapshotVersion = Number(values[4]);
+      return { rows: [{ id: values[0], recording_status: 'finalized', sync_status: 'pending', snapshot_version: lastSnapshotVersion, finalized_at: new Date(), finalization_reason: 'finish', sync_completed_at: null, hour_slot: '2999-01-01T00:00:00.000Z', device_id: '123e4567-e89b-42d3-a456-426614174000', uploaded_at: new Date(), updated_at: new Date() }], rowCount: 1 };
+    }
+    if (sql.includes('UPDATE sessions')) return { rows: [], rowCount: 0 };
     throw new Error(`Unexpected test query: ${sql}`);
   },
 };
@@ -84,19 +95,28 @@ test('active recorders can create encrypted drafts but managers cannot upload th
     body: JSON.stringify({ deviceId, snapshotVersion: 1, envelope }),
   });
   assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), {
-    snapshotVersion: 1, recordingStatus: 'draft', syncStatus: 'pending',
-    draftAck: true, finalizationAck: false, syncCompleteAck: false,
-  });
+  const draftBody = await response.json() as Record<string, unknown>;
+  assert.equal(draftBody.ack, 'draft');
+  assert.equal(draftBody.snapshotVersion, 1);
+  assert.equal(draftBody.recordingStatus, 'draft');
+  assert.equal(draftBody.syncStatus, 'pending');
+  assert.equal(draftBody.draftAck, true);
+  assert.equal(draftBody.finalizationAck, false);
+  assert.equal(draftBody.syncCompleteAck, false);
   const finalized = await fetch(`${baseUrl}/api/sessions/123e4567-e89b-42d3-a456-426614174001/finalize`, {
     method: 'POST', headers: { Authorization: `Bearer ${recorder}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ deviceId, snapshotVersion: 2, envelope }),
   });
   assert.equal(finalized.status, 200);
-  assert.deepEqual(await finalized.json(), {
-    snapshotVersion: 2, recordingStatus: 'finalized', syncStatus: 'complete',
-    draftAck: true, finalizationAck: true, syncCompleteAck: true,
-  });
+  const finalizedBody = await finalized.json() as Record<string, unknown>;
+  assert.equal(finalizedBody.ack, 'finalize');
+  assert.equal(finalizedBody.snapshotVersion, 2);
+  assert.equal(finalizedBody.recordingStatus, 'finalized');
+  assert.equal(finalizedBody.syncStatus, 'pending');
+  assert.equal(finalizedBody.finalizationReason, 'finish');
+  assert.equal(finalizedBody.draftAck, true);
+  assert.equal(finalizedBody.finalizationAck, true);
+  assert.equal(finalizedBody.syncCompleteAck, false);
   const manager = await login('manager@example.test', 'manager-password');
   const forbidden = await fetch(`${baseUrl}/api/sessions/123e4567-e89b-42d3-a456-426614174001/draft`, {
     method: 'PUT', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ deviceId, snapshotVersion: 1, envelope }),
@@ -109,14 +129,16 @@ test('unknown and disabled accounts cannot upload encrypted sessions', async () 
   const token = await login('recorder@example.test', 'recorder-password');
   roles.delete('recorder@example.test');
   const path = '/api/sessions/123e4567-e89b-42d3-a456-426614174001/draft';
-  const request = () => fetch(baseUrl + path, {
-    method: 'PUT', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  const request = (bearer: string) => fetch(baseUrl + path, {
+    method: 'PUT', headers: { Authorization: 'Bearer ' + bearer, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
   });
-  assert.equal((await request()).status, 403);
-  await login('recorder@example.test', 'recorder-password');
+  assert.equal((await request(token)).status, 403);
+  // A fresh sign-in revokes the prior recorder token (#76 single sign-in).
+  const freshToken = await login('recorder@example.test', 'recorder-password');
+  assert.equal((await request(token)).status, 401);
   roles.get('recorder@example.test')!.active = false;
-  assert.equal((await request()).status, 403);
-  assert.equal((await get('/api/auth/me', token)).status, 403);
+  assert.equal((await request(freshToken)).status, 403);
+  assert.equal((await get('/api/auth/me', freshToken)).status, 403);
 });
 test('a manager can create a recorder and cannot create or promote a manager', async () => {
   const manager = await login('manager@example.test', 'manager-password');
