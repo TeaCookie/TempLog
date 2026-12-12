@@ -8,18 +8,23 @@ import { createFakeAuthService } from './auth.js';
 process.env.NODE_ENV = 'test';
 
 type FakeRow = {
-  id: string; account_uid: string; device_id: string; hour_slot: string;
+  id: string; account_uid: string; device_id: string | null; hour_slot: string;
   recording_status: string; sync_status: string; snapshot_version: number;
-  finalized_at: Date | null; wrapped_key: string | null; iv: string | null; ciphertext: string | null;
+  finalized_at: Date | null; finalization_reason: string | null; sync_completed_at: Date | null;
+  wrapped_key: string | null; iv: string | null; ciphertext: string | null;
   uploaded_at: Date; updated_at: Date;
 };
 
 const sessions = new Map<string, FakeRow>();
 const roles = new Map<string, string>();
+function deadlineMs(row: FakeRow): number {
+  return new Date(row.hour_slot).getTime() + 2 * 60 * 60 * 1000;
+}
 const database = {
   async query(sql: string, values: unknown[] = []) {
     if (sql.includes('CREATE TABLE') || sql.includes('ALTER TABLE') || sql.includes('DO $$') ||
-      sql.includes('CREATE UNIQUE INDEX') || sql.includes('CREATE INDEX') || sql.includes('DELETE FROM sessions')) {
+      sql.includes('CREATE UNIQUE INDEX') || sql.includes('CREATE INDEX') || sql.includes('DELETE FROM sessions') ||
+      sql.includes('UPDATE sessions SET sync_completed_at = finalized_at')) {
       return { rows: [], rowCount: 0 };
     }
     if (sql.includes('INSERT INTO app_users')) {
@@ -31,17 +36,79 @@ const database = {
       return { rows: role ? [{ role }] : [], rowCount: role ? 1 : 0 };
     }
     if (sql.includes('INSERT INTO sessions')) {
-      const [id, accountUid, deviceId, hourSlot] = values as [string, string, string, string];
+      const [id, accountUid, deviceId, hourSlot] = values as [string, string, string | null, string];
       if ([...sessions.values()].some(row => row.account_uid === accountUid && row.hour_slot === hourSlot)) {
         return { rows: [], rowCount: 0 };
       }
       const row: FakeRow = {
         id, account_uid: accountUid, device_id: deviceId, hour_slot: hourSlot,
         recording_status: 'draft', sync_status: 'pending', snapshot_version: 0,
-        finalized_at: null, wrapped_key: null, iv: null, ciphertext: null,
+        finalized_at: null, finalization_reason: null, sync_completed_at: null,
+        wrapped_key: null, iv: null, ciphertext: null,
         uploaded_at: new Date(), updated_at: new Date(),
       };
       sessions.set(id, row);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (sql.includes('/* sweep */')) {
+      const nowIso = String(values[0]);
+      const swept: FakeRow[] = [];
+      for (const row of sessions.values()) {
+        if (row.recording_status === 'draft' && deadlineMs(row) <= Date.parse(nowIso)) {
+          row.recording_status = 'finalized'; row.finalization_reason = 'deadline';
+          row.finalized_at = new Date(nowIso); row.updated_at = new Date(nowIso);
+          swept.push(row);
+        }
+      }
+      return { rows: swept, rowCount: swept.length };
+    }
+    if (sql.includes('/* lazy-finalize */')) {
+      const row = sessions.get(String(values[0]));
+      if (!row || row.recording_status !== 'draft' || deadlineMs(row) > Date.parse(String(values[1]))) {
+        return { rows: [], rowCount: 0 };
+      }
+      row.recording_status = 'finalized'; row.finalization_reason = 'deadline';
+      row.finalized_at = new Date(String(values[1])); row.updated_at = new Date(String(values[1]));
+      return { rows: [row], rowCount: 1 };
+    }
+    if (sql.includes('/* manager-replacement */')) {
+      const [id, wrappedKey, iv, ciphertext, version, nowIso] =
+        values as [string, string | null, string, string, number, string];
+      const row = sessions.get(id);
+      if (!row || version <= row.snapshot_version) return { rows: [], rowCount: 0 };
+      if (wrappedKey !== null) row.wrapped_key = wrappedKey;
+      row.iv = iv; row.ciphertext = ciphertext; row.snapshot_version = version;
+      row.sync_status = 'pending'; row.sync_completed_at = null; row.updated_at = new Date(nowIso);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (sql.includes('/* finalize-only */')) {
+      const [id, accountUid, nowIso] = values as [string, string, string];
+      const row = sessions.get(id);
+      if (!row || row.account_uid !== accountUid || row.recording_status !== 'draft') return { rows: [], rowCount: 0 };
+      row.recording_status = 'finalized';
+      row.finalization_reason ??= 'finish';
+      row.finalized_at ??= new Date(nowIso);
+      row.updated_at = new Date(nowIso);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (sql.includes('/* sync-complete */')) {
+      const [id, accountUid, nowIso] = values as [string, string, string];
+      const row = sessions.get(id);
+      if (!row || row.account_uid !== accountUid || row.sync_status === 'complete') return { rows: [], rowCount: 0 };
+      row.sync_status = 'complete'; row.sync_completed_at = new Date(nowIso); row.updated_at = new Date(nowIso);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (sql.includes('UPDATE sessions')) {
+      const [id, accountUid, wrappedKey, iv, ciphertext, version, nowIso] =
+        values as [string, string, string | null, string, string, number, string];
+      const row = sessions.get(id);
+      if (!row || row.account_uid !== accountUid || row.sync_status === 'complete' || version <= row.snapshot_version) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (wrappedKey !== null) row.wrapped_key = wrappedKey;
+      row.iv = iv; row.ciphertext = ciphertext; row.snapshot_version = version;
+      row.sync_status = 'pending'; row.sync_completed_at = null;
+      row.updated_at = new Date(nowIso);
       return { rows: [row], rowCount: 1 };
     }
     if (sql.includes('hour_slot = $2')) {
@@ -51,20 +118,6 @@ const database = {
     if (sql.includes('FROM sessions WHERE id = $1')) {
       const row = sessions.get(String(values[0]));
       return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
-    }
-    if (sql.includes('UPDATE sessions')) {
-      const [id, accountUid, wrappedKey, iv, ciphertext, version, deviceId] =
-        values as [string, string, string, string, string, number, string];
-      const row = sessions.get(id);
-      if (!row || row.account_uid !== accountUid || row.device_id !== deviceId) return { rows: [], rowCount: 0 };
-      row.wrapped_key = wrappedKey; row.iv = iv; row.ciphertext = ciphertext; row.snapshot_version = version;
-      if (sql.includes("recording_status = 'finalized'")) {
-        row.recording_status = 'finalized'; row.sync_status = 'complete'; row.finalized_at ??= new Date();
-      } else {
-        row.sync_status = 'pending';
-      }
-      row.updated_at = new Date();
-      return { rows: [row], rowCount: 1 };
     }
     if (sql.includes('SELECT id,account_uid')) {
       const rows = [...sessions.values()].filter(row => row.ciphertext !== null);
@@ -77,21 +130,25 @@ const database = {
 const auth = createFakeAuthService({ accounts: [
   { email: 'manager@example.test', password: 'manager-password', role: 'manager' },
   { email: 'recorder@example.test', password: 'recorder-password', role: 'recorder' },
+  { email: 'recorder2@example.test', password: 'recorder2-password', role: 'recorder' },
 ] });
 const app = createApp(auth, database as unknown as Pool);
 let server: Server;
 let baseUrl: string;
+async function setClock(currentTime: string) {
+  const response = await fetch(`${baseUrl}/api/test/clock`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ currentTime }),
+  });
+  assert.equal(response.status, 200);
+}
 before(async () => {
   server = app.listen(0);
   await new Promise<void>(resolve => server.once('listening', resolve));
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Test server did not bind to a TCP port');
   baseUrl = `http://127.0.0.1:${address.port}`;
-  const clockResponse = await fetch(`${baseUrl}/api/test/clock`, {
-    method: 'PUT', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ currentTime: '2026-12-07T12:34:56.000Z' }),
-  });
-  assert.equal(clockResponse.status, 200);
+  await setClock('2026-12-07T12:34:56.000Z');
 });
 after(async () => { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); });
 
@@ -105,6 +162,9 @@ async function login(email: string, password: string): Promise<string> {
 const envelope = (character: string) => ({
   version: 1, wrappedKey: 'W'.repeat(342), iv: 'I'.repeat(16), ciphertext: character.repeat(87_403),
 });
+const frozenSnapshot = (character: string) => ({
+  ciphertext: character.repeat(87_403), iv: 'I'.repeat(16),
+});
 const deviceA = '123e4567-e89b-42d3-a456-426614174000';
 const deviceB = '123e4567-e89b-42d3-a456-426614174999';
 async function createSession(token: string, deviceId: string, previousHour = false) {
@@ -113,21 +173,30 @@ async function createSession(token: string, deviceId: string, previousHour = fal
     body: JSON.stringify({ deviceId, previousHour }),
   });
 }
+function frozenCreate(token: string, body: Record<string, unknown>) {
+  return fetch(`${baseUrl}/api/readings/sessions/create`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
 
 let currentSessionId = '';
 let previousSessionId = '';
 
 test('server creation assigns the UTC slot and deadline and resumes drafts', async () => {
+  await setClock('2026-12-07T12:34:56.000Z');
   const token = await login('recorder@example.test', 'recorder-password');
   const created = await createSession(token, deviceA);
   assert.equal(created.status, 201);
   const createdBody = await created.json() as { resumed: boolean; session: Record<string, unknown> };
   assert.equal(createdBody.resumed, false);
   assert.equal(createdBody.session.hourSlot, '2026-12-07T12:00:00.000Z');
+  assert.equal(createdBody.session.hourSlotUtc, '2026-12-07T12:00:00.000Z');
   assert.equal(createdBody.session.deadline, '2026-12-07T14:00:00.000Z');
   assert.equal(createdBody.session.recordingStatus, 'draft');
   assert.equal(createdBody.session.syncStatus, 'pending');
   assert.equal(createdBody.session.snapshotVersion, 0);
+  assert.equal(createdBody.session.finalizationReason, null);
   currentSessionId = String(createdBody.session.id);
 
   const resumed = await createSession(token, deviceA);
@@ -157,7 +226,7 @@ test('server creation assigns the UTC slot and deadline and resumes drafts', asy
   assert.equal((await createSession(manager, deviceA)).status, 403);
 });
 
-test('snapshot versions guard drafts and finalize completes both acknowledgements', async () => {
+test('snapshot versions guard drafts; finalize and sync-complete are independent', async () => {
   const token = await login('recorder@example.test', 'recorder-password');
   const putDraft = (version: number, character: string) => fetch(`${baseUrl}/api/sessions/${currentSessionId}/draft`, {
     method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -165,10 +234,14 @@ test('snapshot versions guard drafts and finalize completes both acknowledgement
   });
   const first = await putDraft(1, 'A');
   assert.equal(first.status, 200);
-  assert.deepEqual(await first.json(), {
-    snapshotVersion: 1, recordingStatus: 'draft', syncStatus: 'pending',
-    draftAck: true, finalizationAck: false, syncCompleteAck: false,
-  });
+  const firstBody = await first.json() as Record<string, unknown>;
+  assert.equal(firstBody.ack, 'draft');
+  assert.equal(firstBody.snapshotVersion, 1);
+  assert.equal(firstBody.recordingStatus, 'draft');
+  assert.equal(firstBody.syncStatus, 'pending');
+  assert.equal(firstBody.draftAck, true);
+  assert.equal(firstBody.finalizationAck, false);
+  assert.equal(firstBody.syncCompleteAck, false);
   assert.equal((await putDraft(1, 'A')).status, 200);
   const conflict = await putDraft(1, 'B');
   assert.equal(conflict.status, 409);
@@ -178,30 +251,79 @@ test('snapshot versions guard drafts and finalize completes both acknowledgement
   assert.equal(stale.status, 409);
   assert.equal((await stale.json() as { code: string; currentVersion: number }).currentVersion, 2);
 
+  // Sync-complete requires finalization first.
+  const premature = await fetch(`${baseUrl}/api/sessions/${currentSessionId}/sync-complete`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId: deviceA }),
+  });
+  assert.equal(premature.status, 409);
+  assert.equal((await premature.json() as { code: string }).code, 'not-finalized');
+
   const finalize = () => fetch(`${baseUrl}/api/sessions/${currentSessionId}/finalize`, {
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ deviceId: deviceA, snapshotVersion: 3, envelope: envelope('C') }),
   });
   const finalized = await finalize();
   assert.equal(finalized.status, 200);
-  assert.deepEqual(await finalized.json(), {
-    snapshotVersion: 3, recordingStatus: 'finalized', syncStatus: 'complete',
-    draftAck: true, finalizationAck: true, syncCompleteAck: true,
+  const finalizedBody = await finalized.json() as Record<string, unknown>;
+  assert.equal(finalizedBody.ack, 'finalize');
+  assert.equal(finalizedBody.snapshotVersion, 3);
+  assert.equal(finalizedBody.recordingStatus, 'finalized');
+  assert.equal(finalizedBody.syncStatus, 'pending');
+  assert.equal(finalizedBody.finalizationReason, 'finish');
+  assert.equal(typeof finalizedBody.finalizedAt, 'string');
+  assert.equal(finalizedBody.finalizationAck, true);
+  assert.equal(finalizedBody.syncCompleteAck, false);
+  const repeatFinalize = await finalize();
+  assert.equal(repeatFinalize.status, 200);
+  assert.equal((await repeatFinalize.json() as Record<string, unknown>).finalizedAt, finalizedBody.finalizedAt);
+
+  // Post-final delayed sync still lands via the draft endpoint (#23 path).
+  const delayed = await putDraft(4, 'D');
+  assert.equal(delayed.status, 200);
+  const delayedBody = await delayed.json() as Record<string, unknown>;
+  assert.equal(delayedBody.ack, 'draft');
+  assert.equal(delayedBody.recordingStatus, 'finalized');
+  assert.equal(delayedBody.syncStatus, 'pending');
+
+  const syncComplete = () => fetch(`${baseUrl}/api/sessions/${currentSessionId}/sync-complete`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId: deviceA }),
   });
-  assert.equal((await finalize()).status, 200);
-  const immutable = await putDraft(4, 'D');
+  const completed = await syncComplete();
+  assert.equal(completed.status, 200);
+  const completedBody = await completed.json() as Record<string, unknown>;
+  assert.equal(completedBody.ack, 'sync-complete');
+  assert.equal(completedBody.syncStatus, 'complete');
+  assert.equal(completedBody.syncCompleteAck, true);
+  assert.equal((await syncComplete()).status, 200);
+
+  const immutable = await putDraft(5, 'E');
   assert.equal(immutable.status, 409);
   assert.equal((await immutable.json() as { code: string }).code, 'session-complete');
+  // Identical replay of the confirmed snapshot remains idempotent.
+  assert.equal((await putDraft(4, 'D')).status, 200);
 
   const recreate = await createSession(token, deviceA);
   assert.equal(recreate.status, 409);
   assert.equal((await recreate.json() as { code: string }).code, 'slot-finalized');
+
+  const state = await fetch(`${baseUrl}/api/sessions/${currentSessionId}/state?deviceId=${deviceA}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(state.status, 200);
+  const stateBody = await state.json() as { session: Record<string, unknown> };
+  assert.equal(stateBody.session.recordingStatus, 'finalized');
+  assert.equal(stateBody.session.syncStatus, 'complete');
+  assert.equal(stateBody.session.snapshotVersion, 4);
+  assert.equal(stateBody.session.finalizationReason, 'finish');
 });
 
 test('finalized sessions with sync pending still accept delayed snapshots', async () => {
   const token = await login('recorder@example.test', 'recorder-password');
   const row = sessions.get(previousSessionId)!;
   row.recording_status = 'finalized';
+  row.finalization_reason = 'deadline';
   row.finalized_at = new Date();
 
   const otherDeviceState = await fetch(`${baseUrl}/api/sessions/${previousSessionId}/state?deviceId=${deviceB}`, {
@@ -214,15 +336,203 @@ test('finalized sessions with sync pending still accept delayed snapshots', asyn
     body: JSON.stringify({ deviceId: deviceA, snapshotVersion: 1, envelope: envelope('E') }),
   });
   assert.equal(delayed.status, 200);
-  assert.deepEqual(await delayed.json(), {
-    snapshotVersion: 1, recordingStatus: 'finalized', syncStatus: 'pending',
-    draftAck: true, finalizationAck: true, syncCompleteAck: false,
-  });
+  const delayedBody = await delayed.json() as Record<string, unknown>;
+  assert.equal(delayedBody.ack, 'draft');
+  assert.equal(delayedBody.recordingStatus, 'finalized');
+  assert.equal(delayedBody.syncStatus, 'pending');
+  assert.equal(delayedBody.finalizationAck, true);
+  assert.equal(delayedBody.syncCompleteAck, false);
 
-  const completed = await fetch(`${baseUrl}/api/sessions/${previousSessionId}/finalize`, {
+  const completed = await fetch(`${baseUrl}/api/sessions/${previousSessionId}/sync-complete`, {
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ deviceId: deviceA, snapshotVersion: 1, envelope: envelope('E') }),
+    body: JSON.stringify({ deviceId: deviceA }),
   });
   assert.equal(completed.status, 200);
-  assert.equal((await completed.json() as { syncCompleteAck: boolean }).syncCompleteAck, true);
+  assert.equal((await completed.json() as { ack: string }).ack, 'sync-complete');
+});
+
+test('frozen creation accepts only the current or previous UTC hour slot', async () => {
+  await setClock('2026-12-07T15:10:00.000Z');
+  const token = await login('recorder@example.test', 'recorder-password');
+  const previous = await frozenCreate(token, { hourSlotUtc: '2026-12-07T14:00:00.000Z' });
+  assert.equal(previous.status, 201);
+  const previousBody = await previous.json() as { session: Record<string, unknown>; hourSlotUtc: string; deadline: string };
+  assert.equal(previousBody.hourSlotUtc, '2026-12-07T14:00:00.000Z');
+  assert.equal(previousBody.deadline, '2026-12-07T16:00:00.000Z');
+  assert.equal(previousBody.session.hourSlotUtc, '2026-12-07T14:00:00.000Z');
+
+  for (const hourSlotUtc of ['2026-12-07T13:00:00.000Z', '2026-12-07T16:00:00.000Z', '2026-12-07T14:30:00.000Z', 'not-a-date']) {
+    const invalid = await frozenCreate(token, { hourSlotUtc });
+    assert.equal(invalid.status, 400, hourSlotUtc);
+    assert.equal((await invalid.json() as { code: string }).code, 'invalid-hour-slot');
+  }
+});
+
+test('concurrent creation races produce one session; other recorders are independent', async () => {
+  await setClock('2026-12-07T18:05:00.000Z');
+  const token = await login('recorder@example.test', 'recorder-password');
+  const [a, b] = await Promise.all([frozenCreate(token, {}), frozenCreate(token, {})]);
+  assert.deepEqual([a.status, b.status].sort(), [200, 201]);
+  const aBody = await a.json() as { id: string; resumed: boolean };
+  const bBody = await b.json() as { id: string; resumed: boolean };
+  assert.equal(aBody.id, bBody.id);
+  assert.deepEqual([aBody.resumed, bBody.resumed].sort(), [false, true]);
+
+  const token2 = await login('recorder2@example.test', 'recorder2-password');
+  const independent = await frozenCreate(token2, {});
+  assert.equal(independent.status, 201);
+  const independentBody = await independent.json() as { id: string };
+  assert.notEqual(independentBody.id, aBody.id);
+});
+
+test('sweep finalizes past-deadline drafts idempotently; access lazy-finalizes too', async () => {
+  await setClock('2026-12-07T20:15:00.000Z');
+  const token = await login('recorder@example.test', 'recorder-password');
+  const created = await frozenCreate(token, {});
+  assert.equal(created.status, 201);
+  const sweepSessionId = (await created.json() as { id: string }).id;
+  const sweepUrl = `${baseUrl}/api/readings/sessions/sweep`;
+
+  delete process.env.CRON_SECRET;
+  const unconfigured = await fetch(sweepUrl, { headers: { Authorization: 'Bearer anything' } });
+  assert.equal(unconfigured.status, 503);
+
+  process.env.CRON_SECRET = 'test-cron-secret';
+  try {
+    assert.equal((await fetch(sweepUrl)).status, 401);
+    assert.equal((await fetch(sweepUrl, { headers: { Authorization: 'Bearer wrong-secret' } })).status, 401);
+
+    await setClock('2026-12-07T22:00:01.000Z');
+    const swept = await fetch(sweepUrl, { headers: { Authorization: 'Bearer test-cron-secret' } });
+    assert.equal(swept.status, 200);
+    const sweptBody = await swept.json() as { ack: string; finalizedCount: number };
+    assert.equal(sweptBody.ack, 'sweep');
+    assert.ok(sweptBody.finalizedCount >= 1);
+    const row = sessions.get(sweepSessionId)!;
+    assert.equal(row.recording_status, 'finalized');
+    assert.equal(row.finalization_reason, 'deadline');
+    assert.equal(row.sync_status, 'pending');
+
+    const again = await fetch(sweepUrl, { method: 'POST', headers: { Authorization: 'Bearer test-cron-secret' } });
+    assert.equal(again.status, 200);
+    assert.equal((await again.json() as { finalizedCount: number }).finalizedCount, 0);
+
+    // Recorder finalize after a deadline sweep keeps the deadline reason.
+    const finalize = await fetch(`${baseUrl}/api/readings/sessions/${sweepSessionId}/finalize`, {
+      method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
+    });
+    assert.equal(finalize.status, 200);
+    const finalizeBody = await finalize.json() as Record<string, unknown>;
+    assert.equal(finalizeBody.ack, 'finalize');
+    assert.equal(finalizeBody.finalizationReason, 'deadline');
+  } finally {
+    delete process.env.CRON_SECRET;
+  }
+
+  // Lazy finalization: no sweep call after the deadline passes.
+  await setClock('2026-12-08T09:05:00.000Z');
+  const lazyCreated = await frozenCreate(token, {});
+  assert.equal(lazyCreated.status, 201);
+  const lazyId = (await lazyCreated.json() as { id: string }).id;
+  await setClock('2026-12-08T11:00:00.000Z');
+  const state = await fetch(`${baseUrl}/api/readings/sessions/${lazyId}/state`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(state.status, 200);
+  const stateBody = await state.json() as Record<string, unknown>;
+  assert.equal(stateBody.recordingStatus, 'finalized');
+  assert.equal(stateBody.finalizationReason, 'deadline');
+  assert.equal(stateBody.syncStatus, 'pending');
+
+  // A post-deadline upload without any sweep is accepted as delayed sync.
+  const delayedPut = await fetch(`${baseUrl}/api/readings/sessions/${lazyId}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 1, ...frozenSnapshot('L') }),
+  });
+  assert.equal(delayedPut.status, 200);
+  const delayedBody = await delayedPut.json() as Record<string, unknown>;
+  assert.equal(delayedBody.ack, 'draft');
+  assert.equal(delayedBody.recordingStatus, 'finalized');
+  assert.equal(delayedBody.finalizationReason, 'deadline');
+});
+
+test('a second recorder sign-in revokes the first; managers stay exempt', async () => {
+  const first = await login('recorder2@example.test', 'recorder2-password');
+  const second = await login('recorder2@example.test', 'recorder2-password');
+  const revoked = await fetch(`${baseUrl}/api/readings/sessions/create`, {
+    method: 'POST', headers: { Authorization: `Bearer ${first}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(revoked.status, 401);
+  const active = await fetch(`${baseUrl}/api/readings/sessions/create`, {
+    method: 'POST', headers: { Authorization: `Bearer ${second}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(active.status, 201);
+
+  const managerA = await login('manager@example.test', 'manager-password');
+  const managerB = await login('manager@example.test', 'manager-password');
+  assert.equal((await fetch(`${baseUrl}/api/sessions`, { headers: { Authorization: `Bearer ${managerA}` } })).status, 200);
+  assert.equal((await fetch(`${baseUrl}/api/sessions`, { headers: { Authorization: `Bearer ${managerB}` } })).status, 200);
+});
+
+test('manager replacement bumps the version after sync-complete; recorder uploads stay rejected', async () => {
+  await setClock('2026-12-08T13:20:00.000Z');
+  const token = await login('recorder@example.test', 'recorder-password');
+  const created = await frozenCreate(token, {});
+  assert.equal(created.status, 201);
+  const sessionId = (await created.json() as { id: string }).id;
+  const base = `${baseUrl}/api/readings/sessions/${sessionId}`;
+  const putFrozen = (version: number, character: string, bearer: string) => fetch(`${base}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${bearer}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: version, ...frozenSnapshot(character) }),
+  });
+  const first = await putFrozen(1, 'F', token);
+  assert.equal(first.status, 200);
+  assert.equal((await first.json() as { ack: string }).ack, 'draft');
+  // Frozen snapshots preserve the stored wrapped key (owned by #69).
+  assert.equal(sessions.get(sessionId)!.wrapped_key, null);
+
+  const finalize = await fetch(`${base}/finalize`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(finalize.status, 200);
+  assert.equal((await finalize.json() as { ack: string }).ack, 'finalize');
+  const complete = await fetch(`${base}/sync-complete`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(complete.status, 200);
+  assert.equal((await complete.json() as { ack: string }).ack, 'sync-complete');
+  assert.equal((await putFrozen(2, 'G', token)).status, 409);
+
+  const manager = await login('manager@example.test', 'manager-password');
+  const recorderReplacement = await fetch(`${base}/manager-replacement`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 2, ...frozenSnapshot('H') }),
+  });
+  assert.equal(recorderReplacement.status, 403);
+
+  const replacement = await fetch(`${base}/manager-replacement`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 2, ...frozenSnapshot('H') }),
+  });
+  assert.equal(replacement.status, 200);
+  const replacementBody = await replacement.json() as Record<string, unknown>;
+  assert.equal(replacementBody.ack, 'manager-replacement');
+  assert.equal(replacementBody.snapshotVersion, 2);
+  assert.equal(replacementBody.syncStatus, 'pending');
+
+  const staleRecorder = await putFrozen(2, 'G', token);
+  assert.equal(staleRecorder.status, 409);
+  assert.equal((await staleRecorder.json() as { code: string }).code, 'snapshot-version-conflict');
+  const equalReplacement = await fetch(`${base}/manager-replacement`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 2, ...frozenSnapshot('H') }),
+  });
+  assert.equal(equalReplacement.status, 409);
+
+  const resumedSync = await putFrozen(3, 'I', token);
+  assert.equal(resumedSync.status, 200);
+  const recomplete = await fetch(`${base}/sync-complete`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(recomplete.status, 200);
 });
