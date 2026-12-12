@@ -2,6 +2,7 @@ import pg from 'pg';
 import { getApps, initializeApp, cert } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { provisionManager, revokeManager } from './manager-provisioning.js';
+import { ensureSecurityEventSchema, recordSecurityEvent } from './security-events.js';
 
 const { Pool } = pg;
 const [action, uid, flag] = process.argv.slice(2);
@@ -26,13 +27,15 @@ try {
     is_owner BOOLEAN NOT NULL DEFAULT FALSE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`);
+  await ensureSecurityEventSchema(database);
+  const recordEvent = (event: Parameters<typeof recordSecurityEvent>[1]) => recordSecurityEvent(database, event);
   await database.query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS is_owner BOOLEAN NOT NULL DEFAULT FALSE');
   await database.query('CREATE UNIQUE INDEX IF NOT EXISTS app_users_single_owner_uidx ON app_users (is_owner) WHERE is_owner');
   if (action === 'provision') {
-    const manager = await provisionManager(auth, database, uid, { isOwner: flag === '--owner' });
+    const manager = await provisionManager(auth, database, uid, { isOwner: flag === '--owner' }, recordEvent);
     console.log(`Provisioned manager role for ${manager.email} (${manager.uid})${manager.isOwner ? ' as designated owner' : ''}`);
   } else {
-    const manager = await revokeManager(database, uid);
+    const manager = await revokeManager(database, uid, recordEvent);
     console.log(`Revoked manager role for ${manager.email} (${manager.uid})`);
   }
 } finally { await database.end(); }

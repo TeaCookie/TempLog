@@ -1,0 +1,170 @@
+// Security-event taxonomy and storage (spec Sections 9.3 and 12.1).
+//
+// Integrator API for other issues (#69 rewrap, #74 throttling, #76 sessions):
+//
+//   import { recordSecurityEvent, ensureSecurityEventSchema } from './security-events.js';
+//   await ensureSecurityEventSchema(db);
+//   await recordSecurityEvent(db, {
+//     actorUid: user.uid, actorEmail: user.email,
+//     targetUid: ..., targetId: ...,
+//     action: 'rewrap.committed', outcome: 'success',
+//   });
+//
+// Records hold actor, target, action, outcome and timestamp ONLY. Unknown
+// extra fields on the input object are ignored (never spread into the row),
+// so callers cannot accidentally persist passphrases, private keys, recovery
+// keys or plaintext readings through this helper. The event class is derived
+// from the action taxonomy below, never supplied by the caller.
+
+export type SecurityEventClass = 'routine' | 'significant';
+export type SecurityEventOutcome = 'success' | 'failure';
+
+export const ROUTINE_SECURITY_ACTIONS = [
+  'login.success',
+  'login.failure',
+  'session.refresh',
+  'device.registered',
+  'device.expired',
+  'device.registration_email_failed',
+  'envelope.fetch',
+] as const;
+
+export const SIGNIFICANT_SECURITY_ACTIONS = [
+  'manager.onboarded',
+  'manager.removed',
+  'compromise.reported',
+  'owner.recovery',
+  'rewrap.started',
+  'rewrap.committed',
+  'key.rotation',
+  'device.revoked',
+  'company.deleted',
+] as const;
+
+export type RoutineSecurityAction = (typeof ROUTINE_SECURITY_ACTIONS)[number];
+export type SignificantSecurityAction = (typeof SIGNIFICANT_SECURITY_ACTIONS)[number];
+export type SecurityAction = RoutineSecurityAction | SignificantSecurityAction;
+
+const ROUTINE = new Set<string>(ROUTINE_SECURITY_ACTIONS);
+const SIGNIFICANT = new Set<string>(SIGNIFICANT_SECURITY_ACTIONS);
+
+export function securityEventClass(action: string): SecurityEventClass {
+  if (ROUTINE.has(action)) return 'routine';
+  if (SIGNIFICANT.has(action)) return 'significant';
+  throw new Error(`Unknown security event action: ${action}`);
+}
+
+export const ROUTINE_SECURITY_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+
+export type SecurityEventDatabase = {
+  query(sql: string, values?: unknown[]): Promise<{ rows: Array<Record<string, unknown>>; rowCount: number | null }>;
+};
+
+export type SecurityEventInput = {
+  actorUid?: string | null;
+  actorEmail?: string | null;
+  targetUid?: string | null;
+  targetId?: string | null;
+  action: SecurityAction;
+  outcome: SecurityEventOutcome;
+};
+
+export type SecurityEventRow = {
+  id: string;
+  actorUid: string | null;
+  actorEmail: string | null;
+  targetUid: string | null;
+  targetId: string | null;
+  action: string;
+  outcome: string;
+  eventClass: SecurityEventClass;
+  createdAt: string;
+};
+
+function clean(value: string | null | undefined, max = 320): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().slice(0, max);
+  return trimmed || null;
+}
+
+export async function ensureSecurityEventSchema(database: SecurityEventDatabase): Promise<void> {
+  await database.query(`
+    CREATE TABLE IF NOT EXISTS security_events (
+      id BIGSERIAL PRIMARY KEY,
+      actor_uid TEXT,
+      actor_email TEXT,
+      target_uid TEXT,
+      target_id TEXT,
+      action TEXT NOT NULL,
+      outcome TEXT NOT NULL CHECK (outcome IN ('success', 'failure')),
+      event_class TEXT NOT NULL CHECK (event_class IN ('routine', 'significant')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await database.query('CREATE INDEX IF NOT EXISTS security_events_created_at_idx ON security_events (created_at DESC)');
+  await database.query('CREATE INDEX IF NOT EXISTS security_events_class_created_idx ON security_events (event_class, created_at)');
+}
+
+export async function recordSecurityEvent(
+  database: SecurityEventDatabase,
+  input: SecurityEventInput,
+): Promise<void> {
+  const eventClass = securityEventClass(input.action);
+  if (input.outcome !== 'success' && input.outcome !== 'failure') {
+    throw new Error(`Invalid security event outcome: ${String(input.outcome)}`);
+  }
+  // Explicit column list only: extra properties on `input` are dropped here.
+  await database.query(
+    `INSERT INTO security_events (actor_uid, actor_email, target_uid, target_id, action, outcome, event_class)
+     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    [
+      clean(input.actorUid),
+      clean(input.actorEmail, 254),
+      clean(input.targetUid),
+      clean(input.targetId),
+      input.action,
+      input.outcome,
+      eventClass,
+    ],
+  );
+}
+
+/** Deletes routine events older than `now - 90 days`. Significant events are never deleted. Returns rows removed. */
+export async function purgeRoutineSecurityEvents(
+  database: SecurityEventDatabase,
+  now: Date = new Date(),
+): Promise<number> {
+  const cutoff = new Date(now.getTime() - ROUTINE_SECURITY_RETENTION_MS);
+  const result = await database.query(
+    `DELETE FROM security_events WHERE event_class = 'routine' AND created_at < $1`,
+    [cutoff.toISOString()],
+  );
+  return result.rowCount ?? 0;
+}
+
+export function securityEventJson(row: Record<string, unknown>): SecurityEventRow {
+  return {
+    id: String(row.id),
+    actorUid: (row.actor_uid as string | null) ?? null,
+    actorEmail: (row.actor_email as string | null) ?? null,
+    targetUid: (row.target_uid as string | null) ?? null,
+    targetId: (row.target_id as string | null) ?? null,
+    action: String(row.action),
+    outcome: String(row.outcome),
+    eventClass: row.event_class as SecurityEventClass,
+    createdAt: new Date(row.created_at as string | Date).toISOString(),
+  };
+}
+
+export async function listSecurityEvents(
+  database: SecurityEventDatabase,
+  limit = 100,
+): Promise<SecurityEventRow[]> {
+  const capped = Math.min(500, Math.max(1, Math.floor(limit) || 100));
+  const result = await database.query(
+    `SELECT id, actor_uid, actor_email, target_uid, target_id, action, outcome, event_class, created_at
+     FROM security_events ORDER BY created_at DESC, id DESC LIMIT $1`,
+    [capped],
+  );
+  return result.rows.map(securityEventJson);
+}

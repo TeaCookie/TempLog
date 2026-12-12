@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createRecorderMfaEnrollment, type RecorderMfaSession } from './recorder-mfa.js';
+import { createRecorderMfaEnrollment, createSmsMfaEnrollment, type RecorderMfaSession } from './recorder-mfa.js';
 
 function createSession() {
   const calls: string[] = [];
@@ -83,6 +83,67 @@ test('recorder enrollment can resend an SMS code after a failed code attempt', a
     'enroll:verification-id-1:111111',
     'send-sms-2:+14155550123',
     'enroll:verification-id-2:222222',
+    'close',
+  ]);
+});
+
+test('manager enrollment uses the same generic SMS flow and completes happily', async () => {
+  const fake = createSession();
+  fake.verifyEmail();
+  const enrollment = createSmsMfaEnrollment({
+    async signInWithEmailAndPassword(email, password) {
+      fake.calls.push(`email-password:${email}:${password}`);
+      return fake.session;
+    },
+  });
+  assert.equal(await enrollment.begin('manager@example.test', 'password', '+14155550123'), 'sms-sent');
+  await enrollment.complete('654321');
+  assert.deepEqual(fake.calls, [
+    'email-password:manager@example.test:password',
+    'check-email',
+    'send-sms:+14155550123',
+    'enroll:verification-id:654321',
+    'close',
+  ]);
+});
+
+test('manager enrollment failures are recoverable without recreating the account', async () => {
+  const calls: string[] = [];
+  let smsAttempt = 0;
+  let enrollmentAttempt = 0;
+  const fakeSession: RecorderMfaSession = {
+    async isEmailVerified() { return true; },
+    async sendEmailVerification() {},
+    async sendSmsCode(phoneNumber) {
+      smsAttempt += 1;
+      calls.push(`send-sms-${smsAttempt}:${phoneNumber}`);
+      if (smsAttempt === 1) throw new Error('challenge timed out');
+      return `verification-id-${smsAttempt}`;
+    },
+    async enrollSmsCode(verificationId, code) {
+      calls.push(`enroll:${verificationId}:${code}`);
+      enrollmentAttempt += 1;
+      if (enrollmentAttempt === 1) throw new Error('The SMS code expired.');
+    },
+    async close() { calls.push('close'); },
+  };
+  const enrollment = createSmsMfaEnrollment({
+    async signInWithEmailAndPassword() { return fakeSession; },
+  });
+
+  // Challenge send failure: the same session can retry, no new account needed.
+  await assert.rejects(enrollment.begin('manager@example.test', 'password', '+14155550123'), /challenge timed out/);
+  assert.equal(await enrollment.sendSms('+14155550123'), 'sms-sent');
+  // Wrong/expired code: resend and retry on the same session.
+  await assert.rejects(enrollment.complete('111111'), /expired/);
+  assert.equal(await enrollment.sendSms('+14155550123'), 'sms-sent');
+  await enrollment.complete('222222');
+  assert.deepEqual(calls, [
+    'send-sms-1:+14155550123',
+    'send-sms-2:+14155550123',
+    'enroll:verification-id-2:111111',
+    'send-sms-3:+14155550123',
+    'enroll:verification-id-3:222222',
     'close',
   ]);
 });

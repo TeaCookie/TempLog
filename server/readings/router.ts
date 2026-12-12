@@ -72,10 +72,16 @@ function handleServiceError(error: unknown, response: { status(code: number): { 
   response.status(503).json({ error: fallback });
 }
 
+export type EnvelopeFetchRecorder = (
+  actor: { uid: string; email: string },
+  outcome: 'success' | 'failure',
+) => Promise<void>;
+
 export function createReadingsRouter(
   pool: Pool,
   requireManager: RequestHandler,
   requireUser: RequestHandler,
+  recordEnvelopeFetch?: EnvelopeFetchRecorder,
 ): Router {
   const router = Router();
   let schemaReady: Promise<unknown> | undefined;
@@ -140,11 +146,18 @@ export function createReadingsRouter(
     } catch { response.status(503).json({ error: 'Could not load the encryption public keys' }); }
   });
 
+
   const getOwnIdentity: RequestHandler = async (request, response) => {
+    const recordFetch = async (outcome: 'success' | 'failure') => {
+      if (!recordEnvelopeFetch || !request.authUser) return;
+      try { await recordEnvelopeFetch(request.authUser, outcome); }
+      catch { console.error('Failed to record envelope.fetch security event'); }
+    };
     try {
       const identity = await getCurrentIdentityForUser(pool, request.authUser!.uid);
       response.set('Cache-Control', 'no-store').json({ identity: identity ? identityJson(identity) : null });
-    } catch { response.status(503).json({ error: 'Could not load the manager identity' }); }
+      await recordFetch('success');
+    } catch { await recordFetch('failure'); response.status(503).json({ error: 'Could not load the manager identity' }); }
   };
   router.get('/manager-identity', requireManager, ensureSchema, getOwnIdentity);
   router.get('/admin-key', requireManager, ensureSchema, getOwnIdentity);

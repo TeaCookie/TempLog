@@ -1,5 +1,5 @@
 import { deleteApp, getApp, getApps, initializeApp } from 'firebase/app';
-import { createRecorderMfaEnrollment, type RecorderMfaStep } from './recorder-mfa.js';
+import { createSmsMfaEnrollment, type RecorderMfaStep, type SmsMfaStep } from './recorder-mfa.js';
 import {
   getAuth,
   inMemoryPersistence,
@@ -21,6 +21,12 @@ export type SignedInUser = { uid: string; email: string; role: 'manager' | 'reco
 export class SmsSecondFactorRequired extends Error {
   constructor(readonly phoneNumber: string) {
     super(`Enter the SMS code sent to ${phoneNumber}`);
+  }
+}
+
+export class SmsEnrollmentRequired extends Error {
+  constructor() {
+    super('SMS enrollment is required before this account can sign in. Use manager SMS enrollment to set it up.');
   }
 }
 
@@ -64,7 +70,12 @@ async function verifyFirebaseSignIn(): Promise<SignedInUser> {
     await signOut(firebaseAuth());
     throw new Error('A valid SMS second factor is required');
   }
-  return (await response.json() as { user: SignedInUser }).user;
+  const user = (await response.json() as { user: SignedInUser }).user;
+  // Report the verified login once for the server security log (best-effort;
+  // a logging failure must not break an otherwise valid sign-in).
+  void fetch('/api/auth/login-event', { method: 'POST', headers: { Authorization: `Bearer ${token}` } })
+    .catch(() => undefined);
+  return user;
 }
 
 export async function signIn(email: string, password: string, smsCode?: string): Promise<SignedInUser> {
@@ -93,8 +104,18 @@ export async function signIn(email: string, password: string, smsCode?: string):
 
   try {
     await signInWithEmailAndPassword(auth, email, password);
-    return await verifyFirebaseSignIn();
+    try {
+      return await verifyFirebaseSignIn();
+    } catch (verifyError) {
+      // First factor succeeded but the server rejected the session because no
+      // phone second factor is enrolled yet: route to enrollment, not a dead end.
+      if (verifyError instanceof Error && verifyError.message === 'A valid SMS second factor is required') {
+        throw new SmsEnrollmentRequired();
+      }
+      throw verifyError;
+    }
   } catch (error) {
+    if (error instanceof SmsEnrollmentRequired) throw error;
     if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'auth/multi-factor-auth-required') {
       throw error;
     }
@@ -102,7 +123,7 @@ export async function signIn(email: string, password: string, smsCode?: string):
     const resolver = getMultiFactorResolver(auth, error as Parameters<typeof getMultiFactorResolver>[1]);
     const phoneHint = resolver.hints.find((hint) => hint.factorId === PhoneMultiFactorGenerator.FACTOR_ID);
     if (!phoneHint || !('phoneNumber' in phoneHint) || typeof phoneHint.phoneNumber !== 'string') {
-      throw new Error('Your account has no enrolled SMS second factor. Ask an admin to set one up.');
+      throw new SmsEnrollmentRequired();
     }
 
     const recaptcha = new RecaptchaVerifier(auth, 'sms-recaptcha', { size: 'invisible' });
@@ -119,9 +140,13 @@ export async function signIn(email: string, password: string, smsCode?: string):
   }
 }
 
-const recorderMfaEnrollment = createRecorderMfaEnrollment({
-  async signInWithEmailAndPassword(email, password) {
-    const app = initializeApp(firebaseAuth().app.options, 'templog-recorder-enrollment');
+function createFirebaseSmsEnrollment(kind: 'recorder' | 'manager') {
+  const displayName = kind === 'manager' ? 'Manager phone' : 'Recorder phone';
+  const appName = kind === 'manager' ? 'templog-manager-enrollment' : 'templog-recorder-enrollment';
+  const recaptchaId = kind === 'manager' ? 'manager-mfa-recaptcha' : 'recorder-mfa-recaptcha';
+  return createSmsMfaEnrollment({
+    async signInWithEmailAndPassword(email, password) {
+      const app = initializeApp(firebaseAuth().app.options, appName);
     const auth = getAuth(app);
     try {
       await setPersistence(auth, inMemoryPersistence);
@@ -135,7 +160,7 @@ const recorderMfaEnrollment = createRecorderMfaEnrollment({
         sendEmailVerification: () => sendEmailVerification(user),
         async sendSmsCode(phoneNumber: string) {
           const session = await multiFactor(user).getSession();
-          const recaptcha = new RecaptchaVerifier(auth, 'recorder-mfa-recaptcha', { size: 'invisible' });
+          const recaptcha = new RecaptchaVerifier(auth, recaptchaId, { size: 'invisible' });
           try {
             return await new PhoneAuthProvider(auth).verifyPhoneNumber({ phoneNumber, session }, recaptcha);
           } finally {
@@ -145,7 +170,7 @@ const recorderMfaEnrollment = createRecorderMfaEnrollment({
         async enrollSmsCode(verificationId: string, code: string) {
           const phoneCredential = PhoneAuthProvider.credential(verificationId, code);
           const assertion = PhoneMultiFactorGenerator.assertion(phoneCredential);
-          await multiFactor(user).enroll(assertion, 'Recorder phone');
+          await multiFactor(user).enroll(assertion, displayName);
         },
         async close() {
           await signOut(auth).catch(() => undefined);
@@ -156,8 +181,12 @@ const recorderMfaEnrollment = createRecorderMfaEnrollment({
       await deleteApp(app).catch(() => undefined);
       throw error;
     }
-  },
-});
+    },
+  });
+}
+
+const recorderMfaEnrollment = createFirebaseSmsEnrollment('recorder');
+const managerMfaEnrollment = createFirebaseSmsEnrollment('manager');
 
 export async function beginRecorderSmsEnrollment(email: string, password: string, phoneNumber: string): Promise<RecorderMfaStep> {
   return recorderMfaEnrollment.begin(email, password, phoneNumber);
@@ -175,9 +204,37 @@ export async function cancelRecorderSmsEnrollment(): Promise<void> {
   await recorderMfaEnrollment.cancel();
 }
 
+export async function beginManagerSmsEnrollment(email: string, password: string, phoneNumber: string): Promise<SmsMfaStep> {
+  return managerMfaEnrollment.begin(email, password, phoneNumber);
+}
+
+export async function sendManagerSmsEnrollment(phoneNumber: string): Promise<SmsMfaStep> {
+  return managerMfaEnrollment.sendSms(phoneNumber);
+}
+
+export async function completeManagerSmsEnrollment(code: string): Promise<void> {
+  await managerMfaEnrollment.complete(code);
+}
+
+export async function cancelManagerSmsEnrollment(): Promise<void> {
+  await managerMfaEnrollment.cancel();
+}
+
+export async function beginSmsEnrollment(
+  kind: 'manager' | 'recorder',
+  email: string,
+  password: string,
+  phoneNumber: string,
+): Promise<SmsMfaStep> {
+  return kind === 'manager'
+    ? beginManagerSmsEnrollment(email, password, phoneNumber)
+    : beginRecorderSmsEnrollment(email, password, phoneNumber);
+}
+
 export async function signOutUser(): Promise<void> {
   pendingSmsSignIn = undefined;
   await recorderMfaEnrollment.cancel();
+  await managerMfaEnrollment.cancel().catch(() => undefined);
   if (useFakeProvider) {
     localStorage.removeItem(fakeTokenKey);
     return;

@@ -28,6 +28,7 @@ const database = {
       sql.includes('UPDATE sessions SET sync_completed_at = finalized_at')) {
       return { rows: [], rowCount: 0 };
     }
+    if (sql.includes('security_events') || sql.includes('device_registrations')) return { rows: [], rowCount: 1 };
     if (sql.includes('INSERT INTO app_users')) {
       roles.set(String(values[0]), String(values[2]));
       return { rows: [], rowCount: 1 };
