@@ -1,0 +1,165 @@
+import {
+  hashSessionKey,
+  rewrapEnvelopeSessionKey,
+  unwrapEnvelopeSessionKey,
+  verifySessionKeyWrap,
+  type EncryptedSession,
+  type SessionKeyRecipient,
+} from './session-crypto';
+
+/**
+ * Browser-side driver for the atomic rewrapping operation (spec Section 12.1).
+ * The acting manager browser unwraps each retained session key, uploads one
+ * replacement wrap per target manager, records the SHA-256 hash of each raw
+ * key, verifies its own staged wraps, and asks the server to commit. Every
+ * step is idempotent: re-running after a crash uploads the same wraps again,
+ * verifies again, and commits once. Old wraps stay authoritative until the
+ * server commits, so records remain accessible throughout.
+ */
+
+export type RewrapApi = {
+  request<T>(path: string, init?: RequestInit): Promise<T>;
+};
+
+export type RewrapKind = 'onboarding' | 'removal' | 'recovery' | 'migration';
+
+export type RetainedSessionRecord = { id: string; envelope: EncryptedSession };
+
+export type RewrapOperationSummary = {
+  id: string;
+  state: 'prepared' | 'wraps-uploaded' | 'verified' | 'committed';
+  kind: RewrapKind;
+  initiatedBy: string;
+  targetManagerIdentityIds: string[];
+  sessionIds: string[];
+  retireManagerIdentityId?: string | null;
+  sessionKeyHashes: Record<string, string>;
+  createdAt?: string;
+  committedAt?: string | null;
+  missingWraps: number;
+  missingVerifications: number;
+};
+
+type StagedWrap = { sessionId: string; managerIdentityId: string; keyId: string; wrappedKey: string };
+
+async function unwrapLocalKeys(
+  privateKeyPem: string,
+  ownManagerIdentityId: string,
+  sessions: RetainedSessionRecord[],
+): Promise<Map<string, Uint8Array<ArrayBuffer>>> {
+  const rawKeys = new Map<string, Uint8Array<ArrayBuffer>>();
+  for (const session of sessions) {
+    rawKeys.set(session.id, await unwrapEnvelopeSessionKey(session.envelope, privateKeyPem, {
+      managerIdentityId: ownManagerIdentityId,
+    }));
+  }
+  return rawKeys;
+}
+
+/** Verify the acting manager's own staged wraps hash to the expected raw-key hashes. */
+export async function verifyOwnRewrapWraps(
+  api: RewrapApi,
+  options: {
+    operationId: string;
+    privateKeyPem: string;
+    ownManagerIdentityId: string;
+    expectedKeyHashes: Record<string, string>;
+    rawKeys?: Map<string, Uint8Array<ArrayBuffer>>;
+  },
+): Promise<void> {
+  const staged = await api.request<{ wraps: StagedWrap[] }>(
+    `/api/readings/rewrap/operations/${options.operationId}/wraps?managerIdentityId=${encodeURIComponent(options.ownManagerIdentityId)}`,
+  );
+  for (const wrap of staged.wraps) {
+    const expected = options.expectedKeyHashes[wrap.sessionId];
+    if (!expected) throw new Error('Missing expected session key hash for verification.');
+    const matches = options.rawKeys?.get(wrap.sessionId)
+      ? (await hashSessionKey(options.rawKeys.get(wrap.sessionId)!)) === expected.toUpperCase()
+      : await verifySessionKeyWrap(wrap.wrappedKey, options.privateKeyPem, expected);
+    if (!matches) throw new Error(`Staged wrap for session ${wrap.sessionId} does not verify for this manager.`);
+    await api.request(`/api/readings/rewrap/operations/${options.operationId}/verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: wrap.sessionId, managerIdentityId: wrap.managerIdentityId, keyHash: expected.toUpperCase() }),
+    });
+  }
+}
+
+/**
+ * Run (or resume) a rewrap operation from the acting manager's browser.
+ * Returns the server operation summary. Commit is attempted only after the
+ * acting manager's own wraps verify; the server still requires verification
+ * from the full target set before committing, so other managers must verify
+ * their own wraps (see `verifyOwnRewrapWraps`) before the final commit lands.
+ */
+export async function runRewrapOperation(
+  api: RewrapApi,
+  options: {
+    kind: RewrapKind;
+    privateKeyPem: string;
+    ownManagerIdentityId: string;
+    targetManagers: SessionKeyRecipient[];
+    sessions: RetainedSessionRecord[];
+    retireManagerIdentityId?: string;
+    resumeOperationId?: string;
+    batchSize?: number;
+  },
+): Promise<RewrapOperationSummary> {
+  if (!options.targetManagers.length) throw new Error('At least one target manager is required.');
+  if (!options.sessions.length) throw new Error('There are no retained sessions to rewrap.');
+  const rawKeys = await unwrapLocalKeys(options.privateKeyPem, options.ownManagerIdentityId, options.sessions);
+
+  const staged: StagedWrap[] = [];
+  const expectedKeyHashes: Record<string, string> = {};
+  for (const session of options.sessions) {
+    const { rawKeyHash, wraps } = await rewrapEnvelopeSessionKey(
+      session.envelope, options.privateKeyPem, options.targetManagers,
+      { managerIdentityId: options.ownManagerIdentityId },
+    );
+    expectedKeyHashes[session.id] = rawKeyHash;
+    for (const wrap of wraps) staged.push({ sessionId: session.id, ...wrap });
+  }
+
+  const operation = options.resumeOperationId
+    ? await api.request<RewrapOperationSummary>(`/api/readings/rewrap/operations/${options.resumeOperationId}`)
+    : await api.request<RewrapOperationSummary>('/api/readings/rewrap/operations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          kind: options.kind,
+          targetManagerIdentityIds: options.targetManagers.map(manager => manager.managerIdentityId),
+          sessionIds: options.sessions.map(session => session.id),
+          retireManagerIdentityId: options.retireManagerIdentityId,
+          expectedKeyHashes,
+        }),
+      });
+  if (operation.state === 'committed') return operation;
+
+  await api.request(`/api/readings/rewrap/operations/${operation.id}/key-hashes`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expectedKeyHashes }),
+  });
+
+  const batchSize = Math.max(1, options.batchSize ?? 25);
+  for (let index = 0; index < staged.length; index += batchSize) {
+    await api.request(`/api/readings/rewrap/operations/${operation.id}/wraps`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ wraps: staged.slice(index, index + batchSize) }),
+    });
+  }
+
+  await verifyOwnRewrapWraps(api, {
+    operationId: operation.id,
+    privateKeyPem: options.privateKeyPem,
+    ownManagerIdentityId: options.ownManagerIdentityId,
+    expectedKeyHashes,
+    rawKeys,
+  });
+
+  const afterVerify = await api.request<RewrapOperationSummary>(`/api/readings/rewrap/operations/${operation.id}`);
+  if (afterVerify.state === 'committed') return afterVerify;
+  if (afterVerify.missingVerifications > 0) return afterVerify;
+  return api.request<RewrapOperationSummary>(`/api/readings/rewrap/operations/${operation.id}/commit`, { method: 'POST' });
+}
