@@ -357,6 +357,52 @@ output {
   opacity: 0.55;
 }
 
+.recorder .voice-entry {
+  width: min(100%, 18rem);
+  min-height: 3rem;
+  font-size: 1rem;
+}
+
+.recorder .voice-entry.is-listening {
+  color: #fff;
+  background: #16758a;
+  border-color: #16758a;
+}
+
+.recorder .voice-entry.is-rejected,
+.recorder-cell.is-voice-rejected {
+  animation: voice-reject-flash 0.45s ease-in-out 2;
+}
+
+@keyframes voice-reject-flash {
+  50% {
+    background: #fde8e8;
+    border-color: #b42318;
+    outline-color: #b42318;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .recorder .voice-entry.is-rejected,
+  .recorder-cell.is-voice-rejected {
+    animation: none;
+    background: #fde8e8;
+    border-color: #b42318;
+  }
+}
+
+.voice-hint,
+.voice-error {
+  margin: 0;
+  color: #536178;
+  line-height: 1.45;
+  text-align: center;
+}
+
+.voice-error {
+  color: #b42318;
+}
+
 
 .admin-key {
   display: grid;
