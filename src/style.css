@@ -196,6 +196,37 @@ output {
   opacity: 0.55;
 }
 
+.session-start,
+.finish-pending {
+  display: grid;
+  gap: 0.85rem;
+  padding: 0.85rem;
+  background: #f7f8fa;
+  border: 1px solid #dce2e8;
+  border-radius: 0.45rem;
+}
+
+.session-start p,
+.finish-pending p {
+  margin: 0;
+  color: #536178;
+}
+
+.finish-pending button {
+  justify-self: start;
+  min-height: 2.75rem;
+  padding: 0.55rem 0.8rem;
+  font: inherit;
+  color: #fff;
+  background: #153d4b;
+  border: 1px solid #153d4b;
+  border-radius: 0.45rem;
+}
+
+.finish-pending button:disabled {
+  opacity: 0.55;
+}
+
 .recorder-table-wrap {
   max-height: 31rem;
   overflow: auto;

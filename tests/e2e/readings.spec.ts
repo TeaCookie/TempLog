@@ -48,20 +48,30 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     expect(fingerprint).toBeTruthy();
     await page.getByLabel('Fingerprint shown on manager dashboard').fill('0'.repeat(64));
     await page.getByRole('button', { name: 'Verify fingerprint' }).click();
-    await expect(page.getByRole('button', { name: 'Save & next' })).toBeDisabled();
+    await expect(page.getByText('The fingerprints do not match. Check the value on the manager dashboard and try again.')).toBeVisible();
     await page.getByLabel('Fingerprint shown on manager dashboard').fill(fingerprint!);
     await page.getByRole('button', { name: 'Verify fingerprint' }).click();
-    await expect(page.getByRole('button', { name: 'Save & next' })).toBeEnabled();
+    await expect(page.getByText('Manager public key verified and saved on this device.')).toBeVisible();
 
+    await expect(page.getByRole('heading', { name: 'Record a session' })).toBeVisible();
+    const creation = page.waitForResponse(response =>
+      response.url().endsWith('/api/sessions') && response.request().method() === 'POST', { timeout: 15_000 });
     await page.getByRole('button', { name: 'Use previous hour' }).click();
+    const creationResponse = await creation;
+    expect(creationResponse.ok()).toBe(true);
+    const creationBody = await creationResponse.json() as { resumed: boolean; session: { hourSlot: string; deadline: string } };
+    expect(creationBody.resumed).toBe(false);
+    expect(new Date(creationBody.session.hourSlot).getUTCMinutes()).toBe(0);
+    expect(new Date(creationBody.session.deadline).getTime() - new Date(creationBody.session.hourSlot).getTime()).toBe(2 * 60 * 60 * 1000);
     await expect(page.getByText(/Hour:/)).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Save & next' })).toBeEnabled();
     await page.getByRole('button', { name: 'Skip product: Off' }).click();
     await page.getByRole('button', { name: '1', exact: true }).click();
     await page.getByRole('button', { name: '6', exact: true }).click();
     await page.getByRole('button', { name: '.', exact: true }).click();
     await page.getByRole('button', { name: '4', exact: true }).click();
     const upload = page.waitForResponse(response =>
-      response.url().includes('/api/sessions/') && response.request().method() === 'PUT');
+      response.url().includes('/api/sessions/') && response.request().method() === 'PUT', { timeout: 15_000 });
     await page.getByRole('button', { name: 'Save & next' }).click();
     const response = await upload;
     expect(response.ok()).toBe(true);
@@ -75,38 +85,103 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await page.getByRole('button', { name: '.', exact: true }).click();
     await page.getByRole('button', { name: '4', exact: true }).click();
     const correction = page.waitForResponse(response =>
-      response.url().includes('/api/sessions/') && response.request().method() === 'PUT');
+      response.url().includes('/api/sessions/') && response.request().method() === 'PUT', { timeout: 15_000 });
     await page.getByRole('button', { name: 'Save & next' }).click();
     expect((await correction).ok()).toBe(true);
     await expect(page.getByRole('button', { name: 'Row 1 temperature: -15.4 degrees' })).toBeVisible();
 
+    const localDump = await page.evaluate(async () => {
+      const parts: string[] = [];
+      for (let index = 0; index < localStorage.length; index += 1) {
+        const key = localStorage.key(index);
+        if (key) parts.push(String(localStorage.getItem(key)));
+      }
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open('templog-local');
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      for (const name of [...db.objectStoreNames]) {
+        const records = await new Promise<unknown[]>((resolve, reject) => {
+          const request = db.transaction(name, 'readonly').objectStore(name).getAll();
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        parts.push(...records.map(record => JSON.stringify(record)));
+      }
+      db.close();
+      return parts.join('\n');
+    });
+    expect(localDump).toContain('ciphertext');
+    expect(localDump).not.toContain('-15.4');
+    expect(localDump).not.toContain('15.4');
+
+    await page.route('**/api/sessions/**', route => route.abort());
+    await page.getByRole('button', { name: 'Row 1 temperature: -15.4 degrees' }).click();
+    await page.getByRole('button', { name: 'Clear' }).click();
+    await page.getByRole('button', { name: '1', exact: true }).click();
+    await page.getByRole('button', { name: '4', exact: true }).click();
+    await page.getByRole('button', { name: '.', exact: true }).click();
+    await page.getByRole('button', { name: '4', exact: true }).click();
+    await page.getByRole('button', { name: 'Save & next' }).click();
+    await expect(page.getByRole('button', { name: 'Row 1 temperature: -14.4 degrees' })).toBeVisible();
+
     await page.reload();
     await expect(page.getByRole('heading', { name: 'Resume session' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Row 1 temperature: -15.4 degrees' })).toBeVisible();
-    const finishRequest = page.waitForResponse(response =>
-      response.url().includes('/api/sessions/') && response.request().method() === 'POST');
+    await expect(page.getByRole('button', { name: 'Row 1 temperature: -14.4 degrees' })).toBeVisible();
+    await page.unroute('**/api/sessions/**');
+    const resync = page.waitForResponse(response =>
+      response.url().includes('/api/sessions/') && response.request().method() === 'PUT', { timeout: 15_000 });
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    expect((await resync).ok()).toBe(true);
+
+    await page.route('**/api/sessions/**', route => route.abort());
     await page.getByRole('button', { name: 'Finish' }).click();
-    expect((await finishRequest).ok()).toBe(true);
-    await expect(page.getByText('Session finished and removed from this phone. It can no longer be edited.')).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Save & next' })).toBeDisabled();
+    await expect(page.getByRole('heading', { name: 'Finish queued' })).toBeVisible();
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'Finish queued' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Retry upload' })).toBeVisible();
+    await page.unroute('**/api/sessions/**');
+    const finishRequest = page.waitForResponse(response =>
+      response.url().includes('/api/sessions/') && response.request().method() === 'POST' && response.url().includes('/finalize'), { timeout: 15_000 });
+    await page.getByRole('button', { name: 'Retry upload' }).click();
+    const finishResponse = await finishRequest;
+    expect(finishResponse.ok()).toBe(true);
+    const finishBody = await finishResponse.json() as { recordingStatus: string; syncStatus: string; syncCompleteAck: boolean };
+    expect(finishBody).toMatchObject({ recordingStatus: 'finalized', syncStatus: 'complete', syncCompleteAck: true });
+    await expect(page.getByRole('heading', { name: 'Record a session' })).toBeVisible();
+    await expect(page.getByText('Session finished and uploaded.')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Row 1 temperature: -15.4 degrees' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Save & next' })).toHaveCount(0);
+
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'Record a session' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Row 1 temperature: -15.4 degrees' })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Use previous hour' }).click();
+    await expect(page.getByText('This hour slot has already been finalized.')).toBeVisible();
 
     const stored = await database.query<{
-      id: string; account_uid: string; device_id: string; hour_slot: Date; status: string;
+      id: string; account_uid: string; device_id: string; hour_slot: Date; recording_status: string; sync_status: string;
+      snapshot_version: number; finalization_reason: string;
       wrapped_key: string; iv: string; ciphertext: string; uploaded_at: Date; updated_at: Date;
-    }>('SELECT * FROM sessions ORDER BY uploaded_at DESC LIMIT 1');
+    }>("SELECT * FROM sessions WHERE account_uid = 'recorder@example.test' ORDER BY uploaded_at DESC LIMIT 1");
     expect(stored.rowCount).toBe(1);
     const session = stored.rows[0];
     sessionId = session.id;
     expect(session.account_uid).toBe('recorder@example.test');
-    expect(session.status).toBe('final');
+    expect(session.recording_status).toBe('finalized');
+    expect(session.sync_status).toBe('complete');
+    expect(session.finalization_reason).toBe('finish');
+    expect(session.snapshot_version).toBeGreaterThanOrEqual(2);
     expect(session.hour_slot.getUTCMinutes()).toBe(0);
     expect(session.wrapped_key).toMatch(/^[A-Za-z0-9_-]{342}$/);
     expect(session.iv).toMatch(/^[A-Za-z0-9_-]{16}$/);
     expect(session.ciphertext).toMatch(/^[A-Za-z0-9_-]{87403}$/);
     expect(Object.keys(session).sort()).toEqual([
-      'account_uid','ciphertext','device_id','hour_slot','id','iv','status','updated_at','uploaded_at','wrapped_key',
+      'account_uid','ciphertext','device_id','finalization_reason','finalized_at','hour_slot','id','iv',
+      'recording_status','snapshot_version','sync_status','updated_at','uploaded_at','wrapped_key',
     ]);
-    expect(session.ciphertext).not.toContain('-15.4');
+    expect(session.ciphertext).not.toContain('-14.4');
     await page.getByRole('button', { name: 'Sign out' }).click();
 
     freshContext = await browser.newContext();
@@ -123,13 +198,118 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await expect(freshPage.getByText('Admin key recovered. Your new passphrase is now active.')).toBeVisible();
     await freshPage.getByRole('button', { name: 'Load sessions' }).click();
     await expect(freshPage.getByRole('heading', { name: 'Admin sessions' })).toBeVisible();
-    await expect(freshPage.getByText(/Row 1.*Temp: -15.4 °C.*Product: Empty/)).toBeVisible();
-    await expect(freshPage.getByText('Temp history: 2 changes')).toBeVisible();
+    await expect(freshPage.getByText(/Row 1.*Temp: -14.4 °C.*Product: Empty/)).toBeVisible();
+    await expect(freshPage.getByText('Temp history: 3 changes')).toBeVisible();
     await expect(freshPage.getByText('Product history: 1 changes')).toBeVisible();
   } finally {
     if (freshContext) await freshContext.close();
     if (sessionId) await database.query('DELETE FROM sessions WHERE id=$1', [sessionId]);
+    await database.query("DELETE FROM sessions WHERE account_uid = 'recorder@example.test'");
     await database.query('DELETE FROM admin_key_vault WHERE id=1');
+  }
+});
+
+test('session API assigns slots, resumes drafts, and guards snapshot versions', async ({ request }) => {
+  const account = 'recorder2@example.test';
+  const deviceA = '123e4567-e89b-42d3-a456-426614174100';
+  const deviceB = '123e4567-e89b-42d3-a456-426614174101';
+  const envelope = (character: string) => ({
+    version: 1, wrappedKey: 'W'.repeat(342), iv: 'I'.repeat(16), ciphertext: character.repeat(87_403),
+  });
+  try {
+    const managerLogin = await request.post('/api/auth/login', {
+      data: { email: 'manager@example.test', password: 'manager-test-password' },
+    });
+    expect(managerLogin.ok()).toBe(true);
+    const managerToken = (await managerLogin.json()).token as string;
+    const headers = (token: string) => ({ Authorization: `Bearer ${token}` });
+    let login = await request.post('/api/auth/login', {
+      data: { email: account, password: 'recorder2-test-password' },
+    });
+    if (!login.ok()) {
+      await database.query('DELETE FROM app_users WHERE email = $1', [account]);
+      const createdRecorder = await request.post('/api/recorders', {
+        headers: headers(managerToken),
+        data: { email: account, password: 'recorder2-test-password', phoneNumber: '+14155550199' },
+      });
+      expect([200, 201, 409]).toContain(createdRecorder.status());
+      login = await request.post('/api/auth/login', {
+        data: { email: account, password: 'recorder2-test-password' },
+      });
+    }
+    expect(login.ok()).toBe(true);
+    const token = (await login.json()).token as string;
+    const create = (deviceId: string, previousHour = false) => request.post('/api/sessions', {
+      headers: headers(token), data: { deviceId, previousHour },
+    });
+
+    const before = Date.now();
+    const created = await create(deviceA);
+    expect(created.status()).toBe(201);
+    const createdBody = await created.json();
+    expect(createdBody.resumed).toBe(false);
+    const hourSlot = new Date(createdBody.session.hourSlot);
+    expect(hourSlot.getUTCMinutes()).toBe(0);
+    expect(hourSlot.getTime()).toBeGreaterThanOrEqual(new Date(before).setUTCMinutes(0, 0, 0) - 1000);
+    expect(new Date(createdBody.session.deadline).getTime() - hourSlot.getTime()).toBe(2 * 60 * 60 * 1000);
+    expect(createdBody.session).toMatchObject({ recordingStatus: 'draft', syncStatus: 'pending', snapshotVersion: 0 });
+    const sessionId = createdBody.session.id as string;
+
+    const resumed = await create(deviceA);
+    expect(resumed.status()).toBe(200);
+    expect((await resumed.json()).session.id).toBe(sessionId);
+
+    const otherDevice = await create(deviceB);
+    // The other device shares this account, so it hits the same slot: finalized check happens
+    // after finalize below; while draft it must report the slot as in progress elsewhere.
+    expect(otherDevice.status()).toBe(409);
+    expect((await otherDevice.json()).code).toBe('slot-in-progress');
+
+    const invalid = await request.post('/api/sessions', {
+      headers: headers(token), data: { deviceId: deviceA, previousHour: 'yes' },
+    });
+    expect(invalid.status()).toBe(400);
+    const managerCreate = await request.post('/api/sessions', {
+      headers: headers(managerToken), data: { deviceId: deviceA },
+    });
+    expect(managerCreate.status()).toBe(403);
+
+    const putDraft = (version: number, character: string) => request.put(`/api/sessions/${sessionId}/draft`, {
+      headers: headers(token), data: { deviceId: deviceA, snapshotVersion: version, envelope: envelope(character) },
+    });
+    const first = await putDraft(1, 'A');
+    expect(first.status()).toBe(200);
+    expect(await first.json()).toMatchObject({ snapshotVersion: 1, recordingStatus: 'draft', syncCompleteAck: false });
+    expect((await putDraft(1, 'A')).status()).toBe(200);
+    const conflict = await putDraft(1, 'B');
+    expect(conflict.status()).toBe(409);
+    expect((await conflict.json()).code).toBe('snapshot-version-conflict');
+    expect((await putDraft(2, 'B')).status()).toBe(200);
+    const stale = await putDraft(1, 'A');
+    expect(stale.status()).toBe(409);
+    expect(await stale.json()).toMatchObject({ code: 'stale-snapshot', currentVersion: 2 });
+
+    const otherState = await request.get(`/api/sessions/${sessionId}/state?deviceId=${deviceB}`, { headers: headers(token) });
+    expect(otherState.status()).toBe(403);
+
+    const finalize = () => request.post(`/api/sessions/${sessionId}/finalize`, {
+      headers: headers(token), data: { deviceId: deviceA, snapshotVersion: 3, envelope: envelope('C') },
+    });
+    const finalized = await finalize();
+    expect(finalized.status()).toBe(200);
+    expect(await finalized.json()).toMatchObject({
+      recordingStatus: 'finalized', syncStatus: 'complete', finalizationAck: true, syncCompleteAck: true,
+    });
+    expect((await finalize()).status()).toBe(200);
+    const immutable = await putDraft(4, 'D');
+    expect(immutable.status()).toBe(409);
+    expect((await immutable.json()).code).toBe('session-complete');
+
+    const recreate = await create(deviceA);
+    expect(recreate.status()).toBe(409);
+    expect((await recreate.json()).code).toBe('slot-finalized');
+  } finally {
+    await database.query('DELETE FROM sessions WHERE account_uid = $1', [account]);
   }
 });
 

@@ -8,7 +8,7 @@ import { createFakeAuthService } from './auth.js';
 const roles = new Map<string, { email: string; role: string; active: boolean }>();
 const database = {
   async query(sql: string, values: unknown[] = []) {
-    if (sql.includes('CREATE TABLE') || sql.includes('ALTER TABLE') || sql.includes('DROP TABLE') || sql.includes('CREATE INDEX') || sql.includes('DELETE FROM sessions')) return { rows: [], rowCount: 0 };
+    if (sql.includes('CREATE TABLE') || sql.includes('ALTER TABLE') || sql.includes('DROP TABLE') || sql.includes('CREATE INDEX') || sql.includes('CREATE UNIQUE INDEX') || sql.includes('DELETE FROM sessions')) return { rows: [], rowCount: 0 };
     if (sql.includes('INSERT INTO app_users')) {
       roles.set(String(values[0]), { email: String(values[1]), role: String(values[2] ?? (sql.includes("'recorder'") ? 'recorder' : 'manager')), active: true });
       return { rows: [], rowCount: 1 };
@@ -22,9 +22,10 @@ const database = {
       if (user?.active && user.role === 'recorder') { user.active = false; return { rows: [{ firebase_uid: values[0] }], rowCount: 1 }; }
       return { rows: [], rowCount: 0 };
     }
+    if (sql.includes('FROM sessions WHERE id')) return { rows: [{ id: values[0], account_uid: 'recorder@example.test', device_id: '123e4567-e89b-42d3-a456-426614174000', recording_status: 'draft', sync_status: 'pending', snapshot_version: 0, ciphertext: null }], rowCount: 1 };
     if (sql.includes('SELECT id,account_uid')) return { rows: [], rowCount: 0 };
-    if (sql.includes('INSERT INTO sessions')) return { rows: [{ id: values[0], status: 'draft', uploaded_at: new Date(), updated_at: new Date() }], rowCount: 1 };
-    if (sql.includes('UPDATE sessions')) return { rows: [{ id: values[0], status: 'final', uploaded_at: new Date(), updated_at: new Date() }], rowCount: 1 };
+    if (sql.includes('INSERT INTO sessions')) return { rows: [{ id: values[0], recording_status: 'draft', uploaded_at: new Date(), updated_at: new Date() }], rowCount: 1 };
+    if (sql.includes('UPDATE sessions')) return { rows: [{ id: values[0], recording_status: sql.includes("recording_status = 'finalized'") ? 'finalized' : 'draft', sync_status: sql.includes("recording_status = 'finalized'") ? 'complete' : 'pending', snapshot_version: values[5], uploaded_at: new Date(), updated_at: new Date() }], rowCount: 1 };
     throw new Error(`Unexpected test query: ${sql}`);
   },
 };
@@ -76,28 +77,35 @@ test('multiple active managers have identical access to encrypted sessions', asy
 });
 test('active recorders can create encrypted drafts but managers cannot upload them', async () => {
   const envelope = { version: 1, wrappedKey: 'A'.repeat(342), iv: 'A'.repeat(16), ciphertext: 'A'.repeat(87_403) };
-  const body = { deviceId: '123e4567-e89b-42d3-a456-426614174000', hourSlot: '2026-12-07T12:00:00.000Z', envelope };
+  const deviceId = '123e4567-e89b-42d3-a456-426614174000';
   const recorder = await login('recorder@example.test', 'recorder-password');
   const response = await fetch(`${baseUrl}/api/sessions/123e4567-e89b-42d3-a456-426614174001/draft`, {
-    method: 'PUT', headers: { Authorization: `Bearer ${recorder}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    method: 'PUT', headers: { Authorization: `Bearer ${recorder}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId, snapshotVersion: 1, envelope }),
   });
   assert.equal(response.status, 200);
-  assert.equal((await response.json() as { session: { status: string } }).session.status, 'draft');
+  assert.deepEqual(await response.json(), {
+    snapshotVersion: 1, recordingStatus: 'draft', syncStatus: 'pending',
+    draftAck: true, finalizationAck: false, syncCompleteAck: false,
+  });
   const finalized = await fetch(`${baseUrl}/api/sessions/123e4567-e89b-42d3-a456-426614174001/finalize`, {
     method: 'POST', headers: { Authorization: `Bearer ${recorder}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ deviceId: body.deviceId, envelope }),
+    body: JSON.stringify({ deviceId, snapshotVersion: 2, envelope }),
   });
   assert.equal(finalized.status, 200);
-  assert.equal((await finalized.json() as { session: { status: string } }).session.status, 'final');
+  assert.deepEqual(await finalized.json(), {
+    snapshotVersion: 2, recordingStatus: 'finalized', syncStatus: 'complete',
+    draftAck: true, finalizationAck: true, syncCompleteAck: true,
+  });
   const manager = await login('manager@example.test', 'manager-password');
   const forbidden = await fetch(`${baseUrl}/api/sessions/123e4567-e89b-42d3-a456-426614174001/draft`, {
-    method: 'PUT', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    method: 'PUT', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ deviceId, snapshotVersion: 1, envelope }),
   });
   assert.equal(forbidden.status, 403);
 });
 test('unknown and disabled accounts cannot upload encrypted sessions', async () => {
   const envelope = { version: 1, wrappedKey: 'A'.repeat(342), iv: 'A'.repeat(16), ciphertext: 'A'.repeat(87_403) };
-  const body = { deviceId: '123e4567-e89b-42d3-a456-426614174000', hourSlot: '2026-12-07T12:00:00.000Z', envelope };
+  const body = { deviceId: '123e4567-e89b-42d3-a456-426614174000', snapshotVersion: 1, envelope };
   const token = await login('recorder@example.test', 'recorder-password');
   roles.delete('recorder@example.test');
   const path = '/api/sessions/123e4567-e89b-42d3-a456-426614174001/draft';
