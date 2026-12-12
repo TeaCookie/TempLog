@@ -74,9 +74,10 @@ function fakeStore() {
   async function handle(sql: string, values: unknown[] = []): Promise<{ rows: Array<Record<string, unknown>>; rowCount: number }> {
     if (sql.startsWith('CREATE') || sql.startsWith('ALTER')) return { rows: [], rowCount: 0 };
     if (sql.includes('INSERT INTO security_events')) {
-      const [id, actor_uid, target, action, outcome, operation_id] = values as string[];
+      const [actor_uid, target, action, outcome, operation_id] = values as string[];
+      const id = crypto.randomUUID();
       events.push({ id, actor_uid, target, action, outcome, operation_id, created_at: new Date() });
-      return { rows: [], rowCount: 1 };
+      return { rows: [{ id }], rowCount: 1 };
     }
     if (sql.includes('SELECT is_owner FROM app_users')) {
       const user = appUsers.get(String(values[0]));

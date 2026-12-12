@@ -88,19 +88,37 @@ function clean(value: string | null | undefined, max = 320): string | null {
 }
 
 export async function ensureSecurityEventSchema(database: SecurityEventDatabase): Promise<void> {
+  // Unified schema shared with manager-identities.ts (#69/#74): that module's
+  // rewrap/throttle writer uses `target`/`operation_id`, outcomes 'allowed'
+  // and 'throttled', and UUID ids, while this module writes classified
+  // success/failure events. One table shape serves both writers; the ALTERs
+  // below converge databases created by either older schema.
   await database.query(`
     CREATE TABLE IF NOT EXISTS security_events (
-      id BIGSERIAL PRIMARY KEY,
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
       actor_uid TEXT,
       actor_email TEXT,
       target_uid TEXT,
       target_id TEXT,
+      target TEXT,
       action TEXT NOT NULL,
-      outcome TEXT NOT NULL CHECK (outcome IN ('success', 'failure')),
-      event_class TEXT NOT NULL CHECK (event_class IN ('routine', 'significant')),
+      outcome TEXT NOT NULL,
+      event_class TEXT,
+      operation_id UUID,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `);
+  await database.query('ALTER TABLE security_events ADD COLUMN IF NOT EXISTS actor_email TEXT');
+  await database.query('ALTER TABLE security_events ADD COLUMN IF NOT EXISTS target_uid TEXT');
+  await database.query('ALTER TABLE security_events ADD COLUMN IF NOT EXISTS target_id TEXT');
+  await database.query('ALTER TABLE security_events ADD COLUMN IF NOT EXISTS target TEXT');
+  await database.query('ALTER TABLE security_events ADD COLUMN IF NOT EXISTS event_class TEXT');
+  await database.query('ALTER TABLE security_events ADD COLUMN IF NOT EXISTS operation_id UUID');
+  await database.query('ALTER TABLE security_events ALTER COLUMN actor_uid DROP NOT NULL');
+  await database.query('ALTER TABLE security_events ALTER COLUMN target DROP NOT NULL');
+  await database.query('ALTER TABLE security_events ALTER COLUMN event_class DROP NOT NULL');
+  await database.query('ALTER TABLE security_events DROP CONSTRAINT IF EXISTS security_events_outcome_check');
+  await database.query('ALTER TABLE security_events DROP CONSTRAINT IF EXISTS security_events_event_class_check');
   await database.query('CREATE INDEX IF NOT EXISTS security_events_created_at_idx ON security_events (created_at DESC)');
   await database.query('CREATE INDEX IF NOT EXISTS security_events_class_created_idx ON security_events (event_class, created_at)');
 }
