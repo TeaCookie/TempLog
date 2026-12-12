@@ -1,3 +1,7 @@
+// SMS second-factor enrollment flow, shared by recorders and managers (#71).
+// The recorder-named exports are kept for compatibility; new code should use
+// the generic `SmsMfa*` names / `createSmsMfaEnrollment`.
+
 export type RecorderMfaSession = {
   isEmailVerified(): Promise<boolean>;
   sendEmailVerification(): Promise<void>;
@@ -12,8 +16,12 @@ export type RecorderMfaAdapter = {
 
 export type RecorderMfaStep = 'email-verification-required' | 'sms-sent';
 
-export function createRecorderMfaEnrollment(adapter: RecorderMfaAdapter) {
-  let session: RecorderMfaSession | undefined;
+export type SmsMfaSession = RecorderMfaSession;
+export type SmsMfaAdapter = RecorderMfaAdapter;
+export type SmsMfaStep = RecorderMfaStep;
+
+export function createSmsMfaEnrollment(adapter: SmsMfaAdapter) {
+  let session: SmsMfaSession | undefined;
   let verificationId: string | undefined;
 
   async function cancel(): Promise<void> {
@@ -23,18 +31,18 @@ export function createRecorderMfaEnrollment(adapter: RecorderMfaAdapter) {
     await activeSession?.close();
   }
 
-  async function sendSms(phoneNumber: string): Promise<RecorderMfaStep> {
-    if (!session) throw new Error('Start recorder enrollment before requesting an SMS code.');
+  async function sendSms(phoneNumber: string): Promise<SmsMfaStep> {
+    if (!session) throw new Error('Start SMS enrollment before requesting an SMS code.');
     if (!await session.isEmailVerified()) {
       await session.sendEmailVerification();
-      throw new Error('Verify the recorder email address. A new verification email has been sent.');
+      throw new Error('Verify the email address. A new verification email has been sent.');
     }
     verificationId = await session.sendSmsCode(phoneNumber);
     return 'sms-sent';
   }
 
   return {
-    async begin(email: string, password: string, phoneNumber: string): Promise<RecorderMfaStep> {
+    async begin(email: string, password: string, phoneNumber: string): Promise<SmsMfaStep> {
       await cancel();
       session = await adapter.signInWithEmailAndPassword(email, password);
       if (!await session.isEmailVerified()) {
@@ -53,3 +61,5 @@ export function createRecorderMfaEnrollment(adapter: RecorderMfaAdapter) {
     cancel,
   };
 }
+
+export const createRecorderMfaEnrollment = createSmsMfaEnrollment;

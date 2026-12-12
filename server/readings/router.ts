@@ -21,10 +21,16 @@ function isValidEnvelope(value: KeyEnvelopeBody | undefined): value is {
     value.kdfIterations === KEY_VAULT_KDF_ITERATIONS;
 }
 
+export type EnvelopeFetchRecorder = (
+  actor: { uid: string; email: string },
+  outcome: 'success' | 'failure',
+) => Promise<void>;
+
 export function createReadingsRouter(
   pool: Pool,
   requireManager: RequestHandler,
   requireUser: RequestHandler,
+  recordEnvelopeFetch?: EnvelopeFetchRecorder,
 ): Router {
   const router = Router();
   let schemaReady: Promise<unknown> | undefined;
@@ -66,7 +72,12 @@ export function createReadingsRouter(
     } catch { response.status(503).json({ error: 'Could not load the encryption public key' }); }
   });
 
-  router.get('/admin-key', requireManager, ensureSchema, async (_request, response) => {
+  router.get('/admin-key', requireManager, ensureSchema, async (request, response) => {
+    const recordFetch = async (outcome: 'success' | 'failure') => {
+      if (!recordEnvelopeFetch || !request.authUser) return;
+      try { await recordEnvelopeFetch(request.authUser, outcome); }
+      catch { console.error('Failed to record envelope.fetch security event'); }
+    };
     try {
       const result = await pool.query<{
         public_key_pem: string; encrypted_private_key: string; salt: string; iv: string; kdf_iterations: number;
@@ -87,7 +98,8 @@ export function createReadingsRouter(
           recoveryKdfIterations: row.recovery_kdf_iterations,
         } : null,
       });
-    } catch { response.status(503).json({ error: 'Could not load the admin key vault' }); }
+      await recordFetch('success');
+    } catch { await recordFetch('failure'); response.status(503).json({ error: 'Could not load the admin key vault' }); }
   });
 
   router.put('/admin-key', requireManager, ensureSchema, async (request, response) => {
