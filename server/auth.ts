@@ -8,6 +8,7 @@ export type AuthUser = {
   uid: string;
   email: string;
   role?: UserRole;
+  isOwner?: boolean;
   sessionExpiresAt?: number;
   // Epoch seconds of the SMS second-factor authentication for this session.
   // Firebase: decoded token `auth_time` (only set when the phone factor is the

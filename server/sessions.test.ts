@@ -12,6 +12,7 @@ type FakeRow = {
   recording_status: string; sync_status: string; snapshot_version: number;
   finalized_at: Date | null; finalization_reason: string | null; sync_completed_at: Date | null;
   wrapped_key: string | null; iv: string | null; ciphertext: string | null;
+  envelope_version: number; key_wraps: unknown;
   uploaded_at: Date; updated_at: Date;
 };
 
@@ -32,9 +33,9 @@ const database = {
       roles.set(String(values[0]), String(values[2]));
       return { rows: [], rowCount: 1 };
     }
-    if (sql.includes('SELECT role FROM app_users')) {
+    if (sql.includes('SELECT role') && sql.includes('FROM app_users')) {
       const role = roles.get(String(values[0]));
-      return { rows: role ? [{ role }] : [], rowCount: role ? 1 : 0 };
+      return { rows: role ? [{ role, is_owner: false }] : [], rowCount: role ? 1 : 0 };
     }
     if (sql.includes('INSERT INTO sessions')) {
       const [id, accountUid, deviceId, hourSlot] = values as [string, string, string | null, string];
@@ -46,6 +47,7 @@ const database = {
         recording_status: 'draft', sync_status: 'pending', snapshot_version: 0,
         finalized_at: null, finalization_reason: null, sync_completed_at: null,
         wrapped_key: null, iv: null, ciphertext: null,
+        envelope_version: 1, key_wraps: null,
         uploaded_at: new Date(), updated_at: new Date(),
       };
       sessions.set(id, row);
@@ -73,11 +75,17 @@ const database = {
       return { rows: [row], rowCount: 1 };
     }
     if (sql.includes('/* manager-replacement */')) {
-      const [id, wrappedKey, iv, ciphertext, version, nowIso] =
-        values as [string, string | null, string, string, number, string];
+      const [id, wrappedKey, iv, ciphertext, version, nowIso, envelopeVersion, keyWraps] =
+        values as [string, string | null, string, string, number, string, number | null, string | null];
       const row = sessions.get(id);
       if (!row || version <= row.snapshot_version) return { rows: [], rowCount: 0 };
-      if (wrappedKey !== null) row.wrapped_key = wrappedKey;
+      if (envelopeVersion === 2) {
+        row.wrapped_key = null; row.envelope_version = 2;
+        row.key_wraps = keyWraps ? JSON.parse(keyWraps) as unknown : null;
+      } else if (wrappedKey !== null) {
+        row.wrapped_key = wrappedKey;
+        if (envelopeVersion === 1) { row.envelope_version = 1; row.key_wraps = null; }
+      }
       row.iv = iv; row.ciphertext = ciphertext; row.snapshot_version = version;
       row.sync_status = 'pending'; row.sync_completed_at = null; row.updated_at = new Date(nowIso);
       return { rows: [row], rowCount: 1 };
@@ -100,13 +108,19 @@ const database = {
       return { rows: [row], rowCount: 1 };
     }
     if (sql.includes('UPDATE sessions')) {
-      const [id, accountUid, wrappedKey, iv, ciphertext, version, nowIso] =
-        values as [string, string, string | null, string, string, number, string];
+      const [id, accountUid, wrappedKey, iv, ciphertext, version, nowIso, envelopeVersion, keyWraps] =
+        values as [string, string, string | null, string, string, number, string, number | null, string | null];
       const row = sessions.get(id);
       if (!row || row.account_uid !== accountUid || row.sync_status === 'complete' || version <= row.snapshot_version) {
         return { rows: [], rowCount: 0 };
       }
-      if (wrappedKey !== null) row.wrapped_key = wrappedKey;
+      if (envelopeVersion === 2) {
+        row.wrapped_key = null; row.envelope_version = 2;
+        row.key_wraps = keyWraps ? JSON.parse(keyWraps) as unknown : null;
+      } else if (wrappedKey !== null) {
+        row.wrapped_key = wrappedKey;
+        if (envelopeVersion === 1) { row.envelope_version = 1; row.key_wraps = null; }
+      }
       row.iv = iv; row.ciphertext = ciphertext; row.snapshot_version = version;
       row.sync_status = 'pending'; row.sync_completed_at = null;
       row.updated_at = new Date(nowIso);
@@ -120,6 +134,7 @@ const database = {
       const row = sessions.get(String(values[0]));
       return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
     }
+
     if (sql.includes('SELECT id,account_uid')) {
       const rows = [...sessions.values()].filter(row => row.ciphertext !== null);
       return { rows, rowCount: rows.length };
@@ -162,6 +177,15 @@ async function login(email: string, password: string): Promise<string> {
 }
 const envelope = (character: string) => ({
   version: 1, wrappedKey: 'W'.repeat(342), iv: 'I'.repeat(16), ciphertext: character.repeat(87_403),
+});
+const envelopeV2 = (character: string) => ({
+  version: 2,
+  iv: 'I'.repeat(16),
+  ciphertext: character.repeat(87_403),
+  wraps: [
+    { managerIdentityId: 'manager-a', keyId: 'A'.repeat(64), wrappedKey: 'W'.repeat(342) },
+    { managerIdentityId: 'manager-b', keyId: 'B'.repeat(64), wrappedKey: 'W'.repeat(342) },
+  ],
 });
 const frozenSnapshot = (character: string) => ({
   ciphertext: character.repeat(87_403), iv: 'I'.repeat(16),
@@ -536,4 +560,55 @@ test('manager replacement bumps the version after sync-complete; recorder upload
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
   });
   assert.equal(recomplete.status, 200);
+});
+
+test('v2 envelopes upload with one wrap per manager and manager fetch can filter to the unlocking wrap', async () => {
+  const clockResponse = await fetch(`${baseUrl}/api/test/clock`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ currentTime: '2026-12-07T13:34:56.000Z' }),
+  });
+  assert.equal(clockResponse.status, 200);
+  const token = await login('recorder@example.test', 'recorder-password');
+  const created = await createSession(token, deviceA);
+  assert.equal(created.status, 201);
+  const v2SessionId = String(((await created.json()) as { session: { id: string } }).session.id);
+
+  const invalid = await fetch(`${baseUrl}/api/sessions/${v2SessionId}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      deviceId: deviceA, snapshotVersion: 1,
+      envelope: { version: 2, iv: 'I'.repeat(16), ciphertext: 'D'.repeat(87_403), wraps: [] },
+    }),
+  });
+  assert.equal(invalid.status, 400);
+
+  const draft = await fetch(`${baseUrl}/api/sessions/${v2SessionId}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId: deviceA, snapshotVersion: 1, envelope: envelopeV2('D') }),
+  });
+  assert.equal(draft.status, 200);
+
+  const manager = await login('manager@example.test', 'manager-password');
+  type ListedSession = {
+    id: string;
+    envelope: {
+      version: number; wrappedKey?: string;
+      wraps?: Array<{ managerIdentityId: string; keyId: string; wrappedKey: string }>;
+    };
+  };
+  const listed = await (await fetch(`${baseUrl}/api/sessions`, {
+    headers: { Authorization: `Bearer ${manager}` },
+  })).json() as { sessions: ListedSession[] };
+  const v2Listed = listed.sessions.find(session => session.id === v2SessionId)!;
+  assert.equal(v2Listed.envelope.version, 2);
+  assert.equal(v2Listed.envelope.wraps?.length, 2);
+  const v1Listed = listed.sessions.find(session => session.id === currentSessionId)!;
+  assert.equal(v1Listed.envelope.version, 1);
+  assert.equal(v1Listed.envelope.wrappedKey, 'W'.repeat(342));
+
+  const filtered = await (await fetch(`${baseUrl}/api/sessions?managerIdentityId=manager-b`, {
+    headers: { Authorization: `Bearer ${manager}` },
+  })).json() as { sessions: ListedSession[] };
+  const filteredV2 = filtered.sessions.find(session => session.id === v2SessionId)!;
+  assert.deepEqual(filteredV2.envelope.wraps?.map(wrap => wrap.managerIdentityId), ['manager-b']);
 });

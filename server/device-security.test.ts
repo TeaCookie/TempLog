@@ -20,16 +20,22 @@ let nowMs = Date.parse('2026-12-05T09:00:00Z');
 
 const database = {
   async query(sql: string, values: unknown[] = []) {
-    if (sql.includes('CREATE TABLE') || sql.includes('CREATE INDEX') || sql.includes('ALTER TABLE') || sql.includes('DROP TABLE')) {
+    if (sql.includes('CREATE TABLE') || sql.includes('CREATE INDEX') || sql.includes('CREATE UNIQUE INDEX') || sql.includes('ALTER TABLE') || sql.includes('DROP TABLE') || sql.includes('DO $$')) {
       return { rows: [], rowCount: 0 };
     }
     if (sql.includes('INSERT INTO app_users')) {
       roles.set(String(values[0]), { email: String(values[1]), role: String(values[2] ?? 'manager'), active: true });
       return { rows: [], rowCount: 1 };
     }
-    if (sql.includes('SELECT role FROM app_users')) {
+    if (sql.includes('SELECT role') && sql.includes('FROM app_users')) {
       const user = roles.get(String(values[0]));
-      return { rows: user?.active ? [{ role: user.role }] : [], rowCount: user?.active ? 1 : 0 };
+      return { rows: user?.active ? [{ role: user.role, is_owner: false }] : [], rowCount: user?.active ? 1 : 0 };
+    }
+    if (sql.includes('SELECT is_owner FROM app_users')) {
+      return { rows: [{ is_owner: false }], rowCount: 1 };
+    }
+    if (sql.includes('FROM manager_identities')) {
+      return { rows: [], rowCount: 0 };
     }
     if (sql.includes('INSERT INTO security_events')) {
       const [actorUid, actorEmail, targetUid, targetId, action, outcome, eventClass] = values as string[];
