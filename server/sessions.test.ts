@@ -22,6 +22,7 @@ const database = {
       sql.includes('CREATE UNIQUE INDEX') || sql.includes('CREATE INDEX') || sql.includes('DELETE FROM sessions')) {
       return { rows: [], rowCount: 0 };
     }
+    if (sql.includes('security_events') || sql.includes('device_registrations')) return { rows: [], rowCount: 1 };
     if (sql.includes('INSERT INTO app_users')) {
       roles.set(String(values[0]), String(values[2]));
       return { rows: [], rowCount: 1 };

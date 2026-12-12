@@ -2,6 +2,7 @@ import pg from 'pg';
 import { getApps, initializeApp, cert } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { provisionManager, revokeManager } from './manager-provisioning.js';
+import { ensureSecurityEventSchema, recordSecurityEvent } from './security-events.js';
 
 const { Pool } = pg;
 const [action, uid] = process.argv.slice(2);
@@ -25,11 +26,13 @@ try {
     active BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`);
+  await ensureSecurityEventSchema(database);
+  const recordEvent = (event: Parameters<typeof recordSecurityEvent>[1]) => recordSecurityEvent(database, event);
   if (action === 'provision') {
-    const manager = await provisionManager(auth, database, uid);
+    const manager = await provisionManager(auth, database, uid, recordEvent);
     console.log(`Provisioned manager role for ${manager.email} (${manager.uid})`);
   } else {
-    const manager = await revokeManager(database, uid);
+    const manager = await revokeManager(database, uid, recordEvent);
     console.log(`Revoked manager role for ${manager.email} (${manager.uid})`);
   }
 } finally { await database.end(); }

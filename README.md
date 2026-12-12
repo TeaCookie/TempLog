@@ -33,6 +33,8 @@ Provisioning verifies the Firebase identity exists and is enabled, then creates/
 
 The API automatically creates the `app_users` authorization table. Recorder creation and disabling are manager-only. Newly created recorder accounts must complete email verification and SMS second-factor enrollment before they can authenticate. Do not configure or use `FIREBASE_ADMIN_UID`; it is no longer part of the authorization model.
 
+Manager devices register server-side with the day's SMS authentication time bound to the device (`POST /api/devices/register`); managers review active registrations separately from historical security events and can revoke a registration independently. Newly provisioned managers enroll SMS in-app from the sign-in screen. Each new registration emails the manager through the Resend transactional API (`RESEND_API_KEY`, `EMAIL_FROM`, `APP_BASE_URL`); delivery failures are recorded on the registration and in security activity instead of being swallowed. See [docs/device-registration-security-events.md](docs/device-registration-security-events.md) for the event taxonomy, retention, and the `recordSecurityEvent` API for other server code.
+
 ## Tests
 
 Run `npm ci`, `npm test`, `npm run build`, and `npm run test:e2e`. The browser suite requires Chromium and a PostgreSQL service.

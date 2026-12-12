@@ -47,6 +47,18 @@ test('provider provisioning rejects disabled or email-less Firebase identities',
   assert.equal(database.assignments.size, 0);
 });
 
+test('provisioning and revocation record significant manager security events when a recorder is supplied', async () => {
+  const database = fakeDatabase();
+  const recorded: Array<{ action: string; targetUid: string; outcome: string }> = [];
+  const recordEvent = async (event: { action: string; targetUid: string; outcome: string }) => { recorded.push(event); };
+  await provisionManager({ async getUser(uid) { return { uid, email: 'manager@example.test' }; } }, database, 'manager-1', recordEvent);
+  await revokeManager(database, 'manager-1', recordEvent);
+  assert.deepEqual(recorded, [
+    { actorUid: null, actorEmail: null, action: 'manager.onboarded', targetUid: 'manager-1', outcome: 'success' },
+    { actorUid: null, actorEmail: null, action: 'manager.removed', targetUid: 'manager-1', outcome: 'success' },
+  ]);
+});
+
 test('provider revocation deactivates only manager assignments and rejects missing assignments', async () => {
   const database = fakeDatabase();
   await provisionManager({ async getUser(uid) { return { uid, email: 'manager@example.test' }; } }, database, 'manager-1');

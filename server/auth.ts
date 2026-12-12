@@ -4,7 +4,17 @@ import { getAuth } from 'firebase-admin/auth';
 import { dailySmsSessionExpiresAt, isValidDailySmsSession, SESSION_LIFETIME_MS } from './session-policy.js';
 
 export type UserRole = 'manager' | 'recorder';
-export type AuthUser = { uid: string; email: string; role?: UserRole; sessionExpiresAt?: number };
+export type AuthUser = {
+  uid: string;
+  email: string;
+  role?: UserRole;
+  sessionExpiresAt?: number;
+  // Epoch seconds of the SMS second-factor authentication for this session.
+  // Firebase: decoded token `auth_time` (only set when the phone factor is the
+  // valid daily factor). Fake provider: the simulated sign-in time. Device
+  // registration (#71) binds this time to a registered device; #76 may reuse it.
+  smsAuthTime?: number;
+};
 export type AuthService = {
   readonly provider: 'fake' | 'firebase';
   signIn?(email: string, password: string): Promise<{ token: string; user: AuthUser }>;
@@ -32,7 +42,7 @@ export function createFakeAuthService(options: { accounts: FakeAccount[]; now?: 
       if (!account) throw new Error('Invalid email or password');
       const signedInAt = now();
       const expiresAt = Math.min(signedInAt + SESSION_LIFETIME_MS, dailySmsSessionExpiresAt(signedInAt / 1000));
-      const user: AuthUser = { uid: account.email.toLowerCase(), email: account.email, role: account.role, sessionExpiresAt: expiresAt };
+      const user: AuthUser = { uid: account.email.toLowerCase(), email: account.email, role: account.role, sessionExpiresAt: expiresAt, smsAuthTime: Math.floor(signedInAt / 1000) };
       const token = randomBytes(32).toString('base64url');
       sessions.set(token, { user, expiresAt });
       return { token, user };
@@ -87,7 +97,7 @@ export function createFirebaseAuthService(options: { projectId?: string; clientE
       try {
         const decoded = await adminAuth!.verifyIdToken(token);
         if (!decoded.email || !isValidDailySmsSession(decoded.auth_time, decoded.firebase?.sign_in_second_factor)) return null;
-        return { uid: decoded.uid, email: decoded.email, sessionExpiresAt: dailySmsSessionExpiresAt(decoded.auth_time) };
+        return { uid: decoded.uid, email: decoded.email, sessionExpiresAt: dailySmsSessionExpiresAt(decoded.auth_time), smsAuthTime: decoded.auth_time };
       } catch { return null; }
     },
   };
