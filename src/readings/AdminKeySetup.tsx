@@ -355,6 +355,7 @@ export function AdminKeySetup() {
   if (recoveryKeyToPrint) {
     return (
       <section className="admin-key recovery-print" aria-labelledby="recovery-key-title">
+        <p role="status">{status}</p>
         <h2 id="recovery-key-title">Your printed recovery key</h2>
         <p><strong>Print this now and store it somewhere physically secure.</strong> It is the only way to recover the admin private key if this device and its passphrase are lost.</p>
         <code className="recovery-key-value" aria-label="Recovery key">{recoveryKeyToPrint}</code>
