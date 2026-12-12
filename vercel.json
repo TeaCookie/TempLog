@@ -1,5 +1,12 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "vite",
-  "rewrites": [{ "source": "/api/(.*)", "destination": "/api" }]
+  "rewrites": [{ "source": "/api/(.*)", "destination": "/api" }],
+  "schedules": {
+    "session-finalize-sweep": {
+      "schedule": "*/15 * * * *",
+      "path": "/api/readings/sessions/sweep",
+      "requestMethod": "GET"
+    }
+  }
 }

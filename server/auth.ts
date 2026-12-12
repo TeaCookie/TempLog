@@ -34,6 +34,15 @@ export function createFakeAuthService(options: { accounts: FakeAccount[]; now?: 
       const expiresAt = Math.min(signedInAt + SESSION_LIFETIME_MS, dailySmsSessionExpiresAt(signedInAt / 1000));
       const user: AuthUser = { uid: account.email.toLowerCase(), email: account.email, role: account.role, sessionExpiresAt: expiresAt };
       const token = randomBytes(32).toString('base64url');
+      // Single active recorder sign-in (issue #76): a new recorder sign-in
+      // revokes every prior recorder token for the account, so verify() —
+      // checked on every recorder request — rejects the old device session.
+      // Managers are exempt and may hold several concurrent sessions.
+      if (account.role === 'recorder') {
+        for (const [existingToken, existing] of sessions) {
+          if (existing.user.uid === user.uid) sessions.delete(existingToken);
+        }
+      }
       sessions.set(token, { user, expiresAt });
       return { token, user };
     },
