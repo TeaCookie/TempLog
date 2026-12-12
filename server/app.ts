@@ -106,7 +106,10 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
   app.use('/api/readings', createReadingsRouter(database, requireManagerUser, requireAuthenticatedUser, async (actor, outcome) => {
     await recordEvent({ actorUid: actor.uid, actorEmail: actor.email, targetUid: actor.uid, action: 'envelope.fetch', outcome });
   }));
-  app.use('/api/sessions', createSessionsRouter(database, requireManagerUser, requireRole(auth, database, 'recorder'), () => clock.now()));
+  const sessionsRouter = createSessionsRouter(database, requireManagerUser, requireRole(auth, database, 'recorder'), () => clock.now());
+  app.use('/api/sessions', sessionsRouter);
+  // Frozen #76 contract mount used by the #67 client.
+  app.use('/api/readings/sessions', sessionsRouter);
   app.use('/api', createSecurityRouter(database, requireManagerUser, { mail: mailProvider, now }));
   app.post('/api/auth/login', async (request, response) => {
     if (!auth.signIn) { response.status(404).json({ error: 'Use Firebase Auth to sign in' }); return; }
