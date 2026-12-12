@@ -6,25 +6,82 @@ import type { RequestHandler } from 'express';
 const CIPHERTEXT_LENGTH = 87_403; // base64url for 64 KiB padded plaintext plus the 16-byte GCM tag
 const WRAPPED_KEY_LENGTH = 342; // base64url for a 2048-bit RSA-OAEP wrapped AES-256 key
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const SESSION_COLUMNS = 'id,device_id,hour_slot,recording_status,sync_status,snapshot_version,finalized_at,wrapped_key,iv,ciphertext,uploaded_at,updated_at';
+const SESSION_COLUMNS = 'id,device_id,hour_slot,recording_status,sync_status,snapshot_version,finalized_at,wrapped_key,iv,ciphertext,envelope_version,key_wraps,uploaded_at,updated_at';
 
-type SessionEnvelope = { version?: unknown; wrappedKey?: unknown; iv?: unknown; ciphertext?: unknown };
+/**
+ * Envelope storage (issue #69): v1 rows keep the single legacy wrap in
+ * `wrapped_key`; v2 rows store wraps opaquely in the `key_wraps` JSONB column as
+ * `[{managerIdentityId, keyId, wrappedKey}]` with `envelope_version = 2`. The
+ * server never inspects wrapped keys beyond structural validation.
+ */
+type SessionKeyWrap = { managerIdentityId: string; keyId: string; wrappedKey: string };
+type SessionEnvelope = {
+  version?: unknown; wrappedKey?: unknown; iv?: unknown; ciphertext?: unknown; wraps?: unknown;
+};
+type ValidEnvelope =
+  | { version: 1; wrappedKey: string; iv: string; ciphertext: string }
+  | { version: 2; iv: string; ciphertext: string; wraps: SessionKeyWrap[] };
 type RecordingStatus = 'draft' | 'finalized';
 type SyncStatus = 'pending' | 'complete';
 type SessionRow = {
   id: string; account_uid: string; device_id: string; hour_slot: Date | string;
   recording_status: RecordingStatus; sync_status: SyncStatus; snapshot_version: number;
   finalized_at: Date | string | null; wrapped_key: string | null; iv: string | null; ciphertext: string | null;
+  envelope_version?: number | null; key_wraps?: SessionKeyWrap[] | string | null;
   uploaded_at: Date | string; updated_at: Date | string;
 };
 
-function validEnvelope(value: SessionEnvelope | undefined): value is {
-  version: 1; wrappedKey: string; iv: string; ciphertext: string;
-} {
-  return value?.version === 1 &&
-    typeof value.wrappedKey === 'string' && value.wrappedKey.length === WRAPPED_KEY_LENGTH && /^[A-Za-z0-9_-]+$/.test(value.wrappedKey) &&
-    typeof value.iv === 'string' && value.iv.length === 16 && /^[A-Za-z0-9_-]+$/.test(value.iv) &&
+function validIvAndCiphertext(value: SessionEnvelope): boolean {
+  return typeof value.iv === 'string' && value.iv.length === 16 && /^[A-Za-z0-9_-]+$/.test(value.iv) &&
     typeof value.ciphertext === 'string' && value.ciphertext.length === CIPHERTEXT_LENGTH && /^[A-Za-z0-9_-]+$/.test(value.ciphertext);
+}
+
+function validEnvelope(value: SessionEnvelope | undefined): value is ValidEnvelope {
+  if (!value || !validIvAndCiphertext(value)) return false;
+  if (value.version === 1) {
+    return typeof value.wrappedKey === 'string' && value.wrappedKey.length === WRAPPED_KEY_LENGTH && /^[A-Za-z0-9_-]+$/.test(value.wrappedKey);
+  }
+  if (value.version !== 2 || !Array.isArray(value.wraps) || !value.wraps.length || value.wraps.length > 100) return false;
+  const identities = new Set<string>();
+  const keyIds = new Set<string>();
+  for (const wrap of value.wraps as Array<Partial<SessionKeyWrap>>) {
+    if (!wrap || typeof wrap !== 'object') return false;
+    if (typeof wrap.managerIdentityId !== 'string' || !wrap.managerIdentityId || wrap.managerIdentityId.length > 128) return false;
+    if (typeof wrap.keyId !== 'string' || !/^[A-Fa-f0-9]{64}$/.test(wrap.keyId)) return false;
+    if (typeof wrap.wrappedKey !== 'string' || wrap.wrappedKey.length !== WRAPPED_KEY_LENGTH || !/^[A-Za-z0-9_-]+$/.test(wrap.wrappedKey)) return false;
+    if (identities.has(wrap.managerIdentityId) || keyIds.has(wrap.keyId.toUpperCase())) return false;
+    identities.add(wrap.managerIdentityId);
+    keyIds.add(wrap.keyId.toUpperCase());
+  }
+  return true;
+}
+
+function normalizedWraps(envelope: ValidEnvelope): SessionKeyWrap[] | null {
+  if (envelope.version !== 2) return null;
+  return envelope.wraps.map(wrap => ({
+    managerIdentityId: wrap.managerIdentityId,
+    keyId: wrap.keyId.toUpperCase(),
+    wrappedKey: wrap.wrappedKey,
+  }));
+}
+
+function parseStoredWraps(row: SessionRow): SessionKeyWrap[] {
+  if (!row.key_wraps) return [];
+  const parsed = typeof row.key_wraps === 'string' ? JSON.parse(row.key_wraps) as SessionKeyWrap[] : row.key_wraps;
+  return Array.isArray(parsed) ? parsed : [];
+}
+
+function storedEnvelope(row: SessionRow, managerIdentityId?: string) {
+  const wraps = parseStoredWraps(row);
+  if (row.envelope_version === 2 || wraps.length > 0) {
+    return {
+      version: 2 as const,
+      iv: row.iv,
+      ciphertext: row.ciphertext,
+      wraps: managerIdentityId ? wraps.filter(wrap => wrap.managerIdentityId === managerIdentityId) : wraps,
+    };
+  }
+  return { version: 1 as const, wrappedKey: row.wrapped_key, iv: row.iv, ciphertext: row.ciphertext };
 }
 
 function validDeviceId(value: unknown): value is string {
@@ -98,6 +155,8 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
           END IF;
         END $$
       `);
+      await pool.query('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS envelope_version INTEGER NOT NULL DEFAULT 1');
+      await pool.query('ALTER TABLE sessions ADD COLUMN IF NOT EXISTS key_wraps JSONB');
       await pool.query('ALTER TABLE sessions ALTER COLUMN wrapped_key DROP NOT NULL');
       await pool.query('ALTER TABLE sessions ALTER COLUMN iv DROP NOT NULL');
       await pool.query('ALTER TABLE sessions ALTER COLUMN ciphertext DROP NOT NULL');
@@ -234,12 +293,13 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
         });
         return;
       }
+      const storedWraps = normalizedWraps(body.envelope);
       const result = await pool.query<SessionRow>(`
         UPDATE sessions SET wrapped_key = $3, iv = $4, ciphertext = $5, snapshot_version = $6,
-          sync_status = 'pending', updated_at = NOW()
+          sync_status = 'pending', envelope_version = $8, key_wraps = $9, updated_at = NOW()
         WHERE id = $1 AND account_uid = $2 AND device_id = $7 AND snapshot_version < $6 AND sync_status <> 'complete'
         RETURNING ${SESSION_COLUMNS}
-      `, [id, request.authUser!.uid, body.envelope.wrappedKey, body.envelope.iv, body.envelope.ciphertext, snapshotVersion, deviceId]);
+      `, [id, request.authUser!.uid, body.envelope.version === 1 ? body.envelope.wrappedKey : null, body.envelope.iv, body.envelope.ciphertext, snapshotVersion, deviceId, body.envelope.version, storedWraps ? JSON.stringify(storedWraps) : null]);
       if (!result.rowCount) {
         response.status(409).json({ error: 'This snapshot conflicts with the stored session', code: 'snapshot-version-conflict' });
         return;
@@ -266,14 +326,15 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
       if ('error' in loaded) { response.status(loaded.status).json({ error: loaded.error }); return; }
       const conflict = versionConflict(loaded.row, snapshotVersion, body.envelope.ciphertext);
       if (conflict) { response.status(409).json(conflict); return; }
+      const storedWraps = normalizedWraps(body.envelope);
       const result = await pool.query<SessionRow>(`
         UPDATE sessions SET wrapped_key = $3, iv = $4, ciphertext = $5, snapshot_version = $6,
           recording_status = 'finalized', finalization_reason = COALESCE(finalization_reason, 'finish'),
-          finalized_at = COALESCE(finalized_at, NOW()), sync_status = 'complete', updated_at = NOW()
+          finalized_at = COALESCE(finalized_at, NOW()), sync_status = 'complete', envelope_version = $8, key_wraps = $9, updated_at = NOW()
         WHERE id = $1 AND account_uid = $2 AND device_id = $7 AND sync_status <> 'complete'
           AND (snapshot_version < $6 OR (snapshot_version = $6 AND ciphertext = $5))
         RETURNING ${SESSION_COLUMNS}
-      `, [id, request.authUser!.uid, body.envelope.wrappedKey, body.envelope.iv, body.envelope.ciphertext, snapshotVersion, deviceId]);
+      `, [id, request.authUser!.uid, body.envelope.version === 1 ? body.envelope.wrappedKey : null, body.envelope.iv, body.envelope.ciphertext, snapshotVersion, deviceId, body.envelope.version, storedWraps ? JSON.stringify(storedWraps) : null]);
       if (!result.rowCount) {
         if (loaded.row.sync_status === 'complete') {
           response.set('Cache-Control', 'no-store').json({
@@ -292,17 +353,22 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     } catch { response.status(503).json({ error: 'Could not finalize the encrypted session' }); }
   });
 
-  router.get('/', requireManager, enforceRetention, async (_request, response) => {
+  router.get('/', requireManager, enforceRetention, async (request, response) => {
+    // With ?managerIdentityId=<id> the server returns only that manager's wrap
+    // for v2 rows (the unlocking manager's wrap); without it, all opaque wraps
+    // are returned. Version 1 rows always return their single legacy wrap.
+    const wrapFilter = typeof request.query.managerIdentityId === 'string' && request.query.managerIdentityId
+      ? request.query.managerIdentityId : undefined;
     try {
       const result = await pool.query<SessionRow>(`
-        SELECT id,account_uid,device_id,hour_slot,recording_status,sync_status,snapshot_version,finalized_at,wrapped_key,iv,ciphertext,uploaded_at,updated_at
+        SELECT id,account_uid,device_id,hour_slot,recording_status,sync_status,snapshot_version,finalized_at,wrapped_key,iv,ciphertext,envelope_version,key_wraps,uploaded_at,updated_at
         FROM sessions WHERE ciphertext IS NOT NULL ORDER BY hour_slot DESC, uploaded_at DESC, id DESC
       `);
       response.set('Cache-Control', 'no-store').json({
         sessions: result.rows.map(row => ({
           ...sessionJson(row),
           accountId: row.account_uid,
-          envelope: { version: 1, wrappedKey: row.wrapped_key, iv: row.iv, ciphertext: row.ciphertext },
+          envelope: storedEnvelope(row, wrapFilter),
         })),
       });
     } catch { response.status(503).json({ error: 'Could not load encrypted sessions' }); }

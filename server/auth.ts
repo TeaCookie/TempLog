@@ -4,7 +4,7 @@ import { getAuth } from 'firebase-admin/auth';
 import { dailySmsSessionExpiresAt, isValidDailySmsSession, SESSION_LIFETIME_MS } from './session-policy.js';
 
 export type UserRole = 'manager' | 'recorder';
-export type AuthUser = { uid: string; email: string; role?: UserRole; sessionExpiresAt?: number };
+export type AuthUser = { uid: string; email: string; role?: UserRole; isOwner?: boolean; sessionExpiresAt?: number };
 export type AuthService = {
   readonly provider: 'fake' | 'firebase';
   signIn?(email: string, password: string): Promise<{ token: string; user: AuthUser }>;

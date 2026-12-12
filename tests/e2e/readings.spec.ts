@@ -16,7 +16,7 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await page.getByLabel('Create a separate admin key passphrase').fill('separate-admin-passphrase-123');
     await page.getByLabel('Confirm passphrase').fill('separate-admin-passphrase-123');
     const saveAdminKey = page.waitForRequest(request =>
-      request.url().endsWith('/api/readings/admin-key') && request.method() === 'PUT');
+      request.url().endsWith('/api/readings/manager-identity') && request.method() === 'PUT');
     await page.getByRole('button', { name: 'Create admin key' }).click();
     const keyRequest = await saveAdminKey;
     const keyBody = keyRequest.postDataJSON() as Record<string, unknown>;
@@ -27,7 +27,7 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     recoveryKey = (await page.getByLabel('Recovery key', { exact: true }).textContent())?.trim() ?? '';
     expect(recoveryKey).toMatch(/^[A-Za-z0-9_-]{43}$/);
     const vault = await database.query<{ public_key_pem: string; encrypted_private_key: string }>(
-      'SELECT public_key_pem, encrypted_private_key FROM admin_key_vault WHERE id=1',
+      "SELECT public_key_pem, encrypted_private_key FROM manager_identities WHERE status = 'current'",
     );
     expect(vault.rowCount).toBe(1);
     expect(vault.rows[0].public_key_pem).toContain('BEGIN PUBLIC KEY');
@@ -41,17 +41,22 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     const publicKeyResponse = page.waitForResponse(response =>
       response.url().endsWith('/api/readings/public-key') && response.request().method() === 'GET');
     await page.getByRole('button', { name: 'Sign in' }).click();
-    const publicKeyPayload = await (await publicKeyResponse).json() as Record<string, unknown>;
-    expect(Object.keys(publicKeyPayload)).toEqual(['publicKeyPem']);
+    const publicKeyPayload = await (await publicKeyResponse).json() as {
+      managers: Array<{ managerIdentityId: string; publicKeyPem: string; keyId: string }>;
+    };
+    expect(Object.keys(publicKeyPayload)).toEqual(['managers']);
+    expect(publicKeyPayload.managers).toHaveLength(1);
+    expect(publicKeyPayload.managers[0].publicKeyPem).toContain('BEGIN PUBLIC KEY');
+    expect(publicKeyPayload.managers[0].keyId).toMatch(/^[A-F0-9]{64}$/);
     expect(JSON.stringify(publicKeyPayload)).not.toContain('PRIVATE KEY');
-    const fingerprint = await page.getByLabel('Downloaded admin public key fingerprint').textContent();
+    const fingerprint = await page.getByLabel(/Downloaded manager public key fingerprint/).textContent();
     expect(fingerprint).toBeTruthy();
-    await page.getByLabel('Fingerprint shown on manager dashboard').fill('0'.repeat(64));
-    await page.getByRole('button', { name: 'Verify fingerprint' }).click();
-    await expect(page.getByText('The fingerprints do not match. Check the value on the manager dashboard and try again.')).toBeVisible();
-    await page.getByLabel('Fingerprint shown on manager dashboard').fill(fingerprint!);
-    await page.getByRole('button', { name: 'Verify fingerprint' }).click();
-    await expect(page.getByText('Manager public key verified and saved on this device.')).toBeVisible();
+    await page.getByLabel('Fingerprints shown on manager dashboard (all managers)').fill('0'.repeat(64));
+    await page.getByRole('button', { name: 'Verify fingerprint set' }).click();
+    await expect(page.getByText('The entered fingerprints do not match the full manager set. Enter every fingerprint shown on the manager dashboard and try again.')).toBeVisible();
+    await page.getByLabel('Fingerprints shown on manager dashboard (all managers)').fill(fingerprint!);
+    await page.getByRole('button', { name: 'Verify fingerprint set' }).click();
+    await expect(page.getByText('The full manager fingerprint set verified and saved on this device.')).toBeVisible();
 
     await expect(page.getByRole('heading', { name: 'Record a session' })).toBeVisible();
     const creation = page.waitForResponse(response =>
@@ -205,7 +210,7 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     if (freshContext) await freshContext.close();
     if (sessionId) await database.query('DELETE FROM sessions WHERE id=$1', [sessionId]);
     await database.query("DELETE FROM sessions WHERE account_uid = 'recorder@example.test'");
-    await database.query('DELETE FROM admin_key_vault WHERE id=1');
+    await database.query('DELETE FROM manager_identities');
   }
 });
 

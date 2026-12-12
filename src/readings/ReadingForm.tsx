@@ -2,10 +2,15 @@ import React from 'react';
 import { getApiToken } from '../auth';
 import {
   ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY,
-  getPublicKeyFingerprint,
+  MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY,
+  extractFingerprints,
   normalizeFingerprint,
+  parsePinnedManagerKeys,
+  pinnedManagerKeysMatch,
+  serializePinnedManagerKeys,
+  type PinnedManagerKey,
 } from './admin-key-crypto';
-import { encryptSession, type EncryptedSession } from './session-crypto';
+import { encryptSession, getManagerKeyId, type EncryptedSession, type SessionKeyRecipient } from './session-crypto';
 import {
   createBrowserLocalSessionStore,
   type CellChange,
@@ -20,7 +25,9 @@ type FocusedCell = { row: number; field: ReadingField };
 
 const ROW_COUNT = 50;
 const FIELDS: ReadingField[] = ['temp', 'product'];
-let cachedAdminPublicKey: string | undefined;
+let cachedManagers: SessionKeyRecipient[] | undefined;
+
+type DownloadedManagerKey = { managerIdentityId: string; publicKeyPem: string; keyId: string };
 
 function changedCell(previous: RecordedCell | undefined, change: CellChange): RecordedCell {
   const history = [...(previous?.history ?? []), change];
@@ -93,8 +100,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
   const [skipProduct, setSkipProduct] = React.useState(false);
   const [status, setStatus] = React.useState('');
   const [saving, setSaving] = React.useState(false);
-  const [adminPublicKey, setAdminPublicKey] = React.useState('');
-  const [keyFingerprint, setKeyFingerprint] = React.useState('');
+  const [managerKeys, setManagerKeys] = React.useState<DownloadedManagerKey[]>([]);
   const [fingerprintEntry, setFingerprintEntry] = React.useState('');
   const [keyTrustStatus, setKeyTrustStatus] = React.useState<KeyTrustStatus>(
     requireKeyVerification ? 'loading' : 'trusted',
@@ -112,26 +118,42 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
           headers: { Authorization: `Bearer ${token}` },
           cache: 'no-store',
         });
-        const result = await response.json() as { publicKeyPem?: string; error?: string };
-        if (!response.ok || !result.publicKeyPem) {
-          throw new Error(result.error ?? 'The manager encryption key is not available.');
+        const result = await response.json() as {
+          managers?: Array<{ managerIdentityId?: unknown; publicKeyPem?: unknown; keyId?: unknown }>;
+          error?: string;
+        };
+        if (!response.ok || !Array.isArray(result.managers) || !result.managers.length) {
+          throw new Error(result.error ?? 'The manager encryption keys are not available.');
         }
-        const fingerprint = await getPublicKeyFingerprint(result.publicKeyPem);
+        const downloaded: DownloadedManagerKey[] = [];
+        for (const manager of result.managers) {
+          if (typeof manager.managerIdentityId !== 'string' || typeof manager.publicKeyPem !== 'string') {
+            throw new Error('The downloaded manager key list is invalid.');
+          }
+          const keyId = await getManagerKeyId(manager.publicKeyPem);
+          if (typeof manager.keyId === 'string' && normalizeFingerprint(manager.keyId) !== keyId) {
+            throw new Error('A downloaded manager key does not match its stated fingerprint. Stop and confirm the fingerprints with the managers before continuing.');
+          }
+          downloaded.push({ managerIdentityId: manager.managerIdentityId, publicKeyPem: manager.publicKeyPem, keyId });
+        }
+        if (!downloaded.length) throw new Error('The downloaded manager key list is empty.');
         if (!active) return;
-        setAdminPublicKey(result.publicKeyPem);
-        setKeyFingerprint(fingerprint);
-        const pinnedFingerprint = localStorage.getItem(ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY);
-        if (pinnedFingerprint) {
-          if (normalizeFingerprint(pinnedFingerprint) === normalizeFingerprint(fingerprint)) {
+        setManagerKeys(downloaded);
+        const pinned = parsePinnedManagerKeys(localStorage.getItem(MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY));
+        const legacyPinned = localStorage.getItem(ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY);
+        if (pinned.length) {
+          if (pinnedManagerKeysMatch(pinned, downloaded)) {
             setKeyTrustStatus('trusted');
-            setKeyTrustMessage('This device has already verified the manager public key.');
+            setKeyTrustMessage('This device has already verified the full manager fingerprint set.');
           } else {
             setKeyTrustStatus('changed');
-            setKeyTrustMessage('The downloaded key differs from the key previously trusted on this device. Stop and confirm the new fingerprint with the manager before continuing.');
+            setKeyTrustMessage('The downloaded manager fingerprint set differs from the set previously trusted on this device. Stop and confirm the new fingerprints with the managers before continuing.');
           }
         } else {
           setKeyTrustStatus('unverified');
-          setKeyTrustMessage('Compare this fingerprint with the one shown on the manager dashboard before trusting this device.');
+          setKeyTrustMessage(legacyPinned
+            ? 'This device verified a single manager key previously. Verify the full current fingerprint set before trusting this device.'
+            : 'Compare every fingerprint with the values shown on the manager dashboard before trusting this device.');
         }
       } catch (error) {
         if (!active) return;
@@ -144,19 +166,25 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
 
   function verifyAdminPublicKey(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const entered = normalizeFingerprint(fingerprintEntry);
-    if (entered.length !== 64 || entered !== normalizeFingerprint(keyFingerprint)) {
-      setKeyTrustMessage('The fingerprints do not match. Check the value on the manager dashboard and try again.');
+    const entered = extractFingerprints(fingerprintEntry);
+    const current: PinnedManagerKey[] = managerKeys.map(manager => ({
+      managerIdentityId: manager.managerIdentityId, keyId: manager.keyId,
+    }));
+    const enteredSetMatches = entered.length === current.length &&
+      current.every(manager => entered.includes(manager.keyId));
+    if (!enteredSetMatches) {
+      setKeyTrustMessage('The entered fingerprints do not match the full manager set. Enter every fingerprint shown on the manager dashboard and try again.');
       return;
     }
     try {
-      localStorage.setItem(ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY, entered);
+      localStorage.setItem(MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY, serializePinnedManagerKeys(current));
+      localStorage.removeItem(ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY);
       setKeyTrustStatus('trusted');
-      setKeyTrustMessage('Manager public key verified and saved on this device.');
+      setKeyTrustMessage('The full manager fingerprint set verified and saved on this device.');
       setFingerprintEntry('');
     } catch {
       setKeyTrustStatus('error');
-      setKeyTrustMessage('This browser could not save the verified fingerprint. Enable site storage before recording.');
+      setKeyTrustMessage('This browser could not save the verified fingerprints. Enable site storage before recording.');
     }
   }
 
@@ -248,13 +276,13 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
   }
 
   async function encryptStateEnvelope(state: LocalSessionState, token: string): Promise<EncryptedSession> {
-    const publicKey = await getUploadKey(token);
+    const recipients = await getUploadManagers(token);
     const rows = state.cells.map((row, index) => ({
       number: index + 1,
       temp: row.temp ?? { state: 'not-recorded', history: [] },
       product: row.product ?? { state: 'not-recorded', history: [] },
     }));
-    return encryptSession({ version: 1, hourSlot: state.hourSlot, rows }, publicKey);
+    return encryptSession({ version: 1, hourSlot: state.hourSlot, rows }, recipients);
   }
 
   async function ensurePendingEnvelope(state: LocalSessionState, token: string): Promise<LocalSessionState> {
@@ -478,16 +506,30 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
     setStatus('');
   }
 
-  async function getUploadKey(token: string): Promise<string> {
+  async function getUploadManagers(token: string): Promise<SessionKeyRecipient[]> {
     if (requireKeyVerification) {
-      if (keyTrustStatus !== 'trusted' || !adminPublicKey) throw new Error('Verify the manager public key fingerprint before recording.');
-      return adminPublicKey;
+      if (keyTrustStatus !== 'trusted' || !managerKeys.length) throw new Error('Verify the full manager fingerprint set before recording.');
+      return managerKeys.map(manager => ({ managerIdentityId: manager.managerIdentityId, publicKeyPem: manager.publicKeyPem, keyId: manager.keyId }));
     }
-    if (cachedAdminPublicKey) return cachedAdminPublicKey;
+    if (cachedManagers) return cachedManagers;
     const response = await fetch('/api/readings/public-key', { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' });
-    const result = await response.json() as { publicKeyPem?: string; error?: string };
-    if (!response.ok || !result.publicKeyPem) throw new Error(result.error ?? 'The manager encryption key is not available.');
-    cachedAdminPublicKey = result.publicKeyPem; return result.publicKeyPem;
+    const result = await response.json() as {
+      managers?: Array<{ managerIdentityId?: unknown; publicKeyPem?: unknown; keyId?: unknown }>;
+      error?: string;
+    };
+    if (!response.ok || !Array.isArray(result.managers) || !result.managers.length) {
+      throw new Error(result.error ?? 'The manager encryption keys are not available.');
+    }
+    cachedManagers = result.managers.flatMap(manager =>
+      typeof manager.managerIdentityId === 'string' && typeof manager.publicKeyPem === 'string'
+        ? [{
+            managerIdentityId: manager.managerIdentityId,
+            publicKeyPem: manager.publicKeyPem,
+            keyId: typeof manager.keyId === 'string' ? manager.keyId : undefined,
+          }]
+        : []);
+    if (!cachedManagers.length) throw new Error('The downloaded manager key list is invalid.');
+    return cachedManagers;
   }
 
   async function markProductEmpty() {
@@ -536,27 +578,35 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
       <h2 id="reading-title">{finishRequested ? 'Finish queued' : resumedAtLoad && localState ? 'Resume session' : 'Record a session'}</h2>
       {loaded && localStore && !finishRequested && requireKeyVerification && (
         <section className="key-verification" aria-label="Admin public key verification">
-          <h3>Verify manager encryption key</h3>
-          {keyFingerprint && (
+          <h3>Verify manager encryption keys</h3>
+          {managerKeys.length > 0 && (
             <>
-              <p>Compare this SHA-256 fingerprint with the value shown on the manager dashboard. Only continue when every character matches.</p>
-              <code aria-label="Downloaded admin public key fingerprint">{keyFingerprint}</code>
+              <p>Compare every SHA-256 fingerprint with the values shown on the manager dashboard. New sessions are encrypted for every manager listed here. Only continue when every character matches.</p>
+              <ul>
+                {managerKeys.map(manager => (
+                  <li key={manager.managerIdentityId}>
+                    <code aria-label={`Downloaded manager public key fingerprint for ${manager.managerIdentityId}`}>
+                      {manager.keyId.match(/.{1,4}/g)?.join(' ')}
+                    </code>
+                  </li>
+                ))}
+              </ul>
             </>
           )}
           {keyTrustStatus === 'changed' && <p role="alert">{keyTrustMessage}</p>}
           {keyTrustStatus === 'error' && <p role="alert">{keyTrustMessage}</p>}
           {keyTrustStatus === 'trusted' ? (
             <p role="status">{keyTrustMessage}</p>
-          ) : keyTrustStatus !== 'error' && keyFingerprint ? (
+          ) : keyTrustStatus !== 'error' && managerKeys.length > 0 ? (
             <form onSubmit={verifyAdminPublicKey}>
-              <label htmlFor="admin-public-key-fingerprint">Fingerprint shown on manager dashboard</label>
+              <label htmlFor="admin-public-key-fingerprint">Fingerprints shown on manager dashboard (all managers)</label>
               <input id="admin-public-key-fingerprint" autoComplete="off" spellCheck={false}
                 value={fingerprintEntry} onChange={(event) => setFingerprintEntry(event.target.value)} required />
-              <button type="submit">{keyTrustStatus === 'changed' ? 'Verify changed key' : 'Verify fingerprint'}</button>
+              <button type="submit">{keyTrustStatus === 'changed' ? 'Verify changed fingerprint set' : 'Verify fingerprint set'}</button>
               {keyTrustStatus === 'unverified' && keyTrustMessage && <p role="status">{keyTrustMessage}</p>}
             </form>
           ) : keyTrustStatus === 'loading' ? (
-            <p role="status">Loading manager public key…</p>
+            <p role="status">Loading manager public keys…</p>
           ) : null}
         </section>
       )}

@@ -25,10 +25,14 @@ function ensureRoleSchema(database: pg.Pool) {
         email TEXT NOT NULL,
         role TEXT NOT NULL CHECK (role IN ('manager', 'recorder')),
         active BOOLEAN NOT NULL DEFAULT TRUE,
+        is_owner BOOLEAN NOT NULL DEFAULT FALSE,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       )
-    `);
+    `).then(async () => {
+      await database.query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS is_owner BOOLEAN NOT NULL DEFAULT FALSE');
+      await database.query('CREATE UNIQUE INDEX IF NOT EXISTS app_users_single_owner_uidx ON app_users (is_owner) WHERE is_owner');
+    });
     try { await ready; next(); }
     catch { ready = undefined; response.status(503).json({ error: 'Authorization storage is unavailable' }); }
   };
@@ -43,12 +47,12 @@ export function requireUser(auth: AuthService, database: pg.Pool): RequestHandle
       const identity = await auth.verify(token);
       if (!identity) { response.status(401).json({ error: 'Your sign-in has expired or is invalid' }); return; }
       try {
-        const result = await database.query<{ role: UserRole }>(
-          'SELECT role FROM app_users WHERE firebase_uid = $1 AND active = TRUE', [identity.uid],
+        const result = await database.query<{ role: UserRole; is_owner?: boolean }>(
+          'SELECT role, is_owner FROM app_users WHERE firebase_uid = $1 AND active = TRUE', [identity.uid],
         );
         const role = result.rows[0]?.role;
         if (!role) { response.status(403).json({ error: 'This account has no active TempLog role' }); return; }
-        request.authUser = { ...identity, role };
+        request.authUser = { ...identity, role, isOwner: result.rows[0]?.is_owner === true };
         next();
       } catch { response.status(503).json({ error: 'Authorization storage is unavailable' }); }
     });

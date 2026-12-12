@@ -1,0 +1,228 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
+import { after, before, test } from 'node:test';
+import type { Server } from 'node:http';
+import type { Pool } from 'pg';
+import { createApp } from './app.js';
+import { createFakeAuthService } from './auth.js';
+import { computeKeyId } from './manager-identities.js';
+
+process.env.NODE_ENV = 'test';
+
+type FakeUser = { role: string; active: boolean; isOwner: boolean };
+const users = new Map<string, FakeUser>();
+const identities: Array<Record<string, unknown>> = [];
+const operations = new Map<string, Record<string, unknown>>();
+
+const database = {
+  async query(sql: string, values: unknown[] = []) {
+    if (sql.includes('CREATE TABLE') || sql.includes('ALTER TABLE') || sql.includes('CREATE INDEX') || sql.includes('CREATE UNIQUE INDEX')) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (sql.includes('FROM admin_key_vault')) return { rows: [], rowCount: 0 };
+    if (sql.includes('INSERT INTO security_events')) return { rows: [], rowCount: 1 };
+    if (sql.includes('SELECT is_owner FROM app_users')) {
+      const user = users.get(String(values[0]));
+      const valid = user?.active && user.role === 'manager';
+      return { rows: valid ? [{ is_owner: user.isOwner }] : [], rowCount: valid ? 1 : 0 };
+    }
+    if (sql.includes('INSERT INTO app_users')) {
+      const uid = String(values[0]);
+      const existing = users.get(uid);
+      users.set(uid, { role: String(values[2]), active: true, isOwner: existing?.isOwner ?? false });
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes('SELECT role') && sql.includes('FROM app_users')) {
+      const user = users.get(String(values[0]));
+      return user?.active
+        ? { rows: [{ role: user.role, is_owner: user.isOwner }], rowCount: 1 }
+        : { rows: [], rowCount: 0 };
+    }
+    if (sql.includes('INSERT INTO manager_identities')) {
+      const [id, firebase_uid, public_key_pem, key_id, is_owner, encrypted, salt, iv, kdf, rEnc, rSalt, rIv, rKdf] = values;
+      const row: Record<string, unknown> = {
+        id, firebase_uid, public_key_pem, key_id, is_owner, status: 'current',
+        encrypted_private_key: encrypted, salt, iv, kdf_iterations: kdf,
+        recovery_encrypted_private_key: rEnc, recovery_salt: rSalt, recovery_iv: rIv, recovery_kdf_iterations: rKdf,
+        created_at: new Date(), retired_at: null,
+      };
+      identities.push(row);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (sql.includes('FROM manager_identities WHERE firebase_uid')) {
+      const current = identities.filter(row => row.firebase_uid === values[0] && row.status === 'current');
+      const row = current[current.length - 1];
+      return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    }
+    if (sql.includes('FROM manager_identities WHERE id')) {
+      const row = identities.find(item => item.id === values[0]);
+      return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    }
+    if (sql.includes("FROM manager_identities WHERE status = 'current'")) {
+      const rows = identities.filter(row => row.status === 'current');
+      return { rows, rowCount: rows.length };
+    }
+    if (sql.includes('INSERT INTO rewrap_operations')) {
+      const [id, kind, initiated_by, targets, sessionIds, retire, hashes] = values;
+      const row: Record<string, unknown> = {
+        id, kind, state: 'prepared', initiated_by,
+        target_manager_identity_ids: JSON.parse(String(targets)),
+        session_ids: JSON.parse(String(sessionIds)),
+        retire_manager_identity_id: retire,
+        session_key_hashes: JSON.parse(String(hashes)),
+        created_at: new Date(), committed_at: null,
+      };
+      operations.set(String(id), row);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (sql.includes('FROM rewrap_operations WHERE id')) {
+      const row = operations.get(String(values[0]));
+      return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    }
+    throw new Error(`Unexpected test query: ${sql}`);
+  },
+  async connect() {
+    return {
+      async query(sql: string, values: unknown[] = []) {
+        if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') return { rows: [], rowCount: 0 };
+        return database.query(sql, values);
+      },
+      release() { /* no-op */ },
+    };
+  },
+};
+
+const auth = createFakeAuthService({ accounts: [
+  { email: 'owner@example.test', password: 'owner-password', role: 'manager' },
+  { email: 'second@example.test', password: 'second-password', role: 'manager' },
+] });
+const app = createApp(auth, database as unknown as Pool);
+let server: Server;
+let baseUrl: string;
+before(async () => {
+  server = app.listen(0);
+  await new Promise<void>(resolve => server.once('listening', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Test server did not bind to a TCP port');
+  baseUrl = `http://127.0.0.1:${address.port}`;
+});
+after(async () => { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); });
+
+async function login(email: string, password: string): Promise<string> {
+  const response = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }),
+  });
+  assert.equal(response.status, 200);
+  return (await response.json() as { token: string }).token;
+}
+
+function makeIdentityBody(character: string) {
+  const { publicKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  return {
+    publicKeyPem: publicKey,
+    encryptedPrivateKey: character.repeat(1600),
+    salt: character.repeat(22),
+    iv: character.repeat(16),
+    kdfIterations: 600_000,
+    recoveryEncryptedPrivateKey: character.toLowerCase().repeat(1600),
+    recoverySalt: character.toLowerCase().repeat(22),
+    recoveryIv: character.toLowerCase().repeat(16),
+    recoveryKdfIterations: 600_000,
+  };
+}
+
+const authed = (token: string) => ({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' });
+const SESSION_1 = '11111111-2222-4333-8444-555555555555';
+
+let ownerToken = '';
+let secondToken = '';
+let ownerIdentityId = '';
+let secondIdentityId = '';
+
+test('managers create their own identity records and public-key lists every current manager', async () => {
+  ownerToken = await login('owner@example.test', 'owner-password');
+  secondToken = await login('second@example.test', 'second-password');
+  // Provisioning flagged the first manager as the designated owner.
+  users.get('owner@example.test')!.isOwner = true;
+
+  const ownerBody = makeIdentityBody('A');
+  const ownerCreated = await fetch(`${baseUrl}/api/readings/manager-identity`, {
+    method: 'PUT', headers: authed(ownerToken), body: JSON.stringify(ownerBody),
+  });
+  assert.equal(ownerCreated.status, 201);
+  const ownerJson = await ownerCreated.json() as { identity: { managerIdentityId: string; keyId: string; isOwner: boolean } };
+  ownerIdentityId = ownerJson.identity.managerIdentityId;
+  assert.equal(ownerJson.identity.isOwner, true);
+  assert.equal(ownerJson.identity.keyId, computeKeyId(ownerBody.publicKeyPem));
+
+  const secondBody = makeIdentityBody('B');
+  const secondCreated = await fetch(`${baseUrl}/api/readings/manager-identity`, {
+    method: 'PUT', headers: authed(secondToken), body: JSON.stringify(secondBody),
+  });
+  assert.equal(secondCreated.status, 201);
+  const secondJson = await secondCreated.json() as { identity: { managerIdentityId: string; keyId: string; isOwner: boolean } };
+  secondIdentityId = secondJson.identity.managerIdentityId;
+  assert.equal(secondJson.identity.isOwner, false);
+
+  // A second identity for the same manager is rejected.
+  const duplicate = await fetch(`${baseUrl}/api/readings/manager-identity`, {
+    method: 'PUT', headers: authed(ownerToken), body: JSON.stringify(makeIdentityBody('C')),
+  });
+  assert.equal(duplicate.status, 409);
+
+  // Own identity fetch returns only the caller's record.
+  const own = await fetch(`${baseUrl}/api/readings/manager-identity`, { headers: authed(secondToken) });
+  assert.equal(own.status, 200);
+  assert.equal(((await own.json()) as { identity: { managerIdentityId: string } }).identity.managerIdentityId, secondIdentityId);
+
+  // Public-key endpoint returns all current managers with fingerprints and no envelopes.
+  const publicKeys = await fetch(`${baseUrl}/api/readings/public-key`, { headers: authed(secondToken) });
+  assert.equal(publicKeys.status, 200);
+  const publicJson = await publicKeys.json() as {
+    managers: Array<{ managerIdentityId: string; publicKeyPem: string; keyId: string; isOwner: boolean }>;
+  };
+  assert.equal(publicJson.managers.length, 2);
+  assert.deepEqual(
+    publicJson.managers.map(manager => manager.keyId).sort(),
+    [computeKeyId(ownerBody.publicKeyPem), computeKeyId(secondBody.publicKeyPem)].sort(),
+  );
+  assert.equal(JSON.stringify(publicJson).includes('encryptedPrivateKey'), false);
+});
+
+test('only the designated owner can initiate a rewrap operation over HTTP', async () => {
+  const body = JSON.stringify({
+    kind: 'onboarding',
+    targetManagerIdentityIds: [ownerIdentityId, secondIdentityId],
+    sessionIds: [SESSION_1],
+  });
+  const rejected = await fetch(`${baseUrl}/api/readings/rewrap/operations`, {
+    method: 'POST', headers: authed(secondToken), body,
+  });
+  assert.equal(rejected.status, 403);
+  assert.match(((await rejected.json()) as { error: string }).error, /designated owner/);
+
+  const created = await fetch(`${baseUrl}/api/readings/rewrap/operations`, {
+    method: 'POST', headers: authed(ownerToken), body,
+  });
+  assert.equal(created.status, 201);
+  const operation = ((await created.json()) as { operation: { id: string; state: string; missingWraps: number } }).operation;
+  assert.equal(operation.state, 'prepared');
+  assert.equal(operation.missingWraps, 2);
+
+  // A non-initiator cannot upload wraps to the owner's operation.
+  const upload = await fetch(`${baseUrl}/api/readings/rewrap/operations/${operation.id}/wraps`, {
+    method: 'PUT', headers: authed(secondToken),
+    body: JSON.stringify({ wraps: [{ sessionId: SESSION_1, managerIdentityId: secondIdentityId, keyId: 'A'.repeat(64), wrappedKey: 'W'.repeat(342) }] }),
+  });
+  assert.equal(upload.status, 403);
+
+  // Commit before verification is rejected.
+  const commit = await fetch(`${baseUrl}/api/readings/rewrap/operations/${operation.id}/commit`, {
+    method: 'POST', headers: authed(ownerToken),
+  });
+  assert.equal(commit.status, 409);
+});

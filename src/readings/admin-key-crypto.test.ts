@@ -1,7 +1,16 @@
 import { createHash, createPublicKey, generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { getPublicKeyFingerprint, normalizeFingerprint, verifyAdminKeyPair } from './admin-key-crypto';
+import {
+  extractFingerprints,
+  getPublicKeyFingerprint,
+  getPublicKeyKeyId,
+  normalizeFingerprint,
+  parsePinnedManagerKeys,
+  pinnedManagerKeysMatch,
+  serializePinnedManagerKeys,
+  verifyAdminKeyPair,
+} from './admin-key-crypto';
 
 test('public key fingerprint matches the SHA-256 digest of its DER public key', async () => {
   const { publicKey } = generateKeyPairSync('rsa', {
@@ -16,6 +25,35 @@ test('public key fingerprint matches the SHA-256 digest of its DER public key', 
 
 test('fingerprint normalization ignores grouping and letter case', () => {
   assert.equal(normalizeFingerprint('a1b2 C3d4: 00ff'), 'A1B2C3D400FF');
+});
+
+test('compact key ID matches the normalized fingerprint', async () => {
+  const { publicKey } = generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const keyId = await getPublicKeyKeyId(publicKey);
+  assert.equal(keyId, normalizeFingerprint(await getPublicKeyFingerprint(publicKey)));
+  assert.match(keyId, /^[A-F0-9]{64}$/);
+});
+
+test('pinned manager set round-trips and detects added or removed managers', () => {
+  const owner = { managerIdentityId: 'manager-owner', keyId: 'A'.repeat(64) };
+  const second = { managerIdentityId: 'manager-second', keyId: 'B'.repeat(64) };
+  const serialized = serializePinnedManagerKeys([second, owner]);
+  const pinned = parsePinnedManagerKeys(serialized);
+  assert.equal(pinnedManagerKeysMatch(pinned, [owner, second]), true);
+  assert.equal(pinnedManagerKeysMatch(pinned, [owner]), false);
+  assert.equal(pinnedManagerKeysMatch(pinned, [owner, { managerIdentityId: 'manager-second', keyId: 'C'.repeat(64) }]), false);
+  assert.deepEqual(parsePinnedManagerKeys('not json'), []);
+  assert.deepEqual(parsePinnedManagerKeys(null), []);
+});
+
+test('fingerprint extraction finds grouped and compact fingerprints in entered text', () => {
+  const grouped = 'A'.repeat(64).match(/.{1,4}/g)!.join(' ');
+  assert.deepEqual(extractFingerprints(`${grouped} and ${'b'.repeat(64)}`), ['A'.repeat(64), 'B'.repeat(64)]);
+  assert.deepEqual(extractFingerprints('no fingerprints here'), []);
 });
 
 
