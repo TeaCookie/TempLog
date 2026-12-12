@@ -136,8 +136,11 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     expect((await resync).ok()).toBe(true);
 
     // Voice entry (#19): typed word sequences in place of the mic, via the
-    // dev-only window.__templogVoiceTest seam. Skip product is still on and
-    // the negative toggle is still on from the manual steps above.
+    // dev-only window.__templogVoiceTest seam. The manual correction steps
+    // above toggled skip-product back off, so turn it on for the voice
+    // assertions below (negative toggle is on by default throughout).
+    const skipToggle = page.getByRole('button', { name: /^Skip product:/ });
+    if ((await skipToggle.textContent())?.includes('Off')) await skipToggle.click();
     await page.getByRole('button', { name: 'Row 2 temperature: not recorded' }).click();
     await page.evaluate(async () => {
       const seam = (window as unknown as {
@@ -260,7 +263,9 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await expect(freshPage.getByRole('heading', { name: 'Admin sessions' })).toBeVisible();
     await expect(freshPage.getByText(/Row 1.*Temp: -14.4 °C.*Product: Empty/)).toBeVisible();
     await expect(freshPage.getByText('Temp history: 3 changes')).toBeVisible();
-    await expect(freshPage.getByText('Product history: 1 changes')).toBeVisible();
+    // Voice entries also marked Rows 2-3 products empty (1 change each), so
+    // this text appears once per product cell with history.
+    await expect(freshPage.getByText('Product history: 1 changes').first()).toBeVisible();
   } finally {
     if (freshContext) await freshContext.close();
     if (sessionId) await database.query('DELETE FROM sessions WHERE id=$1', [sessionId]);
