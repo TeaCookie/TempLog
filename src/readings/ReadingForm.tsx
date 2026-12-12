@@ -362,7 +362,6 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
     const state = localStateRef.current;
     if (!store || !state || saving || state.finishRequested || !cellsHaveEntries(state.cells)) return;
     const next = { ...state, finishRequested: true };
-    applyLocalState(next);
     setSaving(true);
     setStatus('');
     try {
@@ -372,6 +371,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
       setSaving(false);
       return;
     }
+    applyLocalState(next);
     clearSyncTimer();
     await syncLatest();
     setSaving(false);
@@ -436,14 +436,14 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
     const next: LocalSessionState = {
       ...state, cells: nextCells, snapshotVersion: state.snapshotVersion + 1, pendingEnvelope: null,
     };
-    applyLocalState(next);
-    setValue('');
     try {
       await enqueue(() => store.save(deviceId, next));
     } catch {
       setStatus('This browser could not save this reading on this phone.');
       return false;
     }
+    applyLocalState(next);
+    setValue('');
     scheduleSync();
     return true;
   }
