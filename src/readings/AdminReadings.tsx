@@ -6,7 +6,8 @@ type CellChange = { state: 'value'; value: number; recordedAt: string } | { stat
 type SessionCell = { state: 'not-recorded' | 'value' | 'empty'; value?: number; history: CellChange[] };
 type SessionPayload = { version: 1; hourSlot: string; rows: Array<{ number: number; temp: SessionCell; product: SessionCell }> };
 type EncryptedSessionRecord = {
-  id: string; accountId: string; deviceId: string; hourSlot: string; status: 'draft' | 'final';
+  id: string; accountId: string; deviceId: string; hourSlot: string;
+  recordingStatus: 'draft' | 'finalized'; syncStatus: 'pending' | 'complete'; snapshotVersion: number;
   envelope: EncryptedSession; uploadedAt: string; updatedAt: string;
 };
 
@@ -56,7 +57,7 @@ export function AdminReadings({ privateKeyPem }: { privateKeyPem: string }) {
       <p role="status">{status}</p>
       {sessions.map(({ record, payload }) => (
         <section key={record.id} aria-label={'Session ' + record.hourSlot}>
-          <h3>{new Date(record.hourSlot).toLocaleString()} · {record.status}</h3>
+          <h3>{new Date(record.hourSlot).toLocaleString()} · {record.recordingStatus} · sync {record.syncStatus}</h3>
           <p>{payload.rows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded').length} rows with entries</p>
           <ol>
             {payload.rows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded').map(row => (
