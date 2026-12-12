@@ -129,9 +129,9 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await page.reload();
     await expect(page.getByRole('heading', { name: 'Resume session' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Row 1 temperature: -14.4 degrees' })).toBeVisible();
-    await page.unroute('**/api/sessions/**');
     const resync = page.waitForResponse(response =>
       response.url().includes('/api/sessions/') && response.request().method() === 'PUT', { timeout: 15_000 });
+    await page.unroute('**/api/sessions/**');
     await page.evaluate(() => window.dispatchEvent(new Event('online')));
     expect((await resync).ok()).toBe(true);
 
@@ -141,9 +141,9 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await page.reload();
     await expect(page.getByRole('heading', { name: 'Finish queued' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Retry upload' })).toBeVisible();
-    await page.unroute('**/api/sessions/**');
     const finishRequest = page.waitForResponse(response =>
       response.url().includes('/api/sessions/') && response.request().method() === 'POST' && response.url().includes('/finalize'), { timeout: 15_000 });
+    await page.unroute('**/api/sessions/**');
     await page.getByRole('button', { name: 'Retry upload' }).click();
     const finishResponse = await finishRequest;
     expect(finishResponse.ok()).toBe(true);
