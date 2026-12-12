@@ -12,6 +12,13 @@ import {
   verifyAdminKeyPair,
   type KeyEnvelope,
 } from './admin-key-crypto';
+import {
+  BiometricUnlockError,
+  createBiometricUnlock,
+  createBrowserBiometricDeviceStorage,
+  createWebAuthnAuthenticator,
+  type BiometricDeviceState,
+} from './biometric-unlock';
 
 function AdminPublicKeyFingerprint({ publicKeyPem }: { publicKeyPem: string }) {
   const [fingerprint, setFingerprint] = React.useState('');
@@ -71,6 +78,25 @@ export function AdminKeySetup() {
   const [busy, setBusy] = React.useState(false);
   const [checkingKey, setCheckingKey] = React.useState(true);
   const [keyLoadFailed, setKeyLoadFailed] = React.useState(false);
+  const [biometricState, setBiometricState] = React.useState<BiometricDeviceState | null>(null);
+
+  // Per-device biometric unlock (#11). The browser authenticator/storage are
+  // created once; enrollment lives only in this browser profile on this device.
+  const biometricUnlock = React.useMemo(
+    () => createBiometricUnlock({
+      authenticator: createWebAuthnAuthenticator(),
+      storage: createBrowserBiometricDeviceStorage(),
+    }),
+    [],
+  );
+
+  React.useEffect(() => {
+    let active = true;
+    void biometricUnlock.getState()
+      .then((state) => { if (active) setBiometricState(state); })
+      .catch(() => { if (active) setBiometricState({ kind: 'unsupported' }); });
+    return () => { active = false; };
+  }, [biometricUnlock]);
 
   React.useEffect(() => {
     let active = true;
@@ -139,6 +165,24 @@ export function AdminKeySetup() {
     } finally { setBusy(false); }
   }
 
+  // Seam for #69/#74: passphrase and biometric proofs both release the same
+  // private-key PEM into this one function. Pair verification and the
+  // unlocked-key lifecycle (lockKey here, timeout under #74) are identical
+  // for both proofs, and neither proof bypasses this check.
+  async function acceptUnlockedPrivateKey(unlocked: string) {
+    if (!storedKey) return;
+    await verifyAdminKeyPair(storedKey.publicKeyPem, unlocked);
+    setPrivateKeyPem(unlocked);
+    setPassphrase('');
+    setStatus('Admin key unlocked on this device.');
+  }
+
+  function unlockFailureMessage(error: unknown): string {
+    if (error instanceof Error && error.message.includes('does not match')) return error.message;
+    if (error instanceof BiometricUnlockError) return error.message;
+    return 'Could not unlock the admin key. Check your passphrase and try again.';
+  }
+
   async function unlockKey(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!storedKey) return;
@@ -146,14 +190,56 @@ export function AdminKeySetup() {
     setStatus('Unlocking admin key…');
     try {
       const unlocked = await unlockWithPassphrase(storedKey, passphrase);
-      await verifyAdminKeyPair(storedKey.publicKeyPem, unlocked);
-      setPrivateKeyPem(unlocked);
-      setPassphrase('');
-      setStatus('Admin key unlocked on this device.');
+      await acceptUnlockedPrivateKey(unlocked);
     } catch (error) {
+      setStatus(unlockFailureMessage(error));
+    } finally { setBusy(false); }
+  }
+
+  async function unlockWithBiometrics() {
+    if (!storedKey) return;
+    setBusy(true);
+    setStatus('Waiting for Face ID or fingerprint…');
+    try {
+      const unlocked = await biometricUnlock.unlock();
+      await acceptUnlockedPrivateKey(unlocked);
+    } catch (error) {
+      // The passphrase form stays available below as the fallback.
       setStatus(error instanceof Error && error.message.includes('does not match')
         ? error.message
-        : 'Could not unlock the admin key. Check your passphrase and try again.');
+        : error instanceof BiometricUnlockError
+          ? error.message
+          : 'Biometric unlock did not complete. You can unlock with your passphrase.');
+    } finally { setBusy(false); }
+  }
+
+  async function enableBiometricUnlock() {
+    if (!privateKeyPem) return;
+    setBusy(true);
+    setStatus('Waiting for Face ID or fingerprint to enable biometric unlock on this device…');
+    try {
+      // Enrollment uses the already-unlocked private key, so it can only be
+      // enabled by someone who just proved the passphrase on this device.
+      const publicKeyFingerprint = storedKey ? await getPublicKeyFingerprint(storedKey.publicKeyPem) : null;
+      await biometricUnlock.enroll(privateKeyPem, { publicKeyFingerprint });
+      setBiometricState(await biometricUnlock.getState());
+      setStatus('Biometric unlock is on for this device. Your passphrase still works as a fallback.');
+    } catch (error) {
+      setStatus(error instanceof BiometricUnlockError
+        ? error.message
+        : 'Biometric unlock could not be enabled on this device. Your passphrase still works as a fallback.');
+    } finally { setBusy(false); }
+  }
+
+  async function disableBiometricUnlock() {
+    setBusy(true);
+    setStatus('Turning off biometric unlock on this device…');
+    try {
+      await biometricUnlock.disableOnThisDevice();
+      setBiometricState(await biometricUnlock.getState());
+      setStatus('Biometric unlock is off on this device. Unlock with your passphrase.');
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Biometric unlock could not be turned off on this device.');
     } finally { setBusy(false); }
   }
 
@@ -257,6 +343,27 @@ export function AdminKeySetup() {
         <button type="button" disabled={busy} onClick={() => void createOrReplaceRecoveryKey()}>
           {storedKey?.recoveryEncryptedPrivateKey ? 'Generate replacement recovery key' : 'Generate printed recovery key'}
         </button>
+        <div className="biometric-unlock">
+          {biometricState?.kind === 'enrolled' ? (
+            <>
+              <p>Face ID or fingerprint unlock is on for this device. Your passphrase still works as a fallback.</p>
+              <button type="button" disabled={busy} onClick={() => void disableBiometricUnlock()}>
+                Turn off biometric unlock on this device
+              </button>
+            </>
+          ) : biometricState?.kind === 'supported-not-enrolled' ? (
+            <>
+              <p>Optionally unlock with Face ID or fingerprint on this device next time. Your passphrase remains the fallback.</p>
+              <button type="button" disabled={busy} onClick={() => void enableBiometricUnlock()}>
+                Enable Face ID or fingerprint unlock on this device
+              </button>
+            </>
+          ) : biometricState?.kind === 'unsupported' ? (
+            <p>Face ID or fingerprint unlock is not available on this device or browser. You can keep unlocking with your passphrase.</p>
+          ) : (
+            <p>Checking biometric unlock support on this device…</p>
+          )}
+        </div>
         <AdminReadings privateKeyPem={privateKeyPem} />
       </section>
     );
@@ -276,6 +383,14 @@ export function AdminKeySetup() {
                   value={passphrase} onChange={(event) => setPassphrase(event.target.value)} required />
                 <button type="submit" disabled={busy}>{busy ? 'Unlocking…' : 'Unlock admin key'}</button>
               </form>
+              {biometricState?.kind === 'enrolled' && (
+                <button type="button" disabled={busy} onClick={() => void unlockWithBiometrics()}>
+                  Unlock with Face ID or fingerprint
+                </button>
+              )}
+              {biometricState?.kind === 'unsupported' && (
+                <p>Face ID or fingerprint unlock is not available on this device or browser. You can keep unlocking with your passphrase.</p>
+              )}
               {storedKey.recoveryEncryptedPrivateKey && (
                 <button type="button" disabled={busy} onClick={() => { setShowRecovery(true); setStatus('Enter your printed recovery key and choose a new passphrase.'); }}>
                   Recover on this device

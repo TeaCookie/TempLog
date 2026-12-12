@@ -451,6 +451,35 @@ output {
 }
 
 
+.biometric-unlock {
+  display: grid;
+  gap: 0.65rem;
+  padding: 1rem;
+  background: #f7f8fa;
+  border: 1px solid #cbd5df;
+  border-radius: 0.45rem;
+}
+
+.biometric-unlock p {
+  margin: 0;
+  color: #536178;
+  line-height: 1.45;
+}
+
+.biometric-unlock button {
+  min-height: 2.75rem;
+  padding: 0.65rem 0.8rem;
+  color: #fff;
+  background: #153d4b;
+  border: 0;
+  border-radius: 0.35rem;
+  font: inherit;
+}
+
+.biometric-unlock button:disabled {
+  opacity: 0.55;
+}
+
 .key-fingerprint,
 .key-verification {
   display: grid;
