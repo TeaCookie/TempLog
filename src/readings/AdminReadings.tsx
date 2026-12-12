@@ -1,14 +1,22 @@
 import React from 'react';
 import { getApiToken } from '../auth';
 import { decryptSession, type EncryptedSession } from './session-crypto';
+import {
+  cellKey,
+  isVoided,
+  summarizeSession,
+  voidKeySet,
+  type ReadingField,
+  type SessionPayload,
+  type VoidAnnotation,
+  type VoidAuditEntry,
+} from './voiding';
 
-type CellChange = { state: 'value'; value: number; recordedAt: string } | { state: 'empty'; recordedAt: string };
-type SessionCell = { state: 'not-recorded' | 'value' | 'empty'; value?: number; history: CellChange[] };
-type SessionPayload = { version: 1; hourSlot: string; rows: Array<{ number: number; temp: SessionCell; product: SessionCell }> };
 type EncryptedSessionRecord = {
   id: string; accountId: string; deviceId: string; hourSlot: string;
   recordingStatus: 'draft' | 'finalized'; syncStatus: 'pending' | 'complete'; snapshotVersion: number;
   envelope: EncryptedSession; uploadedAt: string; updatedAt: string;
+  voids?: VoidAnnotation[];
 };
 
 function isSessionPayload(value: unknown): value is SessionPayload {
@@ -20,13 +28,20 @@ function isSessionPayload(value: unknown): value is SessionPayload {
       Array.isArray(row.temp.history) && Array.isArray(row.product.history));
 }
 
+function formatAverage(average: number | null): string {
+  return average === null ? 'no counted readings' : average.toFixed(1) + ' °C';
+}
+
 export function AdminReadings({ privateKeyPem }: { privateKeyPem: string }) {
   const [sessions, setSessions] = React.useState<Array<{ record: EncryptedSessionRecord; payload: SessionPayload }>>([]);
+  const [voidsBySession, setVoidsBySession] = React.useState<Record<string, VoidAnnotation[]>>({});
+  const [auditByCell, setAuditByCell] = React.useState<Record<string, VoidAuditEntry[]>>({});
+  const [busyCell, setBusyCell] = React.useState('');
   const [status, setStatus] = React.useState('');
   const [loading, setLoading] = React.useState(false);
 
   async function loadSessions() {
-    setLoading(true); setStatus(''); setSessions([]);
+    setLoading(true); setStatus(''); setSessions([]); setVoidsBySession({}); setAuditByCell({});
     try {
       const token = await getApiToken();
       if (!token) throw new Error('Your sign-in has expired.');
@@ -41,6 +56,18 @@ export function AdminReadings({ privateKeyPem }: { privateKeyPem: string }) {
       }));
       const valid = decrypted.filter((item): item is { record: EncryptedSessionRecord; payload: SessionPayload } => item !== null);
       setSessions(valid);
+      // Join current void annotations at presentation time. The list payload
+      // carries them; fall back to the per-session endpoint for older servers.
+      const initialVoids: Record<string, VoidAnnotation[]> = {};
+      await Promise.all(valid.map(async ({ record }) => {
+        if (Array.isArray(record.voids)) { initialVoids[record.id] = record.voids; return; }
+        try {
+          const voidsResponse = await fetch(`/api/sessions/${record.id}/cells/voids`, { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' });
+          const voidsResult = await voidsResponse.json() as { voids?: VoidAnnotation[] };
+          initialVoids[record.id] = voidsResponse.ok && Array.isArray(voidsResult.voids) ? voidsResult.voids : [];
+        } catch { initialVoids[record.id] = []; }
+      }));
+      setVoidsBySession(initialVoids);
       const failed = result.sessions.length - valid.length;
       setStatus(result.sessions.length === 0 ? 'No sessions stored yet.' :
         failed === 0 ? valid.length + ' encrypted session' + (valid.length === 1 ? '' : 's') + ' decrypted.' :
@@ -49,32 +76,119 @@ export function AdminReadings({ privateKeyPem }: { privateKeyPem: string }) {
     finally { setLoading(false); }
   }
 
+  async function setCellVoid(sessionId: string, row: number, field: ReadingField, voided: boolean) {
+    const key = `${sessionId}:${cellKey(row, field)}`;
+    setBusyCell(key); setStatus('');
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Your sign-in has expired.');
+      const response = await fetch(`/api/sessions/${sessionId}/cells/${row}/${field}/void`, {
+        method: 'PUT',
+        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ voided }),
+        cache: 'no-store',
+      });
+      const result = await response.json() as { error?: string; changedByEmail?: string; changedAt?: string };
+      if (!response.ok) throw new Error(result.error ?? 'Could not update the void state.');
+      setVoidsBySession(previous => {
+        const current = (previous[sessionId] ?? []).filter(item => !(item.row === row && item.field === field));
+        if (voided) current.push({ row, field, voided: true, updatedByEmail: result.changedByEmail ?? null, updatedAt: result.changedAt ?? null });
+        return { ...previous, [sessionId]: current };
+      });
+      setStatus(voided ? `Row ${row} ${field} voided. It is now excluded from summaries.` : `Row ${row} ${field} restored. It counts in summaries again.`);
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not update the void state.'); }
+    finally { setBusyCell(''); }
+  }
+
+  async function loadAuditHistory(sessionId: string, row: number, field: ReadingField) {
+    const key = `${sessionId}:${cellKey(row, field)}`;
+    setBusyCell(key);
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Your sign-in has expired.');
+      const response = await fetch(`/api/sessions/${sessionId}/cells/${row}/${field}/void/history`, { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' });
+      const result = await response.json() as { history?: VoidAuditEntry[]; error?: string };
+      if (!response.ok || !Array.isArray(result.history)) throw new Error(result.error ?? 'Could not load the audit history.');
+      setAuditByCell(previous => ({ ...previous, [key]: result.history ?? [] }));
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not load the audit history.'); }
+    finally { setBusyCell(''); }
+  }
+
+  function cellLabel(state: string, value: number | undefined, voided: boolean): string {
+    const label = state === 'value' ? value + ' °C' : state === 'empty' ? 'Empty' : 'Not recorded';
+    return voided ? label + ' (void, excluded)' : label;
+  }
+
   return (
     <section className="admin-readings" aria-labelledby="admin-readings-title">
       <h2 id="admin-readings-title">Admin sessions</h2>
-      <p>Complete hourly sessions are fetched as encrypted blobs and decrypted in this browser using your unlocked admin key. The server cannot inspect rows, cell states, values, or reading history.</p>
+      <p>Complete hourly sessions are fetched as encrypted blobs and decrypted in this browser using your unlocked admin key. The server cannot inspect values or reading history. Void annotations (row and field only, no values) are the one exception: they are stored unencrypted server-side so every manager shares the same void state after finalization.</p>
       <button type="button" disabled={loading} onClick={() => void loadSessions()}>{loading ? 'Loading...' : 'Load sessions'}</button>
       <p role="status">{status}</p>
-      {sessions.map(({ record, payload }) => (
-        <section key={record.id} aria-label={'Session ' + record.hourSlot}>
-          <h3>{new Date(record.hourSlot).toLocaleString()} · {record.recordingStatus} · sync {record.syncStatus}</h3>
-          <p>{payload.rows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded').length} rows with entries</p>
-          <ol>
-            {payload.rows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded').map(row => (
-              <li key={row.number}>
-                Row {row.number}
-                {' · Temp: '}{row.temp.state === 'value' ? row.temp.value + ' °C' : row.temp.state === 'empty' ? 'Empty' : 'Not recorded'}
-                {' · Product: '}{row.product.state === 'value' ? row.product.value + ' °C' : row.product.state === 'empty' ? 'Empty' : 'Not recorded'}
-                <ul>
-                  {[['Temp', row.temp], ['Product', row.product]].map(([field, cell]) => (
-                    <li key={String(field)}>{String(field)} history: {(cell as SessionCell).history.length} changes</li>
-                  ))}
-                </ul>
-              </li>
-            ))}
-          </ol>
-        </section>
-      ))}
+      {sessions.map(({ record, payload }) => {
+        const voids = voidKeySet(voidsBySession[record.id] ?? record.voids);
+        const summary = summarizeSession(payload, voids);
+        const finalized = record.recordingStatus === 'finalized';
+        return (
+          <section key={record.id} aria-label={'Session ' + record.hourSlot}>
+            <h3>{new Date(record.hourSlot).toLocaleString()} · {record.recordingStatus} · sync {record.syncStatus}</h3>
+            <p>{payload.rows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded').length} rows with entries</p>
+            <p>
+              Temp average: {formatAverage(summary.temp.average)} ({summary.temp.counted} counted
+              {summary.temp.voidedValues > 0 ? `, ${summary.temp.voidedValues} voided excluded` : ''})
+              {' · '}Product average: {formatAverage(summary.product.average)} ({summary.product.counted} counted
+              {summary.product.voidedValues > 0 ? `, ${summary.product.voidedValues} voided excluded` : ''})
+            </p>
+            {!finalized && <p>Voiding is available after this session is finalized.</p>}
+            <ol>
+              {payload.rows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded' || isVoided(voids, row.number, 'temp') || isVoided(voids, row.number, 'product')).map(row => (
+                <li key={row.number}>
+                  Row {row.number}
+                  {( [['temp', 'Temp', row.temp], ['product', 'Product', row.product]] as Array<[ReadingField, string, SessionPayload['rows'][number]['temp']]> ).map(([field, label, cell]) => {
+                    const voided = isVoided(voids, row.number, field);
+                    const auditKey = `${record.id}:${cellKey(row.number, field)}`;
+                    const audit = auditByCell[auditKey];
+                    return (
+                      <span key={field} style={voided ? { opacity: 0.45 } : undefined}>
+                        {' · '}{label}: {cellLabel(cell.state, cell.value, voided)}{' '}
+                        <button
+                          type="button"
+                          disabled={!finalized || busyCell === auditKey}
+                          title={finalized ? undefined : 'Finalize the session before voiding'}
+                          onClick={() => void setCellVoid(record.id, row.number, field, !voided)}
+                        >
+                          {voided ? 'Restore' : 'Void'}
+                        </button>{' '}
+                        <button type="button" disabled={busyCell === auditKey} onClick={() => void loadAuditHistory(record.id, row.number, field)}>
+                          Audit history
+                        </button>
+                        {audit && (
+                          <span>
+                            {audit.length === 0 ? ' No void changes recorded.' : (
+                              <ul>
+                                {audit.map(entry => (
+                                  <li key={entry.id}>
+                                    {entry.changedAt ? new Date(entry.changedAt).toLocaleString() : ''} · {entry.managerEmail ?? entry.managerUid} · {entry.previousVoided ? 'void' : 'not void'} → {entry.newVoided ? 'void' : 'not void'}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </span>
+                        )}
+                      </span>
+                    );
+                  })}
+                  <ul>
+                    {[['Temp', row.temp], ['Product', row.product]].map(([field, cell]) => (
+                      <li key={String(field)}>{String(field)} history: {(cell as SessionPayload['rows'][number]['temp']).history.length} changes</li>
+                    ))}
+                  </ul>
+                </li>
+              ))}
+            </ol>
+          </section>
+        );
+      })}
     </section>
   );
 }
