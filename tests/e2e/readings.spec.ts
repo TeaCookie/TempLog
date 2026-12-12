@@ -167,8 +167,9 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
 
     const stored = await database.query<{
       id: string; account_uid: string; device_id: string; hour_slot: Date; recording_status: string; sync_status: string;
-      snapshot_version: number; finalization_reason: string;
-      wrapped_key: string; iv: string; ciphertext: string; uploaded_at: Date; updated_at: Date;
+      snapshot_version: number; finalization_reason: string; envelope_version: number;
+      wrapped_key: string | null; key_wraps: { managerIdentityId: string; keyId: string; wrappedKey: string }[] | string | null;
+      iv: string; ciphertext: string; uploaded_at: Date; updated_at: Date;
     }>("SELECT * FROM sessions WHERE account_uid = 'recorder@example.test' ORDER BY uploaded_at DESC LIMIT 1");
     expect(stored.rowCount).toBe(1);
     const session = stored.rows[0];
@@ -179,12 +180,23 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     expect(session.finalization_reason).toBe('finish');
     expect(session.snapshot_version).toBeGreaterThanOrEqual(2);
     expect(session.hour_slot.getUTCMinutes()).toBe(0);
-    expect(session.wrapped_key).toMatch(/^[A-Za-z0-9_-]{342}$/);
+    // Envelope v2 (#69): no single wrapped_key; the fresh session key is
+    // wrapped per manager in key_wraps JSONB.
+    expect(session.envelope_version).toBe(2);
+    expect(session.wrapped_key).toBeNull();
+    const wraps = typeof session.key_wraps === 'string' ? JSON.parse(session.key_wraps) : session.key_wraps;
+    expect(Array.isArray(wraps)).toBe(true);
+    expect(wraps.length).toBeGreaterThanOrEqual(1);
+    for (const wrap of wraps) {
+      expect(wrap.wrappedKey).toMatch(/^[A-Za-z0-9_-]{342}$/);
+      expect(wrap.keyId).toMatch(/^[0-9a-f]{64}$/);
+      expect(typeof wrap.managerIdentityId).toBe('string');
+    }
     expect(session.iv).toMatch(/^[A-Za-z0-9_-]{16}$/);
     expect(session.ciphertext).toMatch(/^[A-Za-z0-9_-]{87403}$/);
     expect(Object.keys(session).sort()).toEqual([
-      'account_uid','ciphertext','device_id','finalization_reason','finalized_at','hour_slot','id','iv',
-      'recording_status','snapshot_version','sync_status','updated_at','uploaded_at','wrapped_key',
+      'account_uid','ciphertext','device_id','envelope_version','finalization_reason','finalized_at','hour_slot','id','iv',
+      'key_wraps','recording_status','snapshot_version','sync_status','updated_at','uploaded_at','wrapped_key',
     ]);
     expect(session.ciphertext).not.toContain('-14.4');
     await page.getByRole('button', { name: 'Sign out' }).click();
