@@ -13,6 +13,7 @@ type FakeUser = { role: string; active: boolean; isOwner: boolean };
 const users = new Map<string, FakeUser>();
 const identities: Array<Record<string, unknown>> = [];
 const operations = new Map<string, Record<string, unknown>>();
+const securityEvents: Array<{ actor_uid: string; action: string; outcome: string; created_at: Date }> = [];
 
 const database = {
   async query(sql: string, values: unknown[] = []) {
@@ -20,7 +21,41 @@ const database = {
       return { rows: [], rowCount: 0 };
     }
     if (sql.includes('FROM admin_key_vault')) return { rows: [], rowCount: 0 };
-    if (sql.includes('INSERT INTO security_events')) return { rows: [], rowCount: 1 };
+    if (sql.includes('INSERT INTO security_events')) {
+      const [, actor_uid, , action, outcome] = values as string[];
+      securityEvents.push({ actor_uid, action, outcome, created_at: new Date() });
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes('COUNT(*)') && sql.includes('FROM security_events')) {
+      const [actorUid, action, windowStart] = values as string[];
+      const startMs = new Date(windowStart).getTime();
+      const inWindow = securityEvents.filter(event =>
+        event.actor_uid === actorUid && event.action === action &&
+        event.outcome === 'allowed' && event.created_at.getTime() >= startMs);
+      const oldest = inWindow.length
+        ? new Date(Math.min(...inWindow.map(event => event.created_at.getTime())))
+        : null;
+      return { rows: [{ count: inWindow.length, oldest }], rowCount: 1 };
+    }
+    if (sql.includes('recovery_encrypted_private_key = $5')) {
+      const row = identities.find(item => item.firebase_uid === values[8] && item.status === 'current');
+      if (!row) return { rows: [], rowCount: 0 };
+      [row.encrypted_private_key, row.salt, row.iv, row.kdf_iterations,
+        row.recovery_encrypted_private_key, row.recovery_salt, row.recovery_iv, row.recovery_kdf_iterations] = values.slice(0, 8);
+      return { rows: [{ id: row.id }], rowCount: 1 };
+    }
+    if (sql.includes('SET encrypted_private_key = $1')) {
+      const row = identities.find(item => item.firebase_uid === values[4] && item.status === 'current');
+      if (!row) return { rows: [], rowCount: 0 };
+      [row.encrypted_private_key, row.salt, row.iv, row.kdf_iterations] = values.slice(0, 4);
+      return { rows: [{ id: row.id }], rowCount: 1 };
+    }
+    if (sql.includes('SET recovery_encrypted_private_key = $1')) {
+      const row = identities.find(item => item.firebase_uid === values[4] && item.status === 'current');
+      if (!row) return { rows: [], rowCount: 0 };
+      [row.recovery_encrypted_private_key, row.recovery_salt, row.recovery_iv, row.recovery_kdf_iterations] = values.slice(0, 4);
+      return { rows: [{ id: row.id }], rowCount: 1 };
+    }
     if (sql.includes('SELECT is_owner FROM app_users')) {
       const user = users.get(String(values[0]));
       const valid = user?.active && user.role === 'manager';
@@ -225,4 +260,57 @@ test('only the designated owner can initiate a rewrap operation over HTTP', asyn
     method: 'POST', headers: authed(ownerToken),
   });
   assert.equal(commit.status, 409);
+});
+
+test('envelope fetches are throttled per account with audit events (issue #74)', async () => {
+  const allowedBefore = securityEvents.filter(event => event.action === 'key-envelope.fetch' && event.outcome === 'allowed').length;
+  // The owner has not fetched the envelope yet in this suite: 10 fetches pass.
+  for (let attempt = 1; attempt <= 10; attempt++) {
+    const response = await fetch(`${baseUrl}/api/readings/manager-identity`, { headers: authed(ownerToken) });
+    assert.equal(response.status, 200, `fetch ${attempt} should pass`);
+    await response.json();
+  }
+  const throttled = await fetch(`${baseUrl}/api/readings/manager-identity`, { headers: authed(ownerToken) });
+  assert.equal(throttled.status, 429);
+  const retryAfter = Number(throttled.headers.get('retry-after'));
+  assert.ok(retryAfter >= 1 && retryAfter <= 60, `Retry-After should be within the window, got ${retryAfter}`);
+  assert.match(((await throttled.json()) as { error: string }).error, /Too many key-envelope fetches/);
+  const fetchEvents = securityEvents.filter(event => event.action === 'key-envelope.fetch');
+  assert.equal(fetchEvents.filter(event => event.outcome === 'allowed').length, allowedBefore + 10);
+  assert.equal(fetchEvents.filter(event => event.outcome === 'throttled').length, 1);
+});
+
+test('recovery rotation replaces both envelopes atomically over HTTP (issue #74)', async () => {
+  const rotationBody = JSON.stringify({
+    passphraseEnvelope: {
+      encryptedPrivateKey: 'D'.repeat(1600), salt: 'D'.repeat(22), iv: 'D'.repeat(16), kdfIterations: 600_000,
+    },
+    recoveryEnvelope: {
+      encryptedPrivateKey: 'E'.repeat(1600), salt: 'E'.repeat(22), iv: 'E'.repeat(16), kdfIterations: 600_000,
+    },
+  });
+  const rotated = await fetch(`${baseUrl}/api/readings/manager-identity/recovery-rotation`, {
+    method: 'PUT', headers: authed(secondToken), body: rotationBody,
+  });
+  assert.equal(rotated.status, 200);
+  assert.deepEqual(await rotated.json(), { saved: true, rotated: true });
+
+  // The caller's record now holds only the rotated envelopes (old recovery
+  // envelope gone, so the used recovery key no longer decrypts anything).
+  const own = await fetch(`${baseUrl}/api/readings/manager-identity`, { headers: authed(secondToken) });
+  assert.equal(own.status, 200);
+  const identity = ((await own.json()) as {
+    identity: { managerIdentityId: string; encryptedPrivateKey: string; recoveryEncryptedPrivateKey: string };
+  }).identity;
+  assert.equal(identity.managerIdentityId, secondIdentityId);
+  assert.equal(identity.encryptedPrivateKey, 'D'.repeat(1600));
+  assert.equal(identity.recoveryEncryptedPrivateKey, 'E'.repeat(1600));
+  assert.ok(securityEvents.some(event => event.action === 'recovery.key-rotated' && event.outcome === 'rotated'));
+
+  // Malformed replacement envelopes are rejected.
+  const invalid = await fetch(`${baseUrl}/api/readings/manager-identity/recovery-rotation`, {
+    method: 'PUT', headers: authed(secondToken),
+    body: JSON.stringify({ passphraseEnvelope: { encryptedPrivateKey: 'short' }, recoveryEnvelope: {} }),
+  });
+  assert.equal(invalid.status, 400);
 });

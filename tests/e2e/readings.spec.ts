@@ -270,7 +270,11 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await freshPage.getByLabel('Create a new admin key passphrase').fill('new-admin-passphrase-456');
     await freshPage.getByLabel('Confirm new passphrase').fill('new-admin-passphrase-456');
     await freshPage.getByRole('button', { name: 'Recover admin key' }).click();
-    await expect(freshPage.getByText('Admin key recovered. Your new passphrase is now active.')).toBeVisible();
+    // Recovery rotates the recovery key on use (#74): the used key is
+    // invalidated and a replacement is shown for printing/storage.
+    await expect(freshPage.getByText('Admin key recovered. Your previous recovery key was invalidated; store the replacement recovery key now.')).toBeVisible();
+    await expect(freshPage.getByLabel('Recovery key', { exact: true })).toBeVisible();
+    await freshPage.getByRole('button', { name: "I've stored my recovery key" }).click();
     await freshPage.getByRole('button', { name: 'Load sessions' }).click();
     await expect(freshPage.getByRole('heading', { name: 'Admin sessions' })).toBeVisible();
     await expect(freshPage.getByText(/Row 1.*Temp: -14.4 °C.*Product: Empty/)).toBeVisible();
