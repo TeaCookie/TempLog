@@ -7,7 +7,9 @@ import {
 } from './admin-key-crypto';
 import { encryptSession, type EncryptedSession } from './session-crypto';
 import {
+  buildSnapshotPayload,
   createBrowserLocalSessionStore,
+  probeBrowserLocalSessionStorage,
   type CellChange,
   type LocalCells,
   type LocalSessionState,
@@ -15,6 +17,18 @@ import {
   type ReadingField,
   type RecordedCell,
 } from './local-session-store';
+import {
+  conflictMessage,
+  draftAckAccepted,
+  finalizeAckAccepted,
+  httpSyncError,
+  isRevokedStatus,
+  REVOKED_SIGN_IN_MESSAGE,
+  serverSessionOf,
+  syncCompleteAckAccepted,
+  type SessionAckBody,
+} from './session-sync';
+import { applyVoiceNumber, playRejectSound, useVoiceEntry } from './voice-entry';
 
 type FocusedCell = { row: number; field: ReadingField };
 
@@ -33,6 +47,9 @@ function emptyCells(): LocalCells {
 function cellsHaveEntries(cells: LocalCells): boolean {
   return cells.some(row => FIELDS.some(field => row[field] !== undefined));
 }
+
+/** Frozen #76 contract mount; the legacy `/api/sessions` mount is not used by recorders. */
+const SESSIONS_BASE = '/api/readings/sessions';
 
 type CreatedSession = {
   id: string; hourSlot: string; deadline: string; snapshotVersion: number;
@@ -64,6 +81,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
     try { return createBrowserLocalSessionStore(); } catch { return null; }
   });
   const [loaded, setLoaded] = React.useState(false);
+  const [storageUnsupported, setStorageUnsupported] = React.useState(false);
   const [localState, setLocalState] = React.useState<LocalSessionState | null>(null);
   const localStateRef = React.useRef<LocalSessionState | null>(null);
   const [resumedAtLoad, setResumedAtLoad] = React.useState(false);
@@ -165,6 +183,14 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
     void (async () => {
       const store = localStore;
       if (!store) { setLoaded(true); return; }
+      // Registration feature test: IndexedDB + WebCrypto + non-exportable
+      // CryptoKey persistence. Failure means the update-browser path below;
+      // there is no plaintext or exportable-key fallback.
+      if (!(await probeBrowserLocalSessionStorage())) {
+        if (active) { setStorageUnsupported(true); setLoaded(true); }
+        return;
+      }
+      if (!active) return;
       let existing: LocalSessionState | null = null;
       try { existing = await store.load(deviceId); }
       catch { if (active) setStatus('The saved session on this phone could not be read.'); }
@@ -175,21 +201,26 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
         try {
           const token = await getApiToken();
           if (token) {
-            const response = await fetch('/api/sessions/' + existing.sessionId + '/state?deviceId=' + encodeURIComponent(deviceId), {
+            const response = await fetch(SESSIONS_BASE + '/' + existing.sessionId + '/state?deviceId=' + encodeURIComponent(deviceId), {
               headers: { Authorization: 'Bearer ' + token }, cache: 'no-store',
             });
-            const result = await response.json() as { session?: CreatedSession; error?: string };
-            if (response.ok && result.session?.recordingStatus === 'finalized' && result.session.syncStatus === 'complete') {
+            const result = await response.json() as { session?: CreatedSession; error?: string; code?: string } & CreatedSession;
+            const serverSession = serverSessionOf(result) as CreatedSession | undefined;
+            if (response.ok && serverSession?.recordingStatus === 'finalized' && serverSession.syncStatus === 'complete') {
               await store.clear(deviceId);
               if (!active) return;
               applyLocalState(null);
               setResumedAtLoad(false);
               setStatus('Session finished and uploaded.');
-            } else if (response.ok && result.session?.recordingStatus === 'finalized' && result.session.syncStatus === 'pending' && existing.snapshotVersion > 0) {
+            } else if (response.ok && serverSession?.recordingStatus === 'finalized' && serverSession.syncStatus === 'pending') {
               const next = { ...existing, finishRequested: true };
               applyLocalState(next);
               await store.save(deviceId, next);
               if (active) setStatus('This session was finalized on the server. Uploading the readings recorded in time.');
+            } else if (!response.ok && isRevokedStatus(response.status)) {
+              if (active) setStatus(REVOKED_SIGN_IN_MESSAGE);
+            } else if (!response.ok && response.status === 403) {
+              if (active) setStatus('This session belongs to another device. Continue on that device; its readings cannot be recovered here.');
             }
           }
         } catch { /* Reconciliation retries on the next sync. */ }
@@ -249,12 +280,9 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
 
   async function encryptStateEnvelope(state: LocalSessionState, token: string): Promise<EncryptedSession> {
     const publicKey = await getUploadKey(token);
-    const rows = state.cells.map((row, index) => ({
-      number: index + 1,
-      temp: row.temp ?? { state: 'not-recorded', history: [] },
-      product: row.product ?? { state: 'not-recorded', history: [] },
-    }));
-    return encryptSession({ version: 1, hourSlot: state.hourSlot, rows }, publicKey);
+    // buildSnapshotPayload drops any change recorded at/after the deadline,
+    // so post-deadline entries never enter an uploaded snapshot.
+    return encryptSession(buildSnapshotPayload(state), publicKey);
   }
 
   async function ensurePendingEnvelope(state: LocalSessionState, token: string): Promise<LocalSessionState> {
@@ -286,17 +314,37 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
       const current = localStateRef.current;
       if (!current || current.snapshotVersion !== state.snapshotVersion || !current.pendingEnvelope) return;
       const envelope = current.pendingEnvelope;
-      const response = await fetch('/api/sessions/' + state.sessionId + '/draft', {
+      // Frozen #76 draft upload. `wrappedKey` rides along so the manager can
+      // unwrap this snapshot's fresh session key; the server also accepts
+      // the legacy nested envelope, but recorders use the frozen shape.
+      const response = await fetch(SESSIONS_BASE + '/' + state.sessionId + '/draft', {
         method: 'PUT', headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token },
-        body: JSON.stringify({ deviceId, snapshotVersion: state.snapshotVersion, envelope }),
+        body: JSON.stringify({
+          deviceId, snapshotVersion: state.snapshotVersion,
+          ciphertext: envelope.ciphertext, iv: envelope.iv, wrappedKey: envelope.wrappedKey,
+        }),
       });
-      const result = await response.json() as { error?: string };
-      if (!response.ok) throw new Error(result.error ?? 'Could not sync the encrypted session draft.');
+      const result = await response.json() as SessionAckBody & { error?: string };
+      if (!response.ok) {
+        throw httpSyncError(response.status, conflictMessage(result.code, result.error ?? 'Could not sync the encrypted session draft.'), 'Could not sync the encrypted session draft.');
+      }
+      if (!draftAckAccepted(result)) throw new Error('The server has not confirmed this draft upload.');
       const latest = localStateRef.current;
       if (latest && latest.snapshotVersion === state.snapshotVersion) {
-        const acked = { ...latest, lastSyncedVersion: state.snapshotVersion, syncedEnvelope: envelope, pendingEnvelope: null };
+        // A draft ack alone never deletes local data. If the server already
+        // finalized this session (deadline), queue the finalize handshake so
+        // the next sync confirms completion before anything is deleted.
+        const serverFinalized = result.recordingStatus === 'finalized';
+        const acked = {
+          ...latest, lastSyncedVersion: state.snapshotVersion, syncedEnvelope: envelope, pendingEnvelope: null,
+          finishRequested: latest.finishRequested || serverFinalized,
+        };
         applyLocalState(acked);
         await store.save(deviceId, acked);
+        if (serverFinalized && !latest.finishRequested) {
+          setStatus('This session was finalized on the server. Uploading the readings recorded in time.');
+          await attemptFinalizeLocked();
+        }
       }
     } catch (error) {
       if (localStateRef.current && !localStateRef.current.finishRequested) {
@@ -322,26 +370,52 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
     try {
       const token = await getApiToken();
       if (!token) throw new Error('Sign-in is required to finish this session.');
-      let envelope = state.pendingEnvelope;
-      if (!envelope && state.snapshotVersion > 0 && state.snapshotVersion === state.lastSyncedVersion && state.syncedEnvelope) {
-        envelope = state.syncedEnvelope;
+      // Frozen #76 sequence: finalize (carrying any outstanding snapshot),
+      // then sync-complete. Finalize alone leaves sync pending, so the
+      // encrypted local copy is deleted only after the sync-complete ack.
+      const finalizeBody: Record<string, unknown> = { deviceId };
+      if (state.snapshotVersion > 0) {
+        let envelope = state.pendingEnvelope;
+        if (!envelope && state.snapshotVersion === state.lastSyncedVersion && state.syncedEnvelope) {
+          envelope = state.syncedEnvelope;
+        }
+        if (!envelope) {
+          state = await ensurePendingEnvelope(state, token);
+          const current = localStateRef.current;
+          if (!current || current.snapshotVersion !== state.snapshotVersion || !current.pendingEnvelope) return;
+          state = current;
+          envelope = current.pendingEnvelope;
+        }
+        finalizeBody.snapshotVersion = state.snapshotVersion;
+        finalizeBody.ciphertext = envelope.ciphertext;
+        finalizeBody.iv = envelope.iv;
+        finalizeBody.wrappedKey = envelope.wrappedKey;
       }
-      if (!envelope) {
-        state = await ensurePendingEnvelope(state, token);
-        const current = localStateRef.current;
-        if (!current || current.snapshotVersion !== state.snapshotVersion || !current.pendingEnvelope) return;
-        state = current;
-        envelope = current.pendingEnvelope;
-      }
-      const response = await fetch('/api/sessions/' + state.sessionId + '/finalize', {
+      const response = await fetch(SESSIONS_BASE + '/' + state.sessionId + '/finalize', {
         method: 'POST',
         headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token },
-        body: JSON.stringify({ deviceId, snapshotVersion: state.snapshotVersion, envelope }),
+        body: JSON.stringify(finalizeBody),
       });
-      const result = await response.json() as { error?: string; finalizationAck?: boolean; syncCompleteAck?: boolean };
-      if (!response.ok) throw new Error(result.error ?? 'Could not finish this session.');
-      if (!result.finalizationAck || !result.syncCompleteAck) {
-        throw new Error('The server has not confirmed that this session is fully uploaded.');
+      const result = await response.json() as SessionAckBody & { error?: string };
+      if (!response.ok) {
+        throw httpSyncError(response.status, conflictMessage(result.code, result.error ?? 'Could not finish this session.'), 'Could not finish this session.');
+      }
+      if (!finalizeAckAccepted(result)) {
+        throw new Error('The server has not confirmed that this session is finalized.');
+      }
+      if (!syncCompleteAckAccepted(result)) {
+        const completeResponse = await fetch(SESSIONS_BASE + '/' + state.sessionId + '/sync-complete', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token },
+          body: JSON.stringify({ deviceId }),
+        });
+        const completeResult = await completeResponse.json() as SessionAckBody & { error?: string };
+        if (!completeResponse.ok) {
+          throw httpSyncError(completeResponse.status, conflictMessage(completeResult.code, completeResult.error ?? 'Could not confirm the upload.'), 'Could not confirm the upload.');
+        }
+        if (!syncCompleteAckAccepted(completeResult)) {
+          throw new Error('The server has not confirmed that this session is fully uploaded.');
+        }
       }
       clearSyncTimer();
       await store.clear(deviceId);
@@ -350,9 +424,15 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
       setValue('');
       setFocused({ row: 0, field: 'temp' });
       setStatus('Session finished and uploaded.');
-    } catch {
-      if (localStateRef.current?.finishRequested) {
-        setStatus('Finish is saved on this phone and will upload when connection or sign-in returns.');
+    } catch (error) {
+      const current = localStateRef.current;
+      if (current?.finishRequested) {
+        const status = (error as unknown as { status?: number }).status;
+        setStatus(
+          status !== undefined && isRevokedStatus(status)
+            ? REVOKED_SIGN_IN_MESSAGE
+            : 'Finish is saved on this phone and will upload when connection or sign-in returns.',
+        );
       }
     }
   }
@@ -385,19 +465,36 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
     try {
       const token = await getApiToken();
       if (!token) throw new Error('Sign-in is required to start a session.');
-      const response = await fetch('/api/sessions', {
+      // Online creation handshake: the server assigns the session id, the
+      // authoritative UTC hour slot, and the deadline. No client UUID or
+      // device-clock slot is ever sent.
+      const response = await fetch(SESSIONS_BASE + '/create', {
         method: 'POST', headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token },
         body: JSON.stringify({ deviceId, previousHour }),
       });
-      const result = await response.json() as { session?: CreatedSession; resumed?: boolean; error?: string };
-      if (!response.ok || !result.session) throw new Error(result.error ?? 'Could not start the session.');
-      if (result.resumed && result.session.snapshotVersion > 0) {
-        throw new Error('This hour already has readings recorded on this phone that cannot be recovered here.');
+      const result = await response.json() as { session?: CreatedSession; resumed?: boolean; error?: string; code?: string } & CreatedSession;
+      const created = serverSessionOf(result) as CreatedSession | undefined;
+      if (!response.ok || !created?.id || !created.hourSlot || !created.deadline) {
+        throw httpSyncError(
+          response.status,
+          conflictMessage(result.code, result.error ?? 'Could not start the session.'),
+          'Could not start the session.',
+        );
+      }
+      if (created.recordingStatus === 'finalized') {
+        throw new Error(conflictMessage('slot-finalized', 'This hour slot has already been finalized.'));
+      }
+      if (result.resumed && created.snapshotVersion > 0) {
+        // A resumed draft that already carries readings belongs to the
+        // prior device's encrypted local snapshot, which this device cannot
+        // decrypt. Surface that honestly instead of silently replacing the
+        // server draft with an empty local session.
+        throw new Error('This hour already has readings recorded on another device that cannot be recovered here. Continue on that device.');
       }
       const state: LocalSessionState = {
-        version: 1, sessionId: result.session.id, deviceId,
-        hourSlot: result.session.hourSlot, deadline: result.session.deadline,
-        cells: emptyCells(), snapshotVersion: 0, lastSyncedVersion: result.session.snapshotVersion,
+        version: 1, sessionId: created.id, deviceId,
+        hourSlot: created.hourSlot, deadline: created.deadline,
+        cells: emptyCells(), snapshotVersion: 0, lastSyncedVersion: created.snapshotVersion ?? 0,
         finishRequested: false, pendingEnvelope: null, syncedEnvelope: null,
       };
       await enqueue(() => store.save(deviceId, state));
@@ -412,7 +509,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
 
   function editableNow(): boolean {
     const state = localStateRef.current;
-    if (!localStore) {
+    if (!localStore || storageUnsupported) {
       setStatus('This browser cannot encrypt local session data. Update your browser to continue.');
       return false;
     }
@@ -448,7 +545,83 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
     return true;
   }
 
+  // Voice entry (#19): refs mirror the latest focus and toggles so async
+  // recognizer callbacks never act on stale render state. The controller
+  // itself lives in voice-entry.ts; this form only supplies save/reject.
+  const focusedRef = React.useRef(focused);
+  const negativeRef = React.useRef(negative);
+  const skipProductRef = React.useRef(skipProduct);
+  const voiceQueueRef = React.useRef<Promise<void>>(Promise.resolve());
+  const voiceStopRef = React.useRef<() => Promise<void>>(async () => undefined);
+  const voiceRejectTimerRef = React.useRef<number | undefined>(undefined);
+  const [voiceFlash, setVoiceFlash] = React.useState(false);
+  const [voiceRejectCount, setVoiceRejectCount] = React.useState(0);
+  React.useEffect(() => { focusedRef.current = focused; }, [focused]);
+  React.useEffect(() => { negativeRef.current = negative; }, [negative]);
+  React.useEffect(() => { skipProductRef.current = skipProduct; }, [skipProduct]);
+  React.useEffect(() => () => {
+    if (voiceRejectTimerRef.current) window.clearTimeout(voiceRejectTimerRef.current);
+  }, []);
+
+  function saveVoiceNumber(value: number): Promise<void> {
+    const run = async () => {
+      if (!editableNow()) { void voiceStopRef.current(); return; }
+      const state = localStateRef.current;
+      if (!state) return;
+      const applied = applyVoiceNumber({
+        cells: state.cells,
+        focused: focusedRef.current,
+        value,
+        skipProduct: skipProductRef.current,
+        recordedAt: new Date().toISOString(),
+        rowCount: ROW_COUNT,
+      });
+      if (await commitCells(applied.cells)) {
+        focusedRef.current = applied.nextFocus;
+        setFocused(applied.nextFocus);
+        setStatus(applied.status);
+      }
+    };
+    const queued = voiceQueueRef.current.then(run, run);
+    voiceQueueRef.current = queued.then(() => undefined, () => undefined);
+    return queued;
+  }
+
+  function handleVoiceReject() {
+    playRejectSound();
+    setVoiceRejectCount((count) => count + 1);
+    setVoiceFlash(true);
+    setStatus("Didn't recognize that number. Try again.");
+    if (voiceRejectTimerRef.current) window.clearTimeout(voiceRejectTimerRef.current);
+    voiceRejectTimerRef.current = window.setTimeout(() => setVoiceFlash(false), 900);
+  }
+
+  const voice = useVoiceEntry(
+    { onNumber: (value) => saveVoiceNumber(value), onReject: handleVoiceReject, getNegativeOn: () => negativeRef.current },
+    { testMode: import.meta.env.DEV },
+  );
+  voiceStopRef.current = voice.stop;
+
+  // Test seam only (dev builds): typed word sequences in place of the mic.
+  React.useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    const testWindow = window as unknown as {
+      __templogVoiceTest?: {
+        start: () => Promise<void>; stop: () => Promise<void>;
+        injectWords: (words: string) => boolean; isListening: () => boolean;
+      };
+    };
+    testWindow.__templogVoiceTest = {
+      start: () => voice.start({ typedTestMode: true }),
+      stop: () => voice.stop(),
+      injectWords: (words: string) => voice.injectWords(words),
+      isListening: () => voice.listening,
+    };
+    return () => { delete testWindow.__templogVoiceTest; };
+  }, [voice, voice.listening]);
+
   function focusCell(next: FocusedCell) {
+    focusedRef.current = next;
     const recorded = cells[next.row][next.field];
     setFocused(next);
     setValue(recorded?.state === 'value' ? String(Math.abs(recorded.value)) : '');
@@ -531,6 +704,10 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
 
   const entryClosed = finishRequested || pastDeadline;
 
+  React.useEffect(() => {
+    if (entryClosed && voice.listening) void voice.stop();
+  }, [entryClosed, voice.listening, voice.stop]);
+
   return (
     <section className="recorder" aria-labelledby="reading-title" onKeyDown={handleKeyDown}>
       <h2 id="reading-title">{finishRequested ? 'Finish queued' : resumedAtLoad && localState ? 'Resume session' : 'Record a session'}</h2>
@@ -562,7 +739,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
       )}
       {!loaded ? (
         <p role="status">Loading saved session…</p>
-      ) : !localStore ? (
+      ) : !localStore || storageUnsupported ? (
         <section className="session-start" aria-label="Session start unavailable">
           <p role="alert">This browser cannot encrypt local session data. Update your browser to continue. Recording is unavailable without encrypted local storage.</p>
         </section>
@@ -615,7 +792,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
                       <button
                         type="button"
                         disabled={saving || entryClosed}
-                        className={'recorder-cell' + (selected ? ' is-focused' : '')}
+                        className={'recorder-cell' + (selected ? ' is-focused' : '') + (selected && voiceFlash ? ' is-voice-rejected' : '')}
                         aria-label={'Row ' + (rowIndex + 1) + ' ' + (field === 'temp' ? 'temperature' : 'product') + (recorded?.state === 'value' ? ': ' + recorded.value + ' degrees' : recorded?.state === 'empty' ? ': empty' : ': not recorded')}
                         aria-pressed={selected}
                         onClick={() => focusCell({ row: rowIndex, field })}
@@ -633,6 +810,20 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
 
       <div className="recorder-controls" aria-label="Reading controls">
         <p className="focused-cell">{'Row ' + (focused.row + 1) + ' · ' + (focused.field === 'temp' ? 'Temp' : 'Product')}</p>
+        <button type="button"
+          className={'voice-entry' + (voice.listening ? ' is-listening' : '') + (voiceFlash ? ' is-rejected' : '')}
+          aria-pressed={voice.listening}
+          aria-label={voice.listening ? 'Stop voice entry' : 'Start voice entry'}
+          data-voice-listening={voice.listening ? 'true' : 'false'}
+          data-voice-reject-count={voiceRejectCount}
+          disabled={entryClosed || (!voice.supported && !voice.testMode && !voice.listening)}
+          onClick={() => void (voice.listening ? voice.stop() : voice.start())}>
+          {voice.listening ? 'Stop voice entry' : 'Start voice entry'}
+        </button>
+        {!voice.supported && !voice.testMode && !voice.listening && (
+          <p className="voice-hint">On-device voice entry is unavailable in this browser. You can still tap cells and use the numpad.</p>
+        )}
+        {voice.error && <p role="alert" className="voice-error">{voice.error}</p>}
         <output className="numpad-display" aria-label="Temperature entry">{value || '0.0'}</output>
         <button type="button" className="sign-toggle" disabled={saving || entryClosed} aria-pressed={negative} onClick={() => setNegative((current) => !current)}>
           {'Negative: ' + (negative ? 'On' : 'Off')}
