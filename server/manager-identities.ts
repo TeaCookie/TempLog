@@ -19,6 +19,16 @@ import { createHash, createPublicKey, randomUUID } from 'node:crypto';
  * - Significant security events use the minimal `security_events` table
  *   (actor, target, action, outcome, timestamp; never secrets). Issue #71 may unify
  *   this into a broader audit/security-event mechanism later.
+ *
+ * Issue #74 adds on this surface: `authorizeEnvelopeFetch` throttles and audits
+ * private-key envelope fetches per account (routine `key-envelope.fetch` events,
+ * the anomaly signal for spec 12.1), and `updateEnvelopesAfterRecovery` rotates
+ * the recovery envelope atomically after a successful personal recovery. The
+ * action names here are the seam for issue #71: routine actions (for example
+ * `key-envelope.fetch`) expire after 90 days, while significant actions (`rewrap.*`,
+ * `manager.*`, `recovery.key-rotated`, `owner.master-recovery`) are kept
+ * indefinitely. Throttling cannot stop offline guessing against a stolen
+ * envelope and is never claimed to; PBKDF2 stays at 600,000 iterations.
  */
 
 export const KEY_KDF_ITERATIONS = 600_000;
@@ -315,7 +325,7 @@ export async function updatePassphraseEnvelope(database: IdentityDatabase, uid: 
   if (!result.rowCount) throw new IdentityServiceError('This manager has no current cryptographic identity', 404);
 }
 
-/** Update only the caller's own recovery envelope. */
+/** Update only the caller's own recovery envelope (manual replacement while unlocked). */
 export async function updateRecoveryEnvelope(database: IdentityDatabase, uid: string, envelope: unknown): Promise<void> {
   if (!isValidKeyEnvelope(envelope)) throw new IdentityServiceError('A valid recovery key envelope is required', 400);
   const result = await database.query(
@@ -324,6 +334,82 @@ export async function updateRecoveryEnvelope(database: IdentityDatabase, uid: st
     [envelope.encryptedPrivateKey, envelope.salt, envelope.iv, envelope.kdfIterations, uid],
   );
   if (!result.rowCount) throw new IdentityServiceError('This manager has no current cryptographic identity', 404);
+  // Replacing the envelope invalidates the previous recovery key (significant, #71 seam).
+  await writeSecurityEvent(database, { actorUid: uid, target: uid, action: 'recovery.key-rotated', outcome: 'replaced' });
+}
+
+/**
+ * Atomically install the new passphrase envelope and the rotated recovery
+ * envelope after a successful personal recovery (spec 7.1). The client has
+ * already proved possession of the recovery key and re-protected the same
+ * private key under the new passphrase and a freshly issued recovery key, so
+ * the previously used recovery key stops working as soon as this single
+ * UPDATE commits. Audited as a significant `recovery.key-rotated` event.
+ */
+export async function updateEnvelopesAfterRecovery(
+  database: IdentityDatabase,
+  uid: string,
+  input: { passphraseEnvelope: unknown; recoveryEnvelope: unknown },
+): Promise<void> {
+  if (!isValidKeyEnvelope(input.passphraseEnvelope) || !isValidKeyEnvelope(input.recoveryEnvelope)) {
+    throw new IdentityServiceError('Valid passphrase and replacement recovery envelopes are required', 400);
+  }
+  const result = await database.query(
+    `UPDATE manager_identities SET encrypted_private_key = $1, salt = $2, iv = $3, kdf_iterations = $4,
+       recovery_encrypted_private_key = $5, recovery_salt = $6, recovery_iv = $7, recovery_kdf_iterations = $8, updated_at = NOW()
+     WHERE firebase_uid = $9 AND status = 'current' RETURNING id`,
+    [
+      input.passphraseEnvelope.encryptedPrivateKey, input.passphraseEnvelope.salt,
+      input.passphraseEnvelope.iv, input.passphraseEnvelope.kdfIterations,
+      input.recoveryEnvelope.encryptedPrivateKey, input.recoveryEnvelope.salt,
+      input.recoveryEnvelope.iv, input.recoveryEnvelope.kdfIterations, uid,
+    ],
+  );
+  if (!result.rowCount) throw new IdentityServiceError('This manager has no current cryptographic identity', 404);
+  await writeSecurityEvent(database, { actorUid: uid, target: uid, action: 'recovery.key-rotated', outcome: 'rotated' });
+}
+
+/** Routine envelope-fetch audit action (90-day retention class for issue #71). */
+export const ENVELOPE_FETCH_ACTION = 'key-envelope.fetch';
+export const ENVELOPE_FETCH_LIMIT = 10;
+export const ENVELOPE_FETCH_WINDOW_MS = 60_000;
+
+export type EnvelopeFetchDecision = { allowed: true } | { allowed: false; retryAfterSeconds: number };
+
+/**
+ * Throttle and audit one private-key envelope fetch for an account (spec 12.1).
+ * Fetches are counted from the audit log itself, so the limit holds across
+ * server instances; every decision is recorded as a routine
+ * `key-envelope.fetch` event (`allowed` / `throttled`, metadata only). This is
+ * an anomaly signal for online fetching only: it cannot stop offline guessing
+ * against a stolen envelope, and must not be described as doing so.
+ */
+export async function authorizeEnvelopeFetch(
+  database: IdentityDatabase,
+  uid: string,
+  options: { now?: Date; limit?: number; windowMs?: number } = {},
+): Promise<EnvelopeFetchDecision> {
+  const now = options.now ?? new Date();
+  const limit = options.limit ?? ENVELOPE_FETCH_LIMIT;
+  const windowMs = options.windowMs ?? ENVELOPE_FETCH_WINDOW_MS;
+  const windowStart = new Date(now.getTime() - windowMs);
+  const result = await database.query(
+    `SELECT COUNT(*)::int AS count, MIN(created_at) AS oldest FROM security_events
+     WHERE actor_uid = $1 AND action = $2 AND outcome = 'allowed' AND created_at >= $3`,
+    [uid, ENVELOPE_FETCH_ACTION, windowStart.toISOString()],
+  );
+  const count = Number(result.rows[0]?.count ?? 0);
+  if (count >= limit) {
+    await writeSecurityEvent(database, { actorUid: uid, target: uid, action: ENVELOPE_FETCH_ACTION, outcome: 'throttled' });
+    const oldestRaw = result.rows[0]?.oldest;
+    const oldestMs = oldestRaw ? new Date(String(oldestRaw)).getTime() : now.getTime();
+    const retryAfterSeconds = Number.isFinite(oldestMs)
+      ? Math.max(1, Math.ceil((oldestMs + windowMs - now.getTime()) / 1000))
+      : Math.ceil(windowMs / 1000);
+    return { allowed: false, retryAfterSeconds };
+  }
+  await writeSecurityEvent(database, { actorUid: uid, target: uid, action: ENVELOPE_FETCH_ACTION, outcome: 'allowed' });
+  return { allowed: true };
 }
 
 async function getOperationRow(database: IdentityDatabase, operationId: string): Promise<RewrapOperation | null> {
