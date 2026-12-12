@@ -15,6 +15,7 @@ import {
   type ReadingField,
   type RecordedCell,
 } from './local-session-store';
+import { applyVoiceNumber, playRejectSound, useVoiceEntry } from './voice-entry';
 
 type FocusedCell = { row: number; field: ReadingField };
 
@@ -448,7 +449,83 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
     return true;
   }
 
+  // Voice entry (#19): refs mirror the latest focus and toggles so async
+  // recognizer callbacks never act on stale render state. The controller
+  // itself lives in voice-entry.ts; this form only supplies save/reject.
+  const focusedRef = React.useRef(focused);
+  const negativeRef = React.useRef(negative);
+  const skipProductRef = React.useRef(skipProduct);
+  const voiceQueueRef = React.useRef<Promise<void>>(Promise.resolve());
+  const voiceStopRef = React.useRef<() => Promise<void>>(async () => undefined);
+  const voiceRejectTimerRef = React.useRef<number | undefined>(undefined);
+  const [voiceFlash, setVoiceFlash] = React.useState(false);
+  const [voiceRejectCount, setVoiceRejectCount] = React.useState(0);
+  React.useEffect(() => { focusedRef.current = focused; }, [focused]);
+  React.useEffect(() => { negativeRef.current = negative; }, [negative]);
+  React.useEffect(() => { skipProductRef.current = skipProduct; }, [skipProduct]);
+  React.useEffect(() => () => {
+    if (voiceRejectTimerRef.current) window.clearTimeout(voiceRejectTimerRef.current);
+  }, []);
+
+  function saveVoiceNumber(value: number): Promise<void> {
+    const run = async () => {
+      if (!editableNow()) { void voiceStopRef.current(); return; }
+      const state = localStateRef.current;
+      if (!state) return;
+      const applied = applyVoiceNumber({
+        cells: state.cells,
+        focused: focusedRef.current,
+        value,
+        skipProduct: skipProductRef.current,
+        recordedAt: new Date().toISOString(),
+        rowCount: ROW_COUNT,
+      });
+      if (await commitCells(applied.cells)) {
+        focusedRef.current = applied.nextFocus;
+        setFocused(applied.nextFocus);
+        setStatus(applied.status);
+      }
+    };
+    const queued = voiceQueueRef.current.then(run, run);
+    voiceQueueRef.current = queued.then(() => undefined, () => undefined);
+    return queued;
+  }
+
+  function handleVoiceReject() {
+    playRejectSound();
+    setVoiceRejectCount((count) => count + 1);
+    setVoiceFlash(true);
+    setStatus("Didn't recognize that number. Try again.");
+    if (voiceRejectTimerRef.current) window.clearTimeout(voiceRejectTimerRef.current);
+    voiceRejectTimerRef.current = window.setTimeout(() => setVoiceFlash(false), 900);
+  }
+
+  const voice = useVoiceEntry(
+    { onNumber: (value) => saveVoiceNumber(value), onReject: handleVoiceReject, getNegativeOn: () => negativeRef.current },
+    { testMode: import.meta.env.DEV },
+  );
+  voiceStopRef.current = voice.stop;
+
+  // Test seam only (dev builds): typed word sequences in place of the mic.
+  React.useEffect(() => {
+    if (!import.meta.env.DEV) return;
+    const testWindow = window as unknown as {
+      __templogVoiceTest?: {
+        start: () => Promise<void>; stop: () => Promise<void>;
+        injectWords: (words: string) => boolean; isListening: () => boolean;
+      };
+    };
+    testWindow.__templogVoiceTest = {
+      start: () => voice.start({ typedTestMode: true }),
+      stop: () => voice.stop(),
+      injectWords: (words: string) => voice.injectWords(words),
+      isListening: () => voice.listening,
+    };
+    return () => { delete testWindow.__templogVoiceTest; };
+  }, [voice, voice.listening]);
+
   function focusCell(next: FocusedCell) {
+    focusedRef.current = next;
     const recorded = cells[next.row][next.field];
     setFocused(next);
     setValue(recorded?.state === 'value' ? String(Math.abs(recorded.value)) : '');
@@ -530,6 +607,10 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
   }
 
   const entryClosed = finishRequested || pastDeadline;
+
+  React.useEffect(() => {
+    if (entryClosed && voice.listening) void voice.stop();
+  }, [entryClosed, voice.listening, voice.stop]);
 
   return (
     <section className="recorder" aria-labelledby="reading-title" onKeyDown={handleKeyDown}>
@@ -615,7 +696,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
                       <button
                         type="button"
                         disabled={saving || entryClosed}
-                        className={'recorder-cell' + (selected ? ' is-focused' : '')}
+                        className={'recorder-cell' + (selected ? ' is-focused' : '') + (selected && voiceFlash ? ' is-voice-rejected' : '')}
                         aria-label={'Row ' + (rowIndex + 1) + ' ' + (field === 'temp' ? 'temperature' : 'product') + (recorded?.state === 'value' ? ': ' + recorded.value + ' degrees' : recorded?.state === 'empty' ? ': empty' : ': not recorded')}
                         aria-pressed={selected}
                         onClick={() => focusCell({ row: rowIndex, field })}
@@ -633,6 +714,20 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
 
       <div className="recorder-controls" aria-label="Reading controls">
         <p className="focused-cell">{'Row ' + (focused.row + 1) + ' · ' + (focused.field === 'temp' ? 'Temp' : 'Product')}</p>
+        <button type="button"
+          className={'voice-entry' + (voice.listening ? ' is-listening' : '') + (voiceFlash ? ' is-rejected' : '')}
+          aria-pressed={voice.listening}
+          aria-label={voice.listening ? 'Stop voice entry' : 'Start voice entry'}
+          data-voice-listening={voice.listening ? 'true' : 'false'}
+          data-voice-reject-count={voiceRejectCount}
+          disabled={entryClosed || (!voice.supported && !voice.testMode && !voice.listening)}
+          onClick={() => void (voice.listening ? voice.stop() : voice.start())}>
+          {voice.listening ? 'Stop voice entry' : 'Start voice entry'}
+        </button>
+        {!voice.supported && !voice.testMode && !voice.listening && (
+          <p className="voice-hint">On-device voice entry is unavailable in this browser. You can still tap cells and use the numpad.</p>
+        )}
+        {voice.error && <p role="alert" className="voice-error">{voice.error}</p>}
         <output className="numpad-display" aria-label="Temperature entry">{value || '0.0'}</output>
         <button type="button" className="sign-toggle" disabled={saving || entryClosed} aria-pressed={negative} onClick={() => setNegative((current) => !current)}>
           {'Negative: ' + (negative ? 'On' : 'Off')}
