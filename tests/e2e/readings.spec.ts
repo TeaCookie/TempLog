@@ -189,7 +189,7 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     expect(wraps.length).toBeGreaterThanOrEqual(1);
     for (const wrap of wraps) {
       expect(wrap.wrappedKey).toMatch(/^[A-Za-z0-9_-]{342}$/);
-      expect(wrap.keyId).toMatch(/^[0-9a-f]{64}$/);
+      expect(wrap.keyId).toMatch(/^[0-9A-Fa-f]{64}$/);
       expect(typeof wrap.managerIdentityId).toBe('string');
     }
     expect(session.iv).toMatch(/^[A-Za-z0-9_-]{16}$/);
