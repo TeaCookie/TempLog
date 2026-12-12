@@ -473,12 +473,7 @@ export function useVoiceEntry(
   const [listening, setListening] = useState(false);
   const [error, setError] = useState('');
   const controllerRef = useRef<VoiceEntryController | null>(null);
-  // React StrictMode mounts, unmounts, and remounts effects in dev. The
-  // cleanup below disposes the controller; without recreating it here the
-  // remounted hook would keep calling start() on a disposed controller
-  // (start() no-ops), so voice could never start in dev/e2e.
-  const disposedRef = useRef(false);
-  if (!controllerRef.current || disposedRef.current) {
+  if (!controllerRef.current) {
     controllerRef.current = createVoiceEntryController(
       {
         onNumber: (value, transcript) => handlersRef.current.onNumber(value, transcript),
@@ -497,13 +492,13 @@ export function useVoiceEntry(
   }
   const controller = controllerRef.current;
 
-  useEffect(() => {
-    disposedRef.current = false;
-    return () => {
-      disposedRef.current = true;
-      controller.dispose();
-    };
-  }, [controller]);
+  // Cleanup stops listening but must NOT dispose: React StrictMode
+  // simulates unmount/remount by re-running effects without a re-render,
+  // so a disposed ref-held controller would stay dead and start() would
+  // no-op forever in dev/e2e. stop() releases the mic/recognizer; the
+  // controller itself is garbage-collected with the component on a real
+  // unmount.
+  useEffect(() => () => { void controller.stop(); }, [controller]);
 
   const start = useCallback((startOptions?: VoiceStartOptions) => controller.start(startOptions), [controller]);
   const stop = useCallback(() => controller.stop(), [controller]);
