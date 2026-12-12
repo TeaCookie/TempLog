@@ -1,0 +1,490 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { getApiToken } from '../auth';
+import { encryptSession, type EncryptedSession } from './session-crypto';
+import {
+  buildSnapshotPayload,
+  createBrowserLocalSessionStore,
+  probeBrowserLocalSessionStorage,
+  type LocalCells,
+  type LocalSessionState,
+  type LocalSessionStore,
+} from './local-session-store';
+import {
+  conflictMessage,
+  draftAckAccepted,
+  finalizeAckAccepted,
+  httpSyncError,
+  isRevokedStatus,
+  REVOKED_SIGN_IN_MESSAGE,
+  serverSessionOf,
+  syncCompleteAckAccepted,
+  type SessionAckBody,
+} from './session-sync';
+import { entryBlockMessage, needsSync } from './recorder-session-state';
+import { cellsHaveEntries, emptyCells } from './reading-cells';
+import type { KeyTrustStatus } from './use-admin-key-trust';
+
+/**
+ * Recorder session lifecycle + persistence/synchronization (issue #68
+ * extraction from ReadingForm). This hook owns everything behind the
+ * encrypted local snapshot architecture (#67) and the frozen #76 server
+ * contract: loading/resuming the encrypted local session, reconciling it
+ * with the server, online creation, local-first commits, debounced draft
+ * sync, durable (queued offline) Finish, and the wipe that happens only
+ * after finalization + sync-complete acknowledgements. It never touches
+ * entry-control presentation state; the two entry resets the old inline
+ * code performed (clearing the numpad draft on commit, resetting focus
+ * after a completed Finish) arrive through `callbacksRef`.
+ */
+
+/** Frozen #76 contract mount; the legacy `/api/sessions` mount is not used by recorders. */
+const SESSIONS_BASE = '/api/readings/sessions';
+
+export type CreatedSession = {
+  id: string; hourSlot: string; deadline: string; snapshotVersion: number;
+  recordingStatus: string; syncStatus: string;
+};
+
+export interface RecorderSessionCallbacks {
+  /** Clear the manual numpad draft after a successful local commit. */
+  onCommitted?: () => void;
+  /** Reset entry focus/draft after a Finish wipe completed. */
+  onSessionCleared?: () => void;
+}
+
+function createDeviceId(): string {
+  const key = 'templog.device-id';
+  try {
+    const existing = localStorage.getItem(key);
+    if (existing && /^[0-9a-f-]{36}$/i.test(existing)) return existing;
+    const created = crypto.randomUUID(); localStorage.setItem(key, created); return created;
+  } catch { return crypto.randomUUID(); }
+}
+
+export function useRecorderSession(options: {
+  getUploadKey: (token: string) => Promise<string>;
+  keyTrustStatus: KeyTrustStatus;
+  callbacksRef: { current: RecorderSessionCallbacks | undefined };
+}) {
+  const { getUploadKey, keyTrustStatus, callbacksRef } = options;
+  const [deviceId] = useState(createDeviceId);
+  const [localStore] = useState<LocalSessionStore | null>(() => {
+    try { return createBrowserLocalSessionStore(); } catch { return null; }
+  });
+  const [loaded, setLoaded] = useState(false);
+  const [storageUnsupported, setStorageUnsupported] = useState(false);
+  const [localState, setLocalState] = useState<LocalSessionState | null>(null);
+  const localStateRef = useRef<LocalSessionState | null>(null);
+  const [resumedAtLoad, setResumedAtLoad] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [status, setStatus] = useState('');
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const queueRef = useRef<Promise<void>>(Promise.resolve());
+  const syncLatestRef = useRef<() => Promise<void>>(async () => undefined);
+  const syncTimerRef = useRef<number | undefined>(undefined);
+  const fallbackCells = useMemo(emptyCells, []);
+  const cells: LocalCells = localState?.cells ?? fallbackCells;
+  const finishRequested = localState?.finishRequested ?? false;
+  const pastDeadline = !!localState && nowTick >= Date.parse(localState.deadline);
+
+  function applyLocalState(next: LocalSessionState | null) {
+    localStateRef.current = next;
+    setLocalState(next);
+  }
+
+  function enqueue(operation: () => Promise<void>): Promise<void> {
+    const run = queueRef.current.then(operation, operation);
+    queueRef.current = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      const store = localStore;
+      if (!store) { setLoaded(true); return; }
+      // Registration feature test: IndexedDB + WebCrypto + non-exportable
+      // CryptoKey persistence. Failure means the update-browser path below;
+      // there is no plaintext or exportable-key fallback.
+      if (!(await probeBrowserLocalSessionStorage())) {
+        if (active) { setStorageUnsupported(true); setLoaded(true); }
+        return;
+      }
+      if (!active) return;
+      let existing: LocalSessionState | null = null;
+      try { existing = await store.load(deviceId); }
+      catch { if (active) setStatus('The saved session on this phone could not be read.'); }
+      if (!active) return;
+      if (existing) {
+        applyLocalState(existing);
+        setResumedAtLoad(true);
+        try {
+          const token = await getApiToken();
+          if (token) {
+            const response = await fetch(SESSIONS_BASE + '/' + existing.sessionId + '/state?deviceId=' + encodeURIComponent(deviceId), {
+              headers: { Authorization: 'Bearer ' + token }, cache: 'no-store',
+            });
+            const result = await response.json() as { session?: CreatedSession; error?: string; code?: string } & CreatedSession;
+            const serverSession = serverSessionOf(result) as CreatedSession | undefined;
+            if (response.ok && serverSession?.recordingStatus === 'finalized' && serverSession.syncStatus === 'complete') {
+              await store.clear(deviceId);
+              if (!active) return;
+              applyLocalState(null);
+              setResumedAtLoad(false);
+              setStatus('Session finished and uploaded.');
+            } else if (response.ok && serverSession?.recordingStatus === 'finalized' && serverSession.syncStatus === 'pending') {
+              const next = { ...existing, finishRequested: true };
+              applyLocalState(next);
+              await store.save(deviceId, next);
+              if (active) setStatus('This session was finalized on the server. Uploading the readings recorded in time.');
+            } else if (!response.ok && isRevokedStatus(response.status)) {
+              if (active) setStatus(REVOKED_SIGN_IN_MESSAGE);
+            } else if (!response.ok && response.status === 403) {
+              if (active) setStatus('This session belongs to another device. Continue on that device; its readings cannot be recovered here.');
+            }
+          }
+        } catch { /* Reconciliation retries on the next sync. */ }
+        if (!active) return;
+        if (localStateRef.current?.finishRequested) {
+          setStatus('Finish is saved on this phone and will upload when connection or sign-in returns.');
+        }
+      }
+      setLoaded(true);
+      const current = localStateRef.current;
+      if (needsSync(current)) {
+        void syncLatestRef.current();
+      }
+    })();
+    return () => { active = false; };
+    // localStore and deviceId are stable initial state.
+  }, []);
+
+  useEffect(() => {
+    const retry = () => { void syncLatestRef.current(); };
+    const onVisibility = () => { if (document.visibilityState === 'visible') void syncLatestRef.current(); };
+    window.addEventListener('online', retry);
+    document.addEventListener('visibilitychange', onVisibility);
+    const heartbeat = window.setInterval(() => {
+      if (needsSync(localStateRef.current)) void syncLatestRef.current();
+    }, 60_000);
+    const tick = window.setInterval(() => setNowTick(Date.now()), 30_000);
+    return () => {
+      window.removeEventListener('online', retry);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(heartbeat);
+      window.clearInterval(tick);
+      if (syncTimerRef.current) window.clearTimeout(syncTimerRef.current);
+    };
+    // syncLatest reads refs and stable initial state.
+  }, []);
+
+  function clearSyncTimer() {
+    if (syncTimerRef.current) {
+      window.clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = undefined;
+    }
+  }
+
+  function scheduleSync() {
+    clearSyncTimer();
+    syncTimerRef.current = window.setTimeout(() => {
+      syncTimerRef.current = undefined;
+      void syncLatest();
+    }, 2_000);
+  }
+
+  async function encryptStateEnvelope(state: LocalSessionState, token: string): Promise<EncryptedSession> {
+    const publicKey = await getUploadKey(token);
+    // buildSnapshotPayload drops any change recorded at/after the deadline,
+    // so post-deadline entries never enter an uploaded snapshot.
+    return encryptSession(buildSnapshotPayload(state), publicKey);
+  }
+
+  async function ensurePendingEnvelope(state: LocalSessionState, token: string): Promise<LocalSessionState> {
+    if (state.pendingEnvelope) return state;
+    const envelope = await encryptStateEnvelope(state, token);
+    const current = localStateRef.current;
+    if (!current || current.snapshotVersion !== state.snapshotVersion || current.pendingEnvelope) return current ?? state;
+    const next = { ...current, pendingEnvelope: envelope };
+    applyLocalState(next);
+    await localStore!.save(deviceId, next);
+    return next;
+  }
+
+  function syncLatest(): Promise<void> {
+    return enqueue(() => syncLatestLocked());
+  }
+
+  async function syncLatestLocked(): Promise<void> {
+    const store = localStore;
+    let state = localStateRef.current;
+    if (!store || !state) return;
+    if (state.finishRequested) { await attemptFinalizeLocked(); return; }
+    if (!state.pendingEnvelope && state.snapshotVersion === state.lastSyncedVersion) return;
+    clearSyncTimer();
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Sign-in is required to upload this session. Saved readings stay on this phone.');
+      state = await ensurePendingEnvelope(state, token);
+      const current = localStateRef.current;
+      if (!current || current.snapshotVersion !== state.snapshotVersion || !current.pendingEnvelope) return;
+      const envelope = current.pendingEnvelope;
+      // Frozen #76 draft upload. `wrappedKey` rides along so the manager can
+      // unwrap this snapshot's fresh session key; the server also accepts
+      // the legacy nested envelope, but recorders use the frozen shape.
+      const response = await fetch(SESSIONS_BASE + '/' + state.sessionId + '/draft', {
+        method: 'PUT', headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({
+          deviceId, snapshotVersion: state.snapshotVersion,
+          ciphertext: envelope.ciphertext, iv: envelope.iv, wrappedKey: envelope.wrappedKey,
+        }),
+      });
+      const result = await response.json() as SessionAckBody & { error?: string };
+      if (!response.ok) {
+        throw httpSyncError(response.status, conflictMessage(result.code, result.error ?? 'Could not sync the encrypted session draft.'), 'Could not sync the encrypted session draft.');
+      }
+      if (!draftAckAccepted(result)) throw new Error('The server has not confirmed this draft upload.');
+      const latest = localStateRef.current;
+      if (latest && latest.snapshotVersion === state.snapshotVersion) {
+        // A draft ack alone never deletes local data. If the server already
+        // finalized this session (deadline), queue the finalize handshake so
+        // the next sync confirms completion before anything is deleted.
+        const serverFinalized = result.recordingStatus === 'finalized';
+        const acked = {
+          ...latest, lastSyncedVersion: state.snapshotVersion, syncedEnvelope: envelope, pendingEnvelope: null,
+          finishRequested: latest.finishRequested || serverFinalized,
+        };
+        applyLocalState(acked);
+        await store.save(deviceId, acked);
+        if (serverFinalized && !latest.finishRequested) {
+          setStatus('This session was finalized on the server. Uploading the readings recorded in time.');
+          await attemptFinalizeLocked();
+        }
+      }
+    } catch (error) {
+      if (localStateRef.current && !localStateRef.current.finishRequested) {
+        setStatus(error instanceof Error ? error.message : 'Could not sync the encrypted session draft.');
+      }
+    }
+  }
+
+  syncLatestRef.current = syncLatest;
+
+  useEffect(() => {
+    if (keyTrustStatus !== 'trusted') return;
+    if (needsSync(localStateRef.current)) {
+      void syncLatestRef.current();
+    }
+  }, [keyTrustStatus]);
+
+  async function attemptFinalizeLocked(): Promise<void> {
+    const store = localStore;
+    let state = localStateRef.current;
+    if (!store || !state || !state.finishRequested) return;
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Sign-in is required to finish this session.');
+      // Frozen #76 sequence: finalize (carrying any outstanding snapshot),
+      // then sync-complete. Finalize alone leaves sync pending, so the
+      // encrypted local copy is deleted only after the sync-complete ack.
+      const finalizeBody: Record<string, unknown> = { deviceId };
+      if (state.snapshotVersion > 0) {
+        let envelope = state.pendingEnvelope;
+        if (!envelope && state.snapshotVersion === state.lastSyncedVersion && state.syncedEnvelope) {
+          envelope = state.syncedEnvelope;
+        }
+        if (!envelope) {
+          state = await ensurePendingEnvelope(state, token);
+          const current = localStateRef.current;
+          if (!current || current.snapshotVersion !== state.snapshotVersion || !current.pendingEnvelope) return;
+          state = current;
+          envelope = current.pendingEnvelope;
+        }
+        finalizeBody.snapshotVersion = state.snapshotVersion;
+        finalizeBody.ciphertext = envelope.ciphertext;
+        finalizeBody.iv = envelope.iv;
+        finalizeBody.wrappedKey = envelope.wrappedKey;
+      }
+      const response = await fetch(SESSIONS_BASE + '/' + state.sessionId + '/finalize', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify(finalizeBody),
+      });
+      const result = await response.json() as SessionAckBody & { error?: string };
+      if (!response.ok) {
+        throw httpSyncError(response.status, conflictMessage(result.code, result.error ?? 'Could not finish this session.'), 'Could not finish this session.');
+      }
+      if (!finalizeAckAccepted(result)) {
+        throw new Error('The server has not confirmed that this session is finalized.');
+      }
+      if (!syncCompleteAckAccepted(result)) {
+        const completeResponse = await fetch(SESSIONS_BASE + '/' + state.sessionId + '/sync-complete', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token },
+          body: JSON.stringify({ deviceId }),
+        });
+        const completeResult = await completeResponse.json() as SessionAckBody & { error?: string };
+        if (!completeResponse.ok) {
+          throw httpSyncError(completeResponse.status, conflictMessage(completeResult.code, completeResult.error ?? 'Could not confirm the upload.'), 'Could not confirm the upload.');
+        }
+        if (!syncCompleteAckAccepted(completeResult)) {
+          throw new Error('The server has not confirmed that this session is fully uploaded.');
+        }
+      }
+      clearSyncTimer();
+      await store.clear(deviceId);
+      applyLocalState(null);
+      setResumedAtLoad(false);
+      callbacksRef.current?.onSessionCleared?.();
+      setStatus('Session finished and uploaded.');
+    } catch (error) {
+      const current = localStateRef.current;
+      if (current?.finishRequested) {
+        const statusCode = (error as unknown as { status?: number }).status;
+        setStatus(
+          statusCode !== undefined && isRevokedStatus(statusCode)
+            ? REVOKED_SIGN_IN_MESSAGE
+            : 'Finish is saved on this phone and will upload when connection or sign-in returns.',
+        );
+      }
+    }
+  }
+
+  async function finishSession() {
+    const store = localStore;
+    const state = localStateRef.current;
+    if (!store || !state || saving || state.finishRequested || !cellsHaveEntries(state.cells)) return;
+    const next = { ...state, finishRequested: true };
+    setSaving(true);
+    setStatus('');
+    try {
+      await enqueue(() => store.save(deviceId, next));
+    } catch {
+      setStatus('This browser could not save the finished state on this phone.');
+      setSaving(false);
+      return;
+    }
+    applyLocalState(next);
+    clearSyncTimer();
+    await syncLatest();
+    setSaving(false);
+  }
+
+  function retryUpload() {
+    setSaving(true);
+    void syncLatest().finally(() => setSaving(false));
+  }
+
+  async function startSession(previousHour: boolean) {
+    const store = localStore;
+    if (!store || starting || localStateRef.current) return;
+    setStarting(true);
+    setStatus('');
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Sign-in is required to start a session.');
+      // Online creation handshake: the server assigns the session id, the
+      // authoritative UTC hour slot, and the deadline. No client UUID or
+      // device-clock slot is ever sent.
+      const response = await fetch(SESSIONS_BASE + '/create', {
+        method: 'POST', headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token },
+        body: JSON.stringify({ deviceId, previousHour }),
+      });
+      const result = await response.json() as { session?: CreatedSession; resumed?: boolean; error?: string; code?: string } & CreatedSession;
+      const created = serverSessionOf(result) as CreatedSession | undefined;
+      if (!response.ok || !created?.id || !created.hourSlot || !created.deadline) {
+        throw httpSyncError(
+          response.status,
+          conflictMessage(result.code, result.error ?? 'Could not start the session.'),
+          'Could not start the session.',
+        );
+      }
+      if (created.recordingStatus === 'finalized') {
+        throw new Error(conflictMessage('slot-finalized', 'This hour slot has already been finalized.'));
+      }
+      if (result.resumed && created.snapshotVersion > 0) {
+        // A resumed draft that already carries readings belongs to the
+        // prior device's encrypted local snapshot, which this device cannot
+        // decrypt. Surface that honestly instead of silently replacing the
+        // server draft with an empty local session.
+        throw new Error('This hour already has readings recorded on another device that cannot be recovered here. Continue on that device.');
+      }
+      const state: LocalSessionState = {
+        version: 1, sessionId: created.id, deviceId,
+        hourSlot: created.hourSlot, deadline: created.deadline,
+        cells: emptyCells(), snapshotVersion: 0, lastSyncedVersion: created.snapshotVersion ?? 0,
+        finishRequested: false, pendingEnvelope: null, syncedEnvelope: null,
+      };
+      await enqueue(() => store.save(deviceId, state));
+      if (localStateRef.current) return;
+      applyLocalState(state);
+      setResumedAtLoad(false);
+      setStatus('Session started for ' + new Date(state.hourSlot).toLocaleString() + '.');
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not start the session.');
+    } finally { setStarting(false); }
+  }
+
+  function editableNow(): boolean {
+    const state = localStateRef.current;
+    if (!localStore || storageUnsupported) {
+      setStatus('This browser cannot encrypt local session data. Update your browser to continue.');
+      return false;
+    }
+    if (!state) return false;
+    const message = entryBlockMessage(state, Date.now());
+    if (message) {
+      setStatus(message);
+      return false;
+    }
+    return true;
+  }
+
+  async function commitCells(nextCells: LocalCells): Promise<boolean> {
+    const store = localStore;
+    const state = localStateRef.current;
+    if (!store || !state || state.finishRequested) return false;
+    if (Date.now() >= Date.parse(state.deadline)) return false;
+    const next: LocalSessionState = {
+      ...state, cells: nextCells, snapshotVersion: state.snapshotVersion + 1, pendingEnvelope: null,
+    };
+    try {
+      await enqueue(() => store.save(deviceId, next));
+    } catch {
+      setStatus('This browser could not save this reading on this phone.');
+      return false;
+    }
+    applyLocalState(next);
+    callbacksRef.current?.onCommitted?.();
+    scheduleSync();
+    return true;
+  }
+
+  function getLocalState(): LocalSessionState | null {
+    return localStateRef.current;
+  }
+
+  return {
+    getLocalState,
+    localStore,
+    loaded,
+    storageUnsupported,
+    localState,
+    cells,
+    finishRequested,
+    pastDeadline,
+    resumedAtLoad,
+    starting,
+    saving,
+    setSaving,
+    status,
+    setStatus,
+    startSession,
+    finishSession,
+    retryUpload,
+    commitCells,
+    syncLatest,
+    editableNow,
+  };
+}
