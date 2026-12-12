@@ -290,7 +290,9 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     };
   }
 
-  // Finalization sweep (Vercel Cron invokes GET). Protected by the
+  // Finalization sweep (Vercel Schedule invokes GET; see vercel.json
+  // `schedules`, migrated from legacy `crons` which the Hobby plan limits to
+  // once per day while Schedules allow every 15 minutes). Protected by the
   // CRON_SECRET bearer token; fails closed with 503 when unset. Idempotent:
   // only drafts past their deadline transition, so re-runs finalize zero rows.
   const handleSweep: RequestHandler = async (request, response) => {
