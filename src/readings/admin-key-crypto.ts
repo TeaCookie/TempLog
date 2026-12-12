@@ -84,6 +84,10 @@ export function createRecoveryEnvelope(privateKeyPem: string, recoveryKey: strin
   return encryptPrivateKey(privateKeyBytesFromPem(privateKeyPem), recoveryKey);
 }
 
+// Seam for #69/#74: this passphrase release point and the biometric release
+// point in biometric-unlock.ts (`unlock`) both return the same private-key
+// PEM. Callers verify the key pair and own the unlocked-key lifecycle, so a
+// new proof or a lock timeout never changes what gets released here.
 export async function unlockWithPassphrase(envelope: KeyEnvelope, passphrase: string): Promise<string> {
   return pemFromBytes(await decryptPrivateKey(envelope, passphrase), 'PRIVATE KEY');
 }
