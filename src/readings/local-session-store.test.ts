@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  buildSnapshotPayload,
   createBrowserLocalSessionStore,
   createLocalSessionStore,
+  filterCellToWindow,
+  probeBrowserLocalSessionStorage,
+  probeLocalSessionStorage,
   UnsupportedLocalSessionStorageError,
   type LocalSessionState,
   type LocalSessionStorageAdapter,
@@ -84,4 +88,116 @@ test('a device without a stored key gets no local session', async () => {
 test('the browser store fails closed where IndexedDB is unavailable', () => {
   assert.equal(typeof globalThis.indexedDB, 'undefined');
   assert.throws(() => createBrowserLocalSessionStore(), UnsupportedLocalSessionStorageError);
+});
+
+test('stored snapshot carries its version and no plaintext anywhere at rest', async () => {
+  const { adapter, keys, snapshots } = memoryAdapter();
+  const store = createLocalSessionStore(adapter);
+  const state = sampleState();
+  await store.save(deviceId, state);
+  const stored = snapshots.get(deviceId)!;
+  assert.equal(stored.snapshotVersion, state.snapshotVersion);
+  assert.deepEqual(Object.keys(stored).sort(), ['ciphertext', 'iv', 'snapshotVersion']);
+  // Scan every persisted value (snapshots and key records) for plaintext.
+  const atRest = JSON.stringify([...snapshots.values()]) + JSON.stringify([...keys.entries()].map(([id, key]) => ({ id, extractable: key.extractable, usages: key.usages })));
+  for (const secret of ['-15.4', '15.4', '-16.4', state.sessionId, state.hourSlot, 'sample']) {
+    assert.equal(atRest.includes(secret), false, `plaintext leaked at rest: ${secret}`);
+  }
+  const key = keys.get(deviceId)!;
+  assert.equal(key.extractable, false);
+  assert.deepEqual([...key.usages].sort(), ['decrypt', 'encrypt']);
+  const algorithm = key.algorithm as unknown as { name: string; length: number };
+  assert.equal(algorithm.name, 'AES-GCM');
+  assert.equal(algorithm.length, 256);
+});
+
+test('saving a newer version overwrites the stored snapshot version', async () => {
+  const { adapter, snapshots } = memoryAdapter();
+  const store = createLocalSessionStore(adapter);
+  await store.save(deviceId, sampleState());
+  await store.save(deviceId, { ...sampleState(), snapshotVersion: 7 });
+  assert.equal(snapshots.get(deviceId)!.snapshotVersion, 7);
+  assert.equal((await store.load(deviceId))!.snapshotVersion, 7);
+});
+
+test('storage probe passes with a persistent non-exportable key adapter', async () => {
+  const { adapter } = memoryAdapter();
+  assert.equal(await probeLocalSessionStorage(adapter, deviceId), true);
+  // Second probe reuses the persisted key instead of generating a new one.
+  assert.equal(await probeLocalSessionStorage(adapter, deviceId), true);
+});
+
+test('storage probe fails closed when the adapter drops device keys', async () => {
+  const adapter: LocalSessionStorageAdapter = {
+    async getDeviceKey() { return undefined; },
+    async putDeviceKey() { /* silently dropped */ },
+    async getSnapshot() { return undefined; },
+    async putSnapshot() { /* dropped */ },
+    async deleteSnapshot() { /* dropped */ },
+  };
+  assert.equal(await probeLocalSessionStorage(adapter, deviceId), false);
+  await assert.rejects(createLocalSessionStore(adapter).save(deviceId, sampleState()), UnsupportedLocalSessionStorageError);
+});
+
+test('storage probe fails closed when the stored key is exportable', async () => {
+  const keys = new Map<string, CryptoKey>();
+  const adapter: LocalSessionStorageAdapter = {
+    async getDeviceKey(id) { return keys.get(id); },
+    async putDeviceKey(id) {
+      keys.set(id, await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt']));
+    },
+    async getSnapshot() { return undefined; },
+    async putSnapshot() { /* unused */ },
+    async deleteSnapshot() { /* unused */ },
+  };
+  assert.equal(await probeLocalSessionStorage(adapter, deviceId), false);
+});
+
+test('browser storage probe reports unsupported outside a browser', async () => {
+  assert.equal(await probeBrowserLocalSessionStorage(), false);
+});
+
+test('snapshot payload excludes changes recorded at or after the deadline', () => {
+  const state = sampleState();
+  state.cells[0] = {
+    temp: {
+      state: 'value', value: -10.0,
+      history: [
+        { state: 'value', value: -16.4, recordedAt: '2026-12-07T12:00:00.000Z' },
+        { state: 'value', value: -15.4, recordedAt: '2026-12-07T13:59:59.000Z' },
+        { state: 'value', value: -10.0, recordedAt: '2026-12-07T14:00:00.000Z' },
+        { state: 'value', value: -9.0, recordedAt: '2026-12-07T15:00:00.000Z' },
+      ],
+    },
+    product: {
+      state: 'empty',
+      history: [{ state: 'empty', recordedAt: '2026-12-07T14:30:00.000Z' }],
+    },
+  };
+  const payload = buildSnapshotPayload(state);
+  assert.deepEqual(payload.rows[0].temp, {
+    state: 'value', value: -15.4,
+    history: [
+      { state: 'value', value: -16.4, recordedAt: '2026-12-07T12:00:00.000Z' },
+      { state: 'value', value: -15.4, recordedAt: '2026-12-07T13:59:59.000Z' },
+    ],
+  });
+  // A cell whose only change is post-deadline becomes not-recorded.
+  assert.deepEqual(payload.rows[0].product, { state: 'not-recorded', history: [] });
+  assert.deepEqual(payload.rows[1].temp, { state: 'not-recorded', history: [] });
+});
+
+test('deadline filtering keeps the in-window empty state and drops bad timestamps', () => {
+  const deadline = Date.parse('2026-12-07T14:00:00.000Z');
+  assert.deepEqual(filterCellToWindow({
+    state: 'value', value: 1,
+    history: [
+      { state: 'empty', recordedAt: '2026-12-07T12:00:00.000Z' },
+      { state: 'value', value: 1, recordedAt: 'not-a-date' },
+    ],
+  }, deadline), {
+    state: 'empty',
+    history: [{ state: 'empty', recordedAt: '2026-12-07T12:00:00.000Z' }],
+  });
+  assert.deepEqual(filterCellToWindow(undefined, deadline), { state: 'not-recorded', history: [] });
 });

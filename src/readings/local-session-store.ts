@@ -21,7 +21,7 @@ export type LocalSessionState = {
   syncedEnvelope: EncryptedSession | null;
 };
 
-export type StoredLocalSnapshot = { iv: string; ciphertext: string };
+export type StoredLocalSnapshot = { iv: string; ciphertext: string; snapshotVersion: number };
 
 export interface LocalSessionStorageAdapter {
   getDeviceKey(deviceId: string): Promise<CryptoKey | undefined>;
@@ -51,7 +51,7 @@ export async function encryptLocalStateWithKey(key: CryptoKey, state: LocalSessi
   const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
   const plaintext = new TextEncoder().encode(JSON.stringify(state));
   const ciphertext = await subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext);
-  return { iv: toBase64Url(iv), ciphertext: toBase64Url(new Uint8Array(ciphertext)) };
+  return { iv: toBase64Url(iv), ciphertext: toBase64Url(new Uint8Array(ciphertext)), snapshotVersion: state.snapshotVersion };
 }
 
 function isLocalSessionState(value: unknown): value is LocalSessionState {
@@ -81,6 +81,78 @@ export async function decryptLocalStateWithKey(key: CryptoKey, stored: StoredLoc
   return state;
 }
 
+/**
+ * Complete-replacement snapshot payload uploaded to the server. Changes made
+ * at or after the session deadline never enter the payload: each cell keeps
+ * only its in-window history, and its current state falls back to the last
+ * in-window change (or not-recorded when there is none).
+ */
+export type SnapshotPayloadCell =
+  | { state: 'value'; value: number; history: CellChange[] }
+  | { state: 'empty'; history: CellChange[] }
+  | { state: 'not-recorded'; history: [] };
+
+export function filterCellToWindow(cell: RecordedCell | undefined, deadlineMs: number): SnapshotPayloadCell {
+  const history = (cell?.history ?? []).filter(change => {
+    const at = Date.parse(change.recordedAt);
+    return !Number.isNaN(at) && at < deadlineMs;
+  });
+  const last = history[history.length - 1];
+  if (!last) return { state: 'not-recorded', history: [] };
+  return last.state === 'value'
+    ? { state: 'value', value: last.value, history }
+    : { state: 'empty', history };
+}
+
+export function buildSnapshotPayload(state: LocalSessionState) {
+  const deadlineMs = Date.parse(state.deadline);
+  const rows = state.cells.map((row, index) => ({
+    number: index + 1,
+    temp: filterCellToWindow(row.temp, deadlineMs),
+    product: filterCellToWindow(row.product, deadlineMs),
+  }));
+  return { version: 1 as const, hourSlot: state.hourSlot, rows };
+}
+
+/**
+ * Registration feature test for encrypted local storage: WebCrypto must
+ * produce a non-exportable AES-GCM-256 key that survives a store/read round
+ * trip through the adapter and can encrypt/decrypt a probe message.
+ * Returns false (never throws) when any part is unsupported.
+ */
+export async function probeLocalSessionStorage(adapter: LocalSessionStorageAdapter, deviceId: string): Promise<boolean> {
+  try {
+    const subtle = assertSubtle();
+    const existing = await adapter.getDeviceKey(deviceId);
+    const key = existing ?? await subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+    if (!existing) await adapter.putDeviceKey(deviceId, key);
+    const stored = await adapter.getDeviceKey(deviceId);
+    if (!stored || stored.extractable) return false;
+    if (!stored.usages.includes('encrypt') || !stored.usages.includes('decrypt')) return false;
+    const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
+    const probe = new TextEncoder().encode('templog-storage-probe');
+    const ciphertext = await subtle.encrypt({ name: 'AES-GCM', iv }, stored, probe);
+    const roundTrip = await subtle.decrypt({ name: 'AES-GCM', iv }, stored, ciphertext);
+    return new TextDecoder().decode(roundTrip) === 'templog-storage-probe';
+  } catch {
+    return false;
+  }
+}
+
+const PROBE_DEVICE_ID = '00000000-0000-4000-8000-000000000001';
+
+/** Browser probe used at recorder registration/startup; false means the
+ *  update-browser path with no plaintext or exportable fallback. */
+export async function probeBrowserLocalSessionStorage(): Promise<boolean> {
+  if (typeof globalThis.indexedDB === 'undefined') return false;
+  try {
+    assertSubtle();
+  } catch {
+    return false;
+  }
+  return probeLocalSessionStorage(createIndexedDbLocalSessionStorageAdapter(), PROBE_DEVICE_ID);
+}
+
 export type LocalSessionStore = {
   load(deviceId: string): Promise<LocalSessionState | null>;
   save(deviceId: string, state: LocalSessionState): Promise<void>;
@@ -94,7 +166,14 @@ export function createLocalSessionStore(adapter: LocalSessionStorageAdapter): Lo
     const existing = await adapter.getDeviceKey(deviceId);
     if (existing) return existing;
     keyPromise ??= subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
-      .then(async key => { await adapter.putDeviceKey(deviceId, key); return key; });
+      .then(async key => {
+        await adapter.putDeviceKey(deviceId, key);
+        // Feature-test CryptoKey persistence: a browser that silently drops
+        // the stored key must fail closed, never fall back to plaintext.
+        const stored = await adapter.getDeviceKey(deviceId);
+        if (!stored || stored.extractable) throw new UnsupportedLocalSessionStorageError();
+        return stored;
+      });
     try {
       return await keyPromise;
     } finally {
@@ -175,12 +254,12 @@ export function createIndexedDbLocalSessionStorageAdapter(): LocalSessionStorage
     },
     async getSnapshot(deviceId) {
       const record = await withStore(SNAPSHOTS_STORE, 'readonly', store =>
-        idbRequest(store.get(deviceId) as IDBRequest<{ deviceId: string; iv: string; ciphertext: string } | undefined>));
-      return record ? { iv: record.iv, ciphertext: record.ciphertext } : undefined;
+        idbRequest(store.get(deviceId) as IDBRequest<{ deviceId: string; iv: string; ciphertext: string; snapshotVersion?: number } | undefined>));
+      return record ? { iv: record.iv, ciphertext: record.ciphertext, snapshotVersion: record.snapshotVersion ?? 0 } : undefined;
     },
     async putSnapshot(deviceId, snapshot) {
       await withStore(SNAPSHOTS_STORE, 'readwrite', async store => {
-        await idbRequest(store.put({ deviceId, iv: snapshot.iv, ciphertext: snapshot.ciphertext }));
+        await idbRequest(store.put({ deviceId, iv: snapshot.iv, ciphertext: snapshot.ciphertext, snapshotVersion: snapshot.snapshotVersion }));
       });
     },
     async deleteSnapshot(deviceId) {
