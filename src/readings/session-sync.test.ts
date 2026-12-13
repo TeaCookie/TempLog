@@ -10,7 +10,10 @@ import {
   mayDeleteLocalAfterFinalize,
   REVOKED_SIGN_IN_MESSAGE,
   serverSessionOf,
+  SYNC_DEBOUNCE_MS,
+  SYNC_HEARTBEAT_MS,
   syncCompleteAckAccepted,
+  syncDue,
 } from './session-sync.js';
 
 test('draft ack requires the frozen draft acknowledgement', () => {
@@ -115,6 +118,19 @@ test('stale/conflict codes pause sync for that version; other errors still retry
   const plain = httpSyncError(503, undefined, 'fallback');
   assert.equal(plain.code, undefined);
   assert.equal(plain.message, 'fallback');
+});
+
+test('offline sync schedule: ~2s debounce on save, 60s heartbeat, reconnect only with queued work (#21)', () => {
+  assert.equal(SYNC_DEBOUNCE_MS, 2_000);
+  assert.equal(SYNC_HEARTBEAT_MS, 60_000);
+  // A local commit always schedules a sync (work is pending by construction).
+  assert.equal(syncDue('save', true), true);
+  assert.equal(syncDue('save', false), true);
+  // Heartbeat and reconnect retry only an unsynchronized encrypted queue.
+  assert.equal(syncDue('heartbeat', true), true);
+  assert.equal(syncDue('heartbeat', false), false);
+  assert.equal(syncDue('reconnect', true), true);
+  assert.equal(syncDue('reconnect', false), false);
 });
 
 test('server session parsing prefers the nested session object', () => {
