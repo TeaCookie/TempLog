@@ -2,6 +2,12 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { Router } from 'express';
 import type { Pool } from 'pg';
 import type { RequestHandler } from 'express';
+import { purgeExpiredSessions, SESSION_RETENTION_DAYS, SESSION_RETENTION_MS, sessionRetentionCutoff } from '../retention.js';
+
+// The single retention window (#35, spec Section 9.1) lives in
+// server/retention.ts; #23 and #25-#27 import the same value/range from
+// there (re-exported here for sessions consumers).
+export { SESSION_RETENTION_DAYS, SESSION_RETENTION_MS, sessionRetentionCutoff };
 
 const CIPHERTEXT_LENGTH = 87_403; // base64url for 64 KiB padded plaintext plus the 16-byte GCM tag
 const WRAPPED_KEY_LENGTH = 342; // base64url for a 2048-bit RSA-OAEP wrapped AES-256 key
@@ -309,7 +315,10 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
   router.use(ensureSchema);
   const enforceRetention: RequestHandler = async (_request, response, next) => {
     try {
-      await pool.query("DELETE FROM sessions WHERE hour_slot < NOW() - INTERVAL '90 days'");
+      // Retention runs before every authorized session request (#35): expired
+      // rows (hour slot 90+ days old) are deleted with their ciphertext,
+      // metadata and wraps, so no later handler can read or recover them.
+      await purgeExpiredSessions(pool, now());
       next();
     } catch {
       response.status(503).json({ error: 'Session retention cleanup is unavailable' });
@@ -406,7 +415,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     }
     const nowDate = now();
     try {
-      await pool.query("DELETE FROM sessions WHERE hour_slot < NOW() - INTERVAL '90 days'");
+      const expiredDeleted = await purgeExpiredSessions(pool, nowDate);
       const result = await pool.query<SessionRow>(`
         UPDATE sessions /* sweep */
         SET recording_status = 'finalized', finalization_reason = 'deadline', finalized_at = $1, updated_at = $1
@@ -414,7 +423,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
         RETURNING id
       `, [nowDate.toISOString()]);
       response.set('Cache-Control', 'no-store').json({
-        ok: true, ack: 'sweep', finalizedCount: result.rows.length, sweptAt: nowDate.toISOString(),
+        ok: true, ack: 'sweep', finalizedCount: result.rows.length, expiredDeletedCount: expiredDeleted, sweptAt: nowDate.toISOString(),
       });
     } catch { response.status(503).json({ error: 'Finalization sweep failed' }); }
   };

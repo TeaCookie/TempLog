@@ -4,6 +4,7 @@ import type { Server } from 'node:http';
 import type { Pool } from 'pg';
 import { createApp } from './app.js';
 import { createFakeAuthService, createFirebaseAuthService, type FirebaseAdminAuth } from './auth.js';
+import { SESSION_RETENTION_MS } from './retention.js';
 
 process.env.NODE_ENV = 'test';
 
@@ -40,8 +41,8 @@ const database = {
     if (sql.trim() === 'BEGIN' || sql.trim() === 'COMMIT' || sql.trim() === 'ROLLBACK') {
       return { rows: [], rowCount: 0 };
     }
-    if (sql.includes("DELETE FROM sessions WHERE hour_slot < NOW()")) {
-      const cutoff = fakeNowMs - 90 * 24 * 60 * 60 * 1000;
+    if (sql.includes('DELETE FROM sessions WHERE hour_slot <')) {
+      const cutoff = values[0] !== undefined ? Date.parse(String(values[0])) : fakeNowMs - SESSION_RETENTION_MS;
       let removed = 0;
       for (const [id, row] of [...sessions.entries()]) {
         if (Date.parse(row.hour_slot) < cutoff) { sessions.delete(id); removed++; }
@@ -1098,4 +1099,47 @@ test('prior ciphertext and revert audit are deleted with the expired session (#3
 
   const gone = await fetch(`${base}/reverts`, { headers: { Authorization: `Bearer ${manager}` } });
   assert.equal(gone.status, 404);
+});
+
+test('retention is measured from the hour slot, not upload time, and deletes ciphertext and wraps (#35)', async () => {
+  // Hour slot 2026-12-12T08:00:00Z. Its uploaded_at is then moved to the
+  // boundary instant to look brand new; expiry must still follow the slot,
+  // never uploaded_at (#65).
+  const { token, sessionId, base } = await finalizedSessionAt('2026-12-12T08:20:00.000Z', 'Z');
+  const row = sessions.get(sessionId)!;
+  assert.equal(row.hour_slot, '2026-12-12T08:00:00.000Z');
+  assert.equal(row.ciphertext, 'Z'.repeat(87_403));
+  const manager = await login('manager@example.test', 'manager-password');
+  const replaced = await managerReplacement(base, manager, {
+    snapshotVersion: 2, envelope: envelopeV2('Y'), scope: { kind: 'session' },
+  });
+  assert.equal(replaced.status, 200);
+  assert.ok(sessions.get(sessionId)!.key_wraps);
+  sessions.get(sessionId)!.uploaded_at = new Date('2027-03-12T08:00:00.000Z');
+
+  // Exactly 90 days after the slot start: still retained (strict < cutoff).
+  await setClock('2027-03-12T08:00:00.000Z');
+  const atBoundary = await fetch(`${baseUrl}/api/sessions`, { headers: { Authorization: `Bearer ${manager}` } });
+  assert.equal(atBoundary.status, 200);
+  assert.equal(sessions.has(sessionId), true);
+
+  // One millisecond past the boundary: the next authorized request purges
+  // the row with its ciphertext, wraps and prior-ciphertext revert undo
+  // material, even though uploaded_at claims the session is new. After
+  // that no path (state, late upload, manager recovery) can reach it.
+  await setClock('2027-03-12T08:00:00.001Z');
+  const purged = await fetch(`${baseUrl}/api/sessions/${sessionId}/state?deviceId=${deviceA}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(purged.status, 404);
+  assert.equal(sessions.has(sessionId), false);
+  assert.equal(reverts.some(entry => entry.session_id === sessionId), false);
+
+  const lateUpload = await fetch(`${base}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 3, ...frozenSnapshot('L') }),
+  });
+  assert.equal(lateUpload.status, 404);
+  const recovery = await fetch(`${base}/reverts`, { headers: { Authorization: `Bearer ${manager}` } });
+  assert.equal(recovery.status, 404);
 });
