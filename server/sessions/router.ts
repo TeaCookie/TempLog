@@ -271,6 +271,34 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
         )
       `);
       await pool.query('CREATE INDEX IF NOT EXISTS cell_void_audit_cell_idx ON cell_void_audit (session_id, row_number, field, changed_at)');
+      // Manager revert undo/audit (#30, spec Section 8.5). Each accepted
+      // revert stores the prior live envelope (ciphertext, iv, wraps) in the
+      // same row that audits it (manager, timestamp, scope, outcome), so
+      // undo can replay the prior payload server-side as a new snapshot
+      // version. Prior ciphertexts exist only for undo; rows cascade-delete
+      // with the session at 90-day expiry. Revert records are not security
+      // events and never touch cell_voids/cell_void_audit (#72).
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS session_reverts (
+          id UUID PRIMARY KEY,
+          session_id UUID NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+          seq BIGSERIAL NOT NULL,
+          manager_uid TEXT NOT NULL,
+          manager_email TEXT,
+          scope JSONB NOT NULL,
+          outcome TEXT NOT NULL CHECK (outcome IN ('reverted', 'undone', 'rejected')),
+          prior_ciphertext TEXT,
+          prior_iv TEXT,
+          prior_wrapped_key TEXT,
+          prior_envelope_version INTEGER,
+          prior_key_wraps JSONB,
+          prior_snapshot_version INTEGER,
+          new_snapshot_version INTEGER,
+          undone_revert_id UUID,
+          changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        )
+      `);
+      await pool.query('CREATE INDEX IF NOT EXISTS session_reverts_session_idx ON session_reverts (session_id, changed_at, seq)');
     })();
     try {
       await schemaReady;
@@ -662,43 +690,171 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
   };
   router.post('/:id/sync-complete', requireRecorder, enforceRetention, handleSyncComplete);
 
-  // #30 hook (manager revert replacement, minimal): a manager may replace a
-  // sync-complete snapshot under a strictly bumped version. The replacement
-  // reopens sync as pending so delayed recorder snapshots carrying older
-  // versions are rejected as stale. Full revert/undo semantics belong to #30.
+  // Manager reverts (#30, spec Section 8.5): a revert rewrites the live
+  // session blob, distinct from a void annotation (#72). The manager browser
+  // decrypts a finalized session, deletes the target cells (session, row, or
+  // cell scope) so they return to not-recorded, re-encrypts wrapped for all
+  // current managers (envelope v2, #69), and uploads the replacement to
+  // PUT /:id/manager-replacement under a strictly bumped snapshot version.
+  // The swap is atomic: one transaction locks the session row, stores the
+  // prior envelope in session_reverts for undo only, audits the revert
+  // (manager, timestamp, scope, outcome; not a security event), and swaps
+  // live ciphertext/iv/wraps together while reopening sync as pending, so
+  // recorder snapshots at or below the pre-revert version stay stale and
+  // cannot resurrect reverted cells. POST /:id/revert-undo replays the
+  // stored prior payload as a new bumped version before session expiry;
+  // prior ciphertexts cascade-delete with the session at 90-day expiry.
+  // Void annotations (cell_voids/cell_void_audit) are never touched here.
+  type RevertScope =
+    | { kind: 'session' }
+    | { kind: 'row'; row: number }
+    | { kind: 'cell'; row: number; field: 'temp' | 'product' };
+  type RevertOutcome = 'reverted' | 'undone' | 'rejected';
+  type RevertRow = {
+    id: string; session_id: string; manager_uid: string; manager_email: string | null;
+    scope: RevertScope | string; outcome: RevertOutcome;
+    prior_ciphertext: string | null; prior_iv: string | null; prior_wrapped_key: string | null;
+    prior_envelope_version: number | null; prior_key_wraps: SessionKeyWrap[] | string | null;
+    prior_snapshot_version: number | null; new_snapshot_version: number | null;
+    undone_revert_id: string | null; changed_at: Date | string;
+  };
+  type RevertAuditInput = {
+    id?: string; sessionId: string; managerUid: string; managerEmail: string | null | undefined;
+    scope: RevertScope; outcome: RevertOutcome; prior: SessionRow | null;
+    priorSnapshotVersion: number | null; newSnapshotVersion: number | null;
+    undoneRevertId: string | null; changedAt: Date;
+  };
+
+  function parseRevertScope(value: unknown): RevertScope | null {
+    if (value === undefined) return { kind: 'session' };
+    if (!value || typeof value !== 'object') return null;
+    const scope = value as { kind?: unknown; row?: unknown; field?: unknown };
+    if (scope.kind === 'session') return { kind: 'session' };
+    const row = typeof scope.row === 'number' && Number.isInteger(scope.row) && scope.row >= 1 && scope.row <= 50
+      ? scope.row : null;
+    if (scope.kind === 'row' && row !== null) return { kind: 'row', row };
+    if (scope.kind === 'cell' && row !== null && (scope.field === 'temp' || scope.field === 'product')) {
+      return { kind: 'cell', row, field: scope.field };
+    }
+    return null;
+  }
+
+  function revertScopeOf(row: RevertRow): RevertScope {
+    if (typeof row.scope === 'string') {
+      try { return JSON.parse(row.scope) as RevertScope; } catch { return { kind: 'session' }; }
+    }
+    return row.scope;
+  }
+
+  function wrapsJsonParam(value: SessionKeyWrap[] | string | null | undefined): string | null {
+    if (!value) return null;
+    if (typeof value === 'string') {
+      try {
+        const parsed = JSON.parse(value) as unknown;
+        return Array.isArray(parsed) && parsed.length ? value : null;
+      } catch { return null; }
+    }
+    return value.length ? JSON.stringify(value) : null;
+  }
+
+  async function insertRevertAudit(query: SessionQuery, input: RevertAuditInput): Promise<string> {
+    const id = input.id ?? randomUUID();
+    const priorWraps = input.prior ? parseStoredWraps(input.prior) : [];
+    await query(
+      `INSERT INTO session_reverts /* revert-audit-insert */ (id,session_id,manager_uid,manager_email,scope,outcome,prior_ciphertext,prior_iv,prior_wrapped_key,prior_envelope_version,prior_key_wraps,prior_snapshot_version,new_snapshot_version,undone_revert_id,changed_at)
+       VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15)`,
+      [id, input.sessionId, input.managerUid, input.managerEmail ?? null, JSON.stringify(input.scope), input.outcome,
+        input.prior?.ciphertext ?? null, input.prior?.iv ?? null, input.prior?.wrapped_key ?? null,
+        input.prior?.envelope_version ?? null, priorWraps.length ? JSON.stringify(priorWraps) : null,
+        input.priorSnapshotVersion, input.newSnapshotVersion, input.undoneRevertId, input.changedAt.toISOString()],
+    );
+    return id;
+  }
+
   const handleManagerReplacement: RequestHandler = async (request, response) => {
     const id = request.params.id;
-    const body = request.body as { snapshotVersion?: unknown; ciphertext?: unknown; iv?: unknown; wrappedKey?: unknown; envelope?: SessionEnvelope } | undefined;
+    const body = request.body as { snapshotVersion?: unknown; ciphertext?: unknown; iv?: unknown; wrappedKey?: unknown; envelope?: SessionEnvelope; scope?: unknown } | undefined;
     const snapshot = parseSnapshot(body);
+    const scope = parseRevertScope(body?.scope);
     if (typeof id !== 'string' || !UUID_PATTERN.test(id) || !snapshot) {
       response.status(400).json({ error: 'A valid snapshot version and fixed-size encrypted session are required' });
       return;
     }
+    if (!scope) {
+      response.status(400).json({ error: 'A revert scope must be a session, a row (1-50), or a cell (row 1-50, temp or product)', code: 'invalid-revert-scope' });
+      return;
+    }
     const nowDate = now();
+    const managerUid = request.authUser!.uid;
+    const managerEmail = request.authUser!.email;
+    const rejectRevert = async (status: number, payload: Record<string, unknown>) => {
+      try {
+        await insertRevertAudit(
+          ((sql: string, values?: unknown[]) => pool.query(sql, values)) as SessionQuery,
+          { sessionId: id, managerUid, managerEmail, scope, outcome: 'rejected', prior: null, priorSnapshotVersion: null, newSnapshotVersion: null, undoneRevertId: null, changedAt: nowDate },
+        );
+      } catch { /* the rejection below stays authoritative if audit storage fails */ }
+      response.status(status).json(payload);
+    };
     try {
-      const result = await pool.query<SessionRow>(`SELECT ${SESSION_COLUMNS},account_uid FROM sessions WHERE id = $1`, [id]);
-      const loaded = result.rows[0];
-      if (!loaded) { response.status(404).json({ error: 'Session not found' }); return; }
-      const row = await lazyFinalize(loaded, nowDate);
-      if (snapshot.snapshotVersion <= row.snapshot_version) {
-        response.status(409).json({ error: 'Manager replacement requires a higher snapshot version', code: 'snapshot-version-conflict', currentVersion: row.snapshot_version });
+      const loaded = await loadSessionForManager(id, nowDate);
+      if ('error' in loaded) { response.status(loaded.status).json({ error: loaded.error }); return; }
+      if (loaded.row.recording_status !== 'finalized') {
+        await rejectRevert(409, { error: 'Sessions cannot be reverted while still a draft', code: 'session-not-finalized', currentVersion: loaded.row.snapshot_version, recordingStatus: loaded.row.recording_status });
         return;
       }
-      const updated = await pool.query<SessionRow>(`
-        UPDATE sessions /* manager-replacement */
-        SET wrapped_key = CASE WHEN $7::int = 2 THEN NULL WHEN $2::text IS NOT NULL THEN $2::text ELSE wrapped_key END,
-          envelope_version = CASE WHEN $7::int IS NOT NULL THEN $7::int ELSE envelope_version END,
-          key_wraps = CASE WHEN $7::int = 2 THEN $8::jsonb WHEN $2::text IS NOT NULL THEN NULL ELSE key_wraps END,
-          iv = $3, ciphertext = $4, snapshot_version = $5,
-          sync_status = 'pending', sync_completed_at = NULL, updated_at = $6
-        WHERE id = $1 AND snapshot_version < $5
-        RETURNING ${SESSION_COLUMNS}
-      `, [id, snapshot.wrappedKey, snapshot.iv, snapshot.ciphertext, snapshot.snapshotVersion, nowDate.toISOString(), snapshot.envelopeVersion, snapshot.wraps ? JSON.stringify(snapshot.wraps) : null]);
-      if (!updated.rows[0]) {
-        response.status(409).json({ error: 'This snapshot conflicts with the stored session', code: 'snapshot-version-conflict', currentVersion: row.snapshot_version });
+      if (snapshot.snapshotVersion <= loaded.row.snapshot_version) {
+        await rejectRevert(409, { error: 'Manager replacement requires a higher snapshot version', code: 'snapshot-version-conflict', currentVersion: loaded.row.snapshot_version });
         return;
       }
-      const stored = updated.rows[0];
+      if (!loaded.row.ciphertext) {
+        await rejectRevert(409, { error: 'This session has no stored snapshot to revert', code: 'no-live-snapshot', currentVersion: loaded.row.snapshot_version });
+        return;
+      }
+      const revertId = randomUUID();
+      const outcome = await withSessionTransaction(async query => {
+        const lockedResult = await query(
+          `SELECT ${SESSION_COLUMNS},account_uid FROM sessions /* revert-lock-session */ WHERE id = $1 FOR UPDATE`,
+          [id],
+        ) as unknown as { rows: SessionRow[] };
+        const locked = lockedResult.rows[0];
+        if (!locked) return { notFound: true as const };
+        if (locked.recording_status !== 'finalized') return { draft: true as const, currentVersion: locked.snapshot_version };
+        if (snapshot.snapshotVersion <= locked.snapshot_version) return { versionConflict: true as const, currentVersion: locked.snapshot_version };
+        if (!locked.ciphertext) return { noLiveSnapshot: true as const, currentVersion: locked.snapshot_version };
+        const priorEnvelope: SessionRow = { ...locked };
+        const updated = await query(`
+          UPDATE sessions /* manager-replacement */
+          SET wrapped_key = CASE WHEN $7::int = 2 THEN NULL WHEN $2::text IS NOT NULL THEN $2::text ELSE wrapped_key END,
+            envelope_version = CASE WHEN $7::int IS NOT NULL THEN $7::int ELSE envelope_version END,
+            key_wraps = CASE WHEN $7::int = 2 THEN $8::jsonb WHEN $2::text IS NOT NULL THEN NULL ELSE key_wraps END,
+            iv = $3, ciphertext = $4, snapshot_version = $5,
+            sync_status = 'pending', sync_completed_at = NULL, updated_at = $6
+          WHERE id = $1 AND snapshot_version < $5
+          RETURNING ${SESSION_COLUMNS}
+        `, [id, snapshot.wrappedKey, snapshot.iv, snapshot.ciphertext, snapshot.snapshotVersion, nowDate.toISOString(), snapshot.envelopeVersion, snapshot.wraps ? JSON.stringify(snapshot.wraps) : null]) as unknown as { rows: SessionRow[] };
+        if (!updated.rows[0]) return { versionConflict: true as const, currentVersion: locked.snapshot_version };
+        await insertRevertAudit(query, {
+          id: revertId, sessionId: id, managerUid, managerEmail, scope, outcome: 'reverted',
+          prior: priorEnvelope, priorSnapshotVersion: locked.snapshot_version,
+          newSnapshotVersion: snapshot.snapshotVersion, undoneRevertId: null, changedAt: nowDate,
+        });
+        return { stored: updated.rows[0] };
+      });
+      if ('notFound' in outcome) { response.status(404).json({ error: 'Session not found' }); return; }
+      if ('draft' in outcome) {
+        await rejectRevert(409, { error: 'Sessions cannot be reverted while still a draft', code: 'session-not-finalized', currentVersion: outcome.currentVersion });
+        return;
+      }
+      if ('versionConflict' in outcome) {
+        await rejectRevert(409, { error: 'Manager replacement requires a higher snapshot version', code: 'snapshot-version-conflict', currentVersion: outcome.currentVersion });
+        return;
+      }
+      if ('noLiveSnapshot' in outcome) {
+        await rejectRevert(409, { error: 'This session has no stored snapshot to revert', code: 'no-live-snapshot', currentVersion: outcome.currentVersion });
+        return;
+      }
+      const stored = outcome.stored;
       response.set('Cache-Control', 'no-store').json({
         ack: 'manager-replacement' as const,
         snapshotVersion: stored.snapshot_version,
@@ -707,10 +863,135 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
         finalizedAt: isoOrNull(stored.finalized_at),
         finalizationReason: stored.finalization_reason,
         managerReplacement: true,
+        scope,
+        outcome: 'reverted' as const,
+        revertId,
       });
     } catch { response.status(503).json({ error: 'Could not save the manager replacement' }); }
   };
   router.put('/:id/manager-replacement', requireManager, enforceRetention, handleManagerReplacement);
+
+  const handleRevertUndo: RequestHandler = async (request, response) => {
+    const id = request.params.id;
+    if (typeof id !== 'string' || !UUID_PATTERN.test(id)) {
+      response.status(400).json({ error: 'A valid session is required', code: 'invalid-revert' });
+      return;
+    }
+    const nowDate = now();
+    const managerUid = request.authUser!.uid;
+    const managerEmail = request.authUser!.email;
+    try {
+      const loaded = await loadSessionForManager(id, nowDate);
+      if ('error' in loaded) { response.status(loaded.status).json({ error: loaded.error }); return; }
+      if (loaded.row.recording_status !== 'finalized') {
+        response.status(409).json({ error: 'Sessions cannot be reverted while still a draft, so there is nothing to undo', code: 'session-not-finalized', currentVersion: loaded.row.snapshot_version, recordingStatus: loaded.row.recording_status });
+        return;
+      }
+      const outcome = await withSessionTransaction(async query => {
+        const lockedResult = await query(
+          `SELECT ${SESSION_COLUMNS},account_uid FROM sessions /* revert-lock-session */ WHERE id = $1 FOR UPDATE`,
+          [id],
+        ) as unknown as { rows: SessionRow[] };
+        const locked = lockedResult.rows[0];
+        if (!locked) return { notFound: true as const };
+        if (locked.recording_status !== 'finalized') return { draft: true as const, currentVersion: locked.snapshot_version };
+        const candidateResult = await query(
+          `SELECT id,session_id,manager_uid,manager_email,scope,outcome,prior_ciphertext,prior_iv,prior_wrapped_key,prior_envelope_version,prior_key_wraps,prior_snapshot_version,new_snapshot_version,undone_revert_id,changed_at
+           FROM session_reverts /* revert-undo-candidate */
+           WHERE session_id = $1 AND outcome = 'reverted' AND prior_ciphertext IS NOT NULL
+             AND id NOT IN (SELECT undone_revert_id FROM session_reverts WHERE outcome = 'undone' AND undone_revert_id IS NOT NULL)
+           ORDER BY changed_at DESC, seq DESC LIMIT 1`,
+          [id],
+        ) as unknown as { rows: RevertRow[] };
+        const candidate = candidateResult.rows[0];
+        if (!candidate) return { noUndo: true as const, currentVersion: locked.snapshot_version };
+        const newVersion = locked.snapshot_version + 1;
+        const priorEnvelope: SessionRow = { ...locked };
+        const updated = await query(`
+          UPDATE sessions /* revert-undo */
+          SET wrapped_key = $2, envelope_version = $3, key_wraps = $4::jsonb,
+            iv = $5, ciphertext = $6, snapshot_version = $7,
+            sync_status = 'pending', sync_completed_at = NULL, updated_at = $8
+          WHERE id = $1 AND snapshot_version < $7
+          RETURNING ${SESSION_COLUMNS}
+        `, [id, candidate.prior_wrapped_key, candidate.prior_envelope_version, wrapsJsonParam(candidate.prior_key_wraps), candidate.prior_iv, candidate.prior_ciphertext, newVersion, nowDate.toISOString()]) as unknown as { rows: SessionRow[] };
+        if (!updated.rows[0]) return { versionConflict: true as const, currentVersion: locked.snapshot_version };
+        const undoId = randomUUID();
+        const scope = revertScopeOf(candidate);
+        await insertRevertAudit(query, {
+          id: undoId, sessionId: id, managerUid, managerEmail, scope, outcome: 'undone',
+          prior: priorEnvelope, priorSnapshotVersion: locked.snapshot_version,
+          newSnapshotVersion: newVersion, undoneRevertId: candidate.id, changedAt: nowDate,
+        });
+        return { stored: updated.rows[0], undoId, undoneRevertId: candidate.id, scope };
+      });
+      if ('notFound' in outcome) { response.status(404).json({ error: 'Session not found' }); return; }
+      if ('draft' in outcome) {
+        response.status(409).json({ error: 'Sessions cannot be reverted while still a draft, so there is nothing to undo', code: 'session-not-finalized', currentVersion: outcome.currentVersion });
+        return;
+      }
+      if ('noUndo' in outcome) {
+        response.status(409).json({ error: 'There is no revert to undo for this session', code: 'no-revert-to-undo', currentVersion: outcome.currentVersion });
+        return;
+      }
+      if ('versionConflict' in outcome) {
+        response.status(409).json({ error: 'This snapshot conflicts with the stored session', code: 'snapshot-version-conflict', currentVersion: outcome.currentVersion });
+        return;
+      }
+      const stored = outcome.stored;
+      response.set('Cache-Control', 'no-store').json({
+        ack: 'revert-undo' as const,
+        snapshotVersion: stored.snapshot_version,
+        recordingStatus: stored.recording_status,
+        syncStatus: stored.sync_status,
+        finalizedAt: isoOrNull(stored.finalized_at),
+        finalizationReason: stored.finalization_reason,
+        managerReplacement: true,
+        scope: outcome.scope,
+        outcome: 'undone' as const,
+        revertId: outcome.undoId,
+        undoneRevertId: outcome.undoneRevertId,
+      });
+    } catch { response.status(503).json({ error: 'Could not undo the revert' }); }
+  };
+  router.post('/:id/revert-undo', requireManager, enforceRetention, handleRevertUndo);
+
+  // Revert audit inspection (#30): manager, timestamp, scope, and outcome
+  // per entry, retained with the session. Prior ciphertexts/wraps are
+  // server-side undo material only and are never returned here.
+  const handleListReverts: RequestHandler = async (request, response) => {
+    const id = request.params.id;
+    if (typeof id !== 'string' || !UUID_PATTERN.test(id)) {
+      response.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    try {
+      const loaded = await loadSessionForManager(id, now());
+      if ('error' in loaded) { response.status(loaded.status).json({ error: loaded.error }); return; }
+      const result = await pool.query<RevertRow>(
+        `SELECT id,session_id,manager_uid,manager_email,scope,outcome,prior_snapshot_version,new_snapshot_version,undone_revert_id,changed_at
+         FROM session_reverts /* revert-list */ WHERE session_id = $1 ORDER BY changed_at ASC, seq ASC`,
+        [id],
+      );
+      response.set('Cache-Control', 'no-store').json({
+        sessionId: id,
+        recordingStatus: loaded.row.recording_status,
+        snapshotVersion: loaded.row.snapshot_version,
+        reverts: result.rows.map(row => ({
+          id: row.id,
+          managerUid: row.manager_uid,
+          managerEmail: row.manager_email,
+          scope: revertScopeOf(row),
+          outcome: row.outcome,
+          priorSnapshotVersion: row.prior_snapshot_version,
+          newSnapshotVersion: row.new_snapshot_version,
+          undoneRevertId: row.undone_revert_id,
+          changedAt: isoOrNull(row.changed_at),
+        })),
+      });
+    } catch { response.status(503).json({ error: 'Could not load the revert audit history' }); }
+  };
+  router.get('/:id/reverts', requireManager, enforceRetention, handleListReverts);
 
   // Manager voiding (#72, spec Sections 8.1-8.4): reversible review
   // annotations stored unencrypted against (session, row, field), separate
@@ -730,7 +1011,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     manager_uid: string; manager_email: string | null;
     previous_voided: boolean; new_voided: boolean; changed_at: Date | string;
   };
-  type VoidQuery = (sql: string, values?: unknown[]) => Promise<{ rows: never[]; rowCount: number | null }>;
+  type SessionQuery = (sql: string, values?: unknown[]) => Promise<{ rows: never[]; rowCount: number | null }>;
 
   function parseCellRef(rowParam: string | string[] | undefined, fieldParam: string | string[] | undefined):
     { row: number; field: 'temp' | 'product' } | null {
@@ -750,12 +1031,12 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     return { row: await lazyFinalize(loaded, nowDate) };
   }
 
-  async function withVoidTransaction<T>(work: (query: VoidQuery) => Promise<T>): Promise<T> {
+  async function withSessionTransaction<T>(work: (query: SessionQuery) => Promise<T>): Promise<T> {
     const connectable = pool as unknown as {
-      connect?: () => Promise<{ query: VoidQuery; release(): void }>;
+      connect?: () => Promise<{ query: SessionQuery; release(): void }>;
     };
     if (typeof connectable.connect !== 'function') {
-      return work(((sql: string, values?: unknown[]) => pool.query(sql, values)) as VoidQuery);
+      return work(((sql: string, values?: unknown[]) => pool.query(sql, values)) as SessionQuery);
     }
     const client = await connectable.connect();
     try {
@@ -801,7 +1082,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
         response.status(409).json({ error: 'Cells cannot be voided while the session is still a draft', code: 'session-not-finalized', recordingStatus: loaded.row.recording_status });
         return;
       }
-      const outcome = await withVoidTransaction(async query => {
+      const outcome = await withSessionTransaction(async query => {
         const locked = await query(
           'SELECT recording_status FROM sessions /* void-lock-session */ WHERE id = $1 FOR UPDATE',
           [id],
@@ -813,21 +1094,25 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
         ) as unknown as { rows: Array<{ voided: boolean }>; rowCount: number | null };
         const previousVoided = current.rows[0]?.voided ?? false;
         const changed = desired !== previousVoided;
+        // Only an actual state change writes: it appends the audit row and
+        // moves the stored attribution. A no-op repeat of the current state
+        // leaves both untouched, so the recorded updater stays the manager
+        // who last changed the cell (matching the audit history).
         if (changed) {
           await query(
             `INSERT INTO cell_void_audit /* void-audit-insert */ (id, session_id, row_number, field, manager_uid, manager_email, previous_voided, new_voided, changed_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
             [randomUUID(), id, cell.row, cell.field, managerUid, managerEmail, previousVoided, desired, nowDate.toISOString()],
           );
+          await query(
+            `INSERT INTO cell_voids /* void-upsert */ (session_id, row_number, field, voided, updated_by, updated_by_email, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (session_id, row_number, field)
+             DO UPDATE SET voided = EXCLUDED.voided, updated_by = EXCLUDED.updated_by,
+               updated_by_email = EXCLUDED.updated_by_email, updated_at = EXCLUDED.updated_at`,
+            [id, cell.row, cell.field, desired, managerUid, managerEmail, nowDate.toISOString()],
+          );
         }
-        await query(
-          `INSERT INTO cell_voids /* void-upsert */ (session_id, row_number, field, voided, updated_by, updated_by_email, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
-           ON CONFLICT (session_id, row_number, field)
-           DO UPDATE SET voided = EXCLUDED.voided, updated_by = EXCLUDED.updated_by,
-             updated_by_email = EXCLUDED.updated_by_email, updated_at = EXCLUDED.updated_at`,
-          [id, cell.row, cell.field, desired, managerUid, managerEmail, nowDate.toISOString()],
-        );
         return { draft: false as const, previousVoided, changed };
       });
       if (outcome.draft) {

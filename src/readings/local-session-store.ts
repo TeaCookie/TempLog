@@ -16,6 +16,10 @@ export type LocalSessionState = {
   cells: LocalCells;
   snapshotVersion: number;
   lastSyncedVersion: number;
+  // Version the server last rejected with a stale/conflict 409. Retrying the
+  // identical snapshot can never succeed, so sync pauses for this version
+  // (local readings stay on the device) until a new commit bumps past it.
+  syncBlockedVersion?: number;
   finishRequested: boolean;
   pendingEnvelope: EncryptedSession | null;
   syncedEnvelope: EncryptedSession | null;
@@ -65,6 +69,7 @@ function isLocalSessionState(value: unknown): value is LocalSessionState {
     Array.isArray(state.cells) && state.cells.length === ROW_COUNT &&
     Number.isInteger(state.snapshotVersion) && (state.snapshotVersion as number) >= 0 &&
     Number.isInteger(state.lastSyncedVersion) && (state.lastSyncedVersion as number) >= 0 &&
+    (state.syncBlockedVersion === undefined || (Number.isInteger(state.syncBlockedVersion) && (state.syncBlockedVersion as number) >= 0)) &&
     typeof state.finishRequested === 'boolean' &&
     (state.syncedEnvelope === null || (typeof state.syncedEnvelope === 'object' && state.syncedEnvelope !== null));
 }

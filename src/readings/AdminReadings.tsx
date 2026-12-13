@@ -11,7 +11,13 @@ import {
   type VoidAnnotation,
   type VoidAuditEntry,
 } from './voiding';
-import { runRewrapOperation, type RewrapApi } from './rewrap-client';
+import {
+  runRevertUndo,
+  runSessionRevert,
+  runRewrapOperation,
+  type RevertScope,
+  type RewrapApi,
+} from './rewrap-client';
 
 type EncryptedSessionRecord = {
   id: string; accountId: string; deviceId: string; hourSlot: string;
@@ -41,6 +47,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
   const [status, setStatus] = React.useState('');
   const [loading, setLoading] = React.useState(false);
   const [rewrapping, setRewrapping] = React.useState(false);
+  const [reverting, setReverting] = React.useState('');
 
   async function loadSessions() {
     setLoading(true); setStatus(''); setSessions([]); setVoidsBySession({}); setAuditByCell({});
@@ -119,6 +126,66 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
     finally { setBusyCell(''); }
   }
 
+  function makeApi(token: string): RewrapApi {
+    return {
+      async request<T>(path: string, init?: RequestInit): Promise<T> {
+        const response = await fetch(path, {
+          ...init,
+          headers: { Authorization: 'Bearer ' + token, ...(init?.headers ?? {}) },
+          cache: 'no-store',
+        });
+        const result = await response.json() as { error?: string };
+        if (!response.ok) throw new Error(result.error ?? 'Request failed.');
+        return result as T;
+      },
+    };
+  }
+
+  async function fetchCurrentManagers(api: RewrapApi) {
+    const publicKeys = await api.request<{
+      managers?: Array<{ managerIdentityId: string; publicKeyPem: string; keyId?: string }>;
+    }>('/api/readings/public-key');
+    if (!publicKeys.managers?.length) throw new Error('No current manager keys are available.');
+    return publicKeys.managers;
+  }
+
+  async function revertSession(record: EncryptedSessionRecord, scope: RevertScope) {
+    if (!managerIdentityId || reverting) return;
+    const label = scope.kind === 'session' ? 'the whole session' : scope.kind === 'row' ? `row ${scope.row}` : `row ${scope.row} ${scope.field}`;
+    setReverting(label); setStatus('');
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Your sign-in has expired.');
+      const api = makeApi(token);
+      const targetManagers = await fetchCurrentManagers(api);
+      const ack = await runSessionRevert(api, {
+        sessionId: record.id,
+        currentVersion: record.snapshotVersion,
+        envelope: record.envelope,
+        privateKeyPem,
+        ownManagerIdentityId: managerIdentityId,
+        targetManagers,
+        scope,
+      });
+      await loadSessions();
+      setStatus(`Reverted ${label} in the ${record.hourSlot} session. Snapshot version ${ack.snapshotVersion} is live; undo is available until the session expires.`);
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not revert the session.'); }
+    finally { setReverting(''); }
+  }
+
+  async function undoRevert(record: EncryptedSessionRecord) {
+    if (reverting) return;
+    setReverting('undo'); setStatus('');
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Your sign-in has expired.');
+      const ack = await runRevertUndo(makeApi(token), { sessionId: record.id });
+      await loadSessions();
+      setStatus(`Undid the last revert for the ${record.hourSlot} session. Snapshot version ${ack.snapshotVersion} is live.`);
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not undo the revert.'); }
+    finally { setReverting(''); }
+  }
+
   function cellLabel(state: string, value: number | undefined, voided: boolean): string {
     const label = state === 'value' ? value + ' °C' : state === 'empty' ? 'Empty' : 'Not recorded';
     return voided ? label + ' (void, excluded)' : label;
@@ -193,7 +260,13 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
               {' · '}Product average: {formatAverage(summary.product.average)} ({summary.product.counted} counted
               {summary.product.voidedValues > 0 ? `, ${summary.product.voidedValues} voided excluded` : ''})
             </p>
-            {!finalized && <p>Voiding is available after this session is finalized.</p>}
+            {!finalized && <p>Voiding and reverts are available after this session is finalized.</p>}
+            {finalized && managerIdentityId && (
+              <p>
+                <button type="button" disabled={!!reverting} onClick={() => void revertSession(record, { kind: 'session' })}>Revert whole session</button>{' '}
+                <button type="button" disabled={!!reverting} onClick={() => void undoRevert(record)}>Undo last revert</button>
+              </p>
+            )}
             <ol>
               {payload.rows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded' || isVoided(voids, row.number, 'temp') || isVoided(voids, row.number, 'product')).map(row => (
                 <li key={row.number}>
@@ -212,6 +285,14 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
                           onClick={() => void setCellVoid(record.id, row.number, field, !voided)}
                         >
                           {voided ? 'Restore' : 'Void'}
+                        </button>{' '}
+                        <button
+                          type="button"
+                          disabled={!finalized || !managerIdentityId || !!reverting || cell.state === 'not-recorded'}
+                          title={finalized ? undefined : 'Finalize the session before reverting'}
+                          onClick={() => void revertSession(record, { kind: 'cell', row: row.number, field })}
+                        >
+                          Revert
                         </button>{' '}
                         <button type="button" disabled={busyCell === auditKey} onClick={() => void loadAuditHistory(record.id, row.number, field)}>
                           Audit history
@@ -237,6 +318,14 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
                       <li key={String(field)}>{String(field)} history: {(cell as SessionPayload['rows'][number]['temp']).history.length} changes</li>
                     ))}
                   </ul>
+                  <button
+                    type="button"
+                    disabled={!finalized || !managerIdentityId || !!reverting}
+                    title={finalized ? undefined : 'Finalize the session before reverting'}
+                    onClick={() => void revertSession(record, { kind: 'row', row: row.number })}
+                  >
+                    Revert row {row.number}
+                  </button>
                 </li>
               ))}
             </ol>

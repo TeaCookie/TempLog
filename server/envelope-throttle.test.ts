@@ -13,7 +13,7 @@ import {
   type KeyEnvelope,
 } from './manager-identities.js';
 
-type EventRow = { actor_uid: string; action: string; outcome: string; created_at: Date };
+type EventRow = { actor_uid: string; action: string; outcome: string; event_class?: string; created_at: Date };
 type IdentityRow = Record<string, unknown>;
 
 function fakeStore() {
@@ -23,8 +23,8 @@ function fakeStore() {
 
   async function handle(sql: string, values: unknown[] = []): Promise<{ rows: Array<Record<string, unknown>>; rowCount: number }> {
     if (sql.includes('INSERT INTO security_events')) {
-      const [actor_uid, , action, outcome] = values as string[];
-      events.push({ actor_uid, action, outcome, created_at: clock });
+      const [actor_uid, , action, outcome, , eventClass] = values as string[];
+      events.push({ actor_uid, action, outcome, event_class: eventClass, created_at: clock });
       return { rows: [{ id: 'evt' }], rowCount: 1 };
     }
     if (sql.includes('COUNT(*)') && sql.includes('FROM security_events')) {
@@ -112,6 +112,10 @@ test('envelope fetches are throttled per account and audited as routine events',
   assert.equal(store.events.filter(event => event.outcome === 'allowed').length, 4);
   assert.equal(store.events.filter(event => event.outcome === 'throttled').length, 1);
   assert.ok(store.events.every(event => event.action === ENVELOPE_FETCH_ACTION));
+  // Envelope-fetch audits are routine events (90-day retention, issue #74):
+  // the writer must populate event_class so purgeRoutineSecurityEvents and
+  // GET /security-events classify them instead of leaving NULL.
+  assert.ok(store.events.every(event => event.event_class === 'routine'));
 
   // Once the oldest allowed fetch leaves the window, fetches pass again.
   const later = new Date(t0.getTime() + ENVELOPE_FETCH_WINDOW_MS + 1000);
@@ -155,6 +159,9 @@ test('recovery rotation replaces both envelopes on the same identity and audits 
   assert.equal(rotated?.passphraseEnvelope.encryptedPrivateKey, 'C'.repeat(1600));
   assert.equal(rotated?.recoveryEnvelope?.encryptedPrivateKey, 'D'.repeat(1600), 'previous recovery envelope replaced');
   assert.ok(store.events.some(event => event.action === 'recovery.key-rotated' && event.outcome === 'rotated'));
+  // Recovery rotation is a significant event (kept indefinitely, not purged
+  // with routine rows), so its event_class must be significant, not NULL.
+  assert.ok(store.events.filter(event => event.action === 'recovery.key-rotated').every(event => event.event_class === 'significant'));
 
   await assert.rejects(
     updateEnvelopesAfterRecovery(store.database, 'missing-uid', {

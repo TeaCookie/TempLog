@@ -1,4 +1,6 @@
 import {
+  decryptSession,
+  encryptSession,
   hashSessionKey,
   rewrapEnvelopeSessionKey,
   unwrapEnvelopeSessionKey,
@@ -6,6 +8,7 @@ import {
   type EncryptedSession,
   type SessionKeyRecipient,
 } from './session-crypto';
+import type { ReadingField, SessionCell, SessionPayload } from './voiding';
 
 /**
  * Browser-side driver for the atomic rewrapping operation (spec Section 12.1).
@@ -162,4 +165,154 @@ export async function runRewrapOperation(
   if (afterVerify.state === 'committed') return afterVerify;
   if (afterVerify.missingVerifications > 0) return afterVerify;
   return api.request<RewrapOperationSummary>(`/api/readings/rewrap/operations/${operation.id}/commit`, { method: 'POST' });
+}
+
+/**
+ * Manager reverts (issue #30, spec Section 8.5). Unlike rewrapping — which
+ * changes access without touching payloads — a revert decrypts the live
+ * session in the manager browser, deletes the target cells so they return
+ * to not-recorded with value and history removed from the live payload,
+ * re-encrypts for all currently authorized managers (envelope v2, #69),
+ * and uploads the replacement under a bumped snapshot version. The server
+ * swaps the live blob atomically, keeps the prior ciphertext only for
+ * undo until session expiry, and audits the revert (not a security event).
+ * Undo replays the prior payload server-side as a new snapshot version.
+ * Void annotations (#72) are separate and unaffected.
+ */
+
+export type RevertScope =
+  | { kind: 'session' }
+  | { kind: 'row'; row: number }
+  | { kind: 'cell'; row: number; field: ReadingField };
+
+export type ManagerReplacementAck = {
+  ack: 'manager-replacement';
+  snapshotVersion: number;
+  recordingStatus: string;
+  syncStatus: string;
+  finalizedAt: string | null;
+  finalizationReason: string | null;
+  managerReplacement: true;
+  scope?: RevertScope;
+  outcome?: string;
+  revertId?: string;
+};
+
+export type RevertUndoAck = {
+  ack: 'revert-undo';
+  snapshotVersion: number;
+  recordingStatus: string;
+  syncStatus: string;
+  finalizedAt: string | null;
+  finalizationReason: string | null;
+  managerReplacement: true;
+  scope?: RevertScope;
+  outcome?: string;
+  revertId?: string;
+  undoneRevertId?: string;
+};
+
+export type RevertAuditEntry = {
+  id: string;
+  managerUid: string;
+  managerEmail: string | null;
+  scope: RevertScope;
+  outcome: 'reverted' | 'undone' | 'rejected';
+  priorSnapshotVersion: number | null;
+  newSnapshotVersion: number | null;
+  undoneRevertId: string | null;
+  changedAt: string | null;
+};
+
+function assertRevertScope(scope: RevertScope): void {
+  if (!scope || typeof scope !== 'object') throw new Error('A revert scope is required.');
+  if (scope.kind === 'session') return;
+  if (scope.kind !== 'row' && scope.kind !== 'cell') {
+    throw new Error('A revert scope must be a session, a row, or a cell.');
+  }
+  if (!Number.isInteger(scope.row) || scope.row < 1 || scope.row > 50) {
+    throw new Error('A revert row must be between 1 and 50.');
+  }
+  if (scope.kind === 'cell' && scope.field !== 'temp' && scope.field !== 'product') {
+    throw new Error('A revert cell field must be temp or product.');
+  }
+}
+
+/**
+ * Delete the scoped cells from a decrypted payload, returning a new
+ * payload. Reverted cells become not-recorded with empty history and no
+ * value, so the deletion is inside the encrypted blob itself — not a
+ * metadata-only annotation. The input payload is not mutated.
+ */
+export function applyRevertScope(payload: SessionPayload, scope: RevertScope): SessionPayload {
+  assertRevertScope(scope);
+  if ((scope.kind === 'row' || scope.kind === 'cell') &&
+    !payload.rows.some(row => row.number === scope.row)) {
+    throw new Error(`Row ${scope.row} is not present in this session payload.`);
+  }
+  const clearedCell = (): SessionCell => ({ state: 'not-recorded', history: [] });
+  const rows = payload.rows.map(row => {
+    if (scope.kind === 'session') return { number: row.number, temp: clearedCell(), product: clearedCell() };
+    if (row.number !== scope.row) return row;
+    if (scope.kind === 'row') return { number: row.number, temp: clearedCell(), product: clearedCell() };
+    return scope.field === 'temp'
+      ? { number: row.number, temp: clearedCell(), product: row.product }
+      : { number: row.number, temp: row.temp, product: clearedCell() };
+  });
+  return { version: 1, hourSlot: payload.hourSlot, rows };
+}
+
+/**
+ * Run a revert from the acting manager's browser: decrypt the current
+ * envelope, delete the scoped cells, re-encrypt for every target manager,
+ * and upload under `currentVersion + 1`. The server rejects drafts and
+ * any version that is not strictly higher than the live version. Returns
+ * the server acknowledgement (`ack: 'manager-replacement'`).
+ */
+export async function runSessionRevert(
+  api: RewrapApi,
+  options: {
+    sessionId: string;
+    currentVersion: number;
+    envelope: EncryptedSession;
+    privateKeyPem: string;
+    ownManagerIdentityId: string;
+    targetManagers: SessionKeyRecipient[];
+    scope: RevertScope;
+  },
+): Promise<ManagerReplacementAck> {
+  assertRevertScope(options.scope);
+  if (!Number.isInteger(options.currentVersion) || options.currentVersion < 0) {
+    throw new Error('A valid current snapshot version is required to revert.');
+  }
+  const payload = await decryptSession(options.envelope, options.privateKeyPem, {
+    managerIdentityId: options.ownManagerIdentityId,
+  }) as SessionPayload;
+  const reverted = applyRevertScope(payload, options.scope);
+  const envelope = await encryptSession(reverted, options.targetManagers);
+  return api.request<ManagerReplacementAck>(`/api/sessions/${options.sessionId}/manager-replacement`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: options.currentVersion + 1, envelope, scope: options.scope }),
+  });
+}
+
+/** Undo the latest revert for a session; the server replays the prior payload as a new snapshot version. */
+export async function runRevertUndo(
+  api: RewrapApi,
+  options: { sessionId: string },
+): Promise<RevertUndoAck> {
+  return api.request<RevertUndoAck>(`/api/sessions/${options.sessionId}/revert-undo`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+}
+
+/** Load the revert audit history retained with a session (no ciphertext material is returned). */
+export async function fetchRevertAudit(
+  api: RewrapApi,
+  options: { sessionId: string },
+): Promise<{ sessionId: string; recordingStatus: string; snapshotVersion: number; reverts: RevertAuditEntry[] }> {
+  return api.request(`/api/sessions/${options.sessionId}/reverts`);
 }

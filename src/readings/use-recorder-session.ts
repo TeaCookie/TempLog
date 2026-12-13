@@ -18,13 +18,14 @@ import {
   isEntryClosedAtDeadline,
   isRevokedStatus,
   reconnectFinalizationAction,
+  isSyncConflictCode,
   REVOKED_SIGN_IN_MESSAGE,
   serverFinalized,
   serverSessionOf,
   syncCompleteAckAccepted,
   type SessionAckBody,
 } from './session-sync';
-import { entryBlockMessage, needsSync } from './recorder-session-state';
+import { commitDecision, entryBlockMessage, needsSync, reconcileLoadedSession } from './recorder-session-state';
 import { cellsHaveEntries, emptyCells } from './reading-cells';
 import type { KeyTrustStatus } from './use-admin-key-trust';
 
@@ -131,22 +132,20 @@ export function useRecorderSession(options: {
             });
             const result = await response.json() as { session?: CreatedSession; error?: string; code?: string } & CreatedSession;
             const serverSession = serverSessionOf(result) as CreatedSession | undefined;
-            const reconnectAction = response.ok ? reconnectFinalizationAction(serverSession) : null;
-            if (reconnectAction === 'clear-local') {
+            const outcome = reconcileLoadedSession(response.ok ? serverSession : null, response.ok ? undefined : response.status);
+            if (outcome.action === 'clear-local') {
               await store.clear(deviceId);
               if (!active) return;
               applyLocalState(null);
               setResumedAtLoad(false);
-              setStatus('Session finished and uploaded.');
-            } else if (reconnectAction === 'close-and-upload') {
+              setStatus(outcome.status);
+            } else if (outcome.action === 'queue-finish') {
               const next = { ...existing, finishRequested: true };
               applyLocalState(next);
               await store.save(deviceId, next);
-              if (active) setStatus('This session was finalized on the server. Uploading the readings recorded in time.');
-            } else if (!response.ok && isRevokedStatus(response.status)) {
-              if (active) setStatus(REVOKED_SIGN_IN_MESSAGE);
-            } else if (!response.ok && response.status === 403) {
-              if (active) setStatus('This session belongs to another device. Continue on that device; its readings cannot be recovered here.');
+              if (active) setStatus(outcome.status);
+            } else if (outcome.action !== 'keep') {
+              if (active) setStatus(outcome.status);
             }
           }
         } catch { /* Reconciliation retries on the next sync. */ }
@@ -217,6 +216,22 @@ export function useRecorderSession(options: {
     return next;
   }
 
+  /**
+   * Pause sync for a version the server rejected as stale/conflicting:
+   * re-uploading the identical snapshot can never succeed, so heartbeat
+   * retries stop until a new commit bumps the version. Local readings
+   * stay on this phone.
+   */
+  async function blockVersionSync(version: number, message: string) {
+    const latest = localStateRef.current;
+    if (latest && latest.snapshotVersion === version) {
+      const blocked = { ...latest, pendingEnvelope: null, syncBlockedVersion: version };
+      applyLocalState(blocked);
+      try { await localStore!.save(deviceId, blocked); } catch { /* The in-memory block still pauses retries. */ }
+    }
+    setStatus(message);
+  }
+
   function syncLatest(): Promise<void> {
     return enqueue(() => syncLatestLocked());
   }
@@ -226,6 +241,7 @@ export function useRecorderSession(options: {
     let state = localStateRef.current;
     if (!store || !state) return;
     if (state.finishRequested) { await attemptFinalizeLocked(); return; }
+    if (state.snapshotVersion === state.syncBlockedVersion) return;
     if (!state.pendingEnvelope && state.snapshotVersion === state.lastSyncedVersion) {
       // Nothing to upload, but a reconnect must still learn whether the
       // server finalized this session at the deadline (#22): entry closes
@@ -251,7 +267,7 @@ export function useRecorderSession(options: {
       });
       const result = await response.json() as SessionAckBody & { error?: string };
       if (!response.ok) {
-        throw httpSyncError(response.status, conflictMessage(result.code, result.error ?? 'Could not sync the encrypted session draft.'), 'Could not sync the encrypted session draft.');
+        throw httpSyncError(response.status, conflictMessage(result.code, result.error ?? 'Could not sync the encrypted session draft.'), 'Could not sync the encrypted session draft.', result.code);
       }
       if (!draftAckAccepted(result)) throw new Error('The server has not confirmed this draft upload.');
       const latest = localStateRef.current;
@@ -272,7 +288,10 @@ export function useRecorderSession(options: {
         }
       }
     } catch (error) {
-      if (localStateRef.current && !localStateRef.current.finishRequested) {
+      const code = (error as unknown as { code?: string }).code;
+      if (isSyncConflictCode(code)) {
+        await blockVersionSync(state.snapshotVersion, conflictMessage(code, error instanceof Error ? error.message : 'Could not sync the encrypted session draft.'));
+      } else if (localStateRef.current && !localStateRef.current.finishRequested) {
         setStatus(error instanceof Error ? error.message : 'Could not sync the encrypted session draft.');
       }
     }
@@ -329,6 +348,10 @@ export function useRecorderSession(options: {
     const store = localStore;
     let state = localStateRef.current;
     if (!store || !state || !state.finishRequested) return;
+    if (state.snapshotVersion === state.syncBlockedVersion) {
+      setStatus('A newer or different copy of this session is already on the server, so this snapshot was not uploaded. Your readings stay saved on this phone.');
+      return;
+    }
     try {
       const token = await getApiToken();
       if (!token) throw new Error('Sign-in is required to finish this session.');
@@ -358,7 +381,7 @@ export function useRecorderSession(options: {
       });
       const result = await response.json() as SessionAckBody & { error?: string };
       if (!response.ok) {
-        throw httpSyncError(response.status, conflictMessage(result.code, result.error ?? 'Could not finish this session.'), 'Could not finish this session.');
+        throw httpSyncError(response.status, conflictMessage(result.code, result.error ?? 'Could not finish this session.'), 'Could not finish this session.', result.code);
       }
       if (!finalizeAckAccepted(result)) {
         throw new Error('The server has not confirmed that this session is finalized.');
@@ -371,7 +394,7 @@ export function useRecorderSession(options: {
         });
         const completeResult = await completeResponse.json() as SessionAckBody & { error?: string };
         if (!completeResponse.ok) {
-          throw httpSyncError(completeResponse.status, conflictMessage(completeResult.code, completeResult.error ?? 'Could not confirm the upload.'), 'Could not confirm the upload.');
+          throw httpSyncError(completeResponse.status, conflictMessage(completeResult.code, completeResult.error ?? 'Could not confirm the upload.'), 'Could not confirm the upload.', completeResult.code);
         }
         if (!syncCompleteAckAccepted(completeResult)) {
           throw new Error('The server has not confirmed that this session is fully uploaded.');
@@ -384,8 +407,11 @@ export function useRecorderSession(options: {
       callbacksRef.current?.onSessionCleared?.();
       setStatus('Session finished and uploaded.');
     } catch (error) {
+      const code = (error as unknown as { code?: string }).code;
       const current = localStateRef.current;
-      if (current?.finishRequested) {
+      if (current && isSyncConflictCode(code)) {
+        await blockVersionSync(current.snapshotVersion, conflictMessage(code, error instanceof Error ? error.message : 'Could not finish this session.'));
+      } else if (current?.finishRequested) {
         const statusCode = (error as unknown as { status?: number }).status;
         setStatus(
           statusCode !== undefined && isRevokedStatus(statusCode)
@@ -492,14 +518,31 @@ export function useRecorderSession(options: {
     if (!store || !state) return false;
     if (!entryAllowed({ nowMs: Date.now(), deadline: state.deadline, finishRequested: state.finishRequested })) return false;
     const next: LocalSessionState = {
-      ...state, cells: nextCells, snapshotVersion: state.snapshotVersion + 1, pendingEnvelope: null,
+      ...state, cells: nextCells, snapshotVersion: state.snapshotVersion + 1, pendingEnvelope: null, syncBlockedVersion: undefined,
     };
+    let committed = false;
     try {
-      await enqueue(() => store.save(deviceId, next));
+      await enqueue(async () => {
+        // Cross-tab guard: another tab may have advanced past this tab's
+        // in-memory copy. Adopt the persisted state instead of overwriting
+        // it with a stale-based snapshot (which would collide on version).
+        let persisted: LocalSessionState | null;
+        try { persisted = await store.load(deviceId); }
+        catch { persisted = state; }
+        const decision = commitDecision(persisted, state);
+        if (decision.action === 'adopt-persisted') {
+          applyLocalState(decision.state);
+          setStatus(decision.status);
+          return;
+        }
+        await store.save(deviceId, next);
+        committed = true;
+      });
     } catch {
       setStatus('This browser could not save this reading on this phone.');
       return false;
     }
+    if (!committed) return false;
     applyLocalState(next);
     callbacksRef.current?.onCommitted?.();
     scheduleSync();

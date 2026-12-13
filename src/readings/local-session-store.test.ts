@@ -248,3 +248,19 @@ test('snapshot payload is a complete replacement with all 50 rows at every fill 
   assert.equal(oneFilled.rows[0].product.state, 'empty');
   assert.ok(oneFilled.rows.slice(1).every(row => row.temp.state === 'not-recorded' && row.product.state === 'not-recorded'));
 });
+
+test('a server-blocked snapshot version survives reload in encrypted storage (#67)', async () => {
+  const { adapter, snapshots } = memoryAdapter();
+  const store = createLocalSessionStore(adapter);
+  const blocked: LocalSessionState = { ...sampleState(), snapshotVersion: 3, lastSyncedVersion: 2, syncBlockedVersion: 3 };
+  await store.save(deviceId, blocked);
+  // Reload on the same device resumes with the block intact, still no
+  // plaintext at rest.
+  assert.deepEqual(await createLocalSessionStore(adapter).load(deviceId), blocked);
+  const atRest = JSON.stringify([...snapshots.values()]);
+  assert.equal(atRest.includes('-15.4'), false);
+  // A legacy stored state without the field (pre-#67) still decodes.
+  const legacy = sampleState();
+  await store.save(deviceId, legacy);
+  assert.deepEqual(await store.load(deviceId), legacy);
+});

@@ -9,6 +9,7 @@ import {
   httpSyncError,
   isEntryClosedAtDeadline,
   isRevokedStatus,
+  isSyncConflictCode,
   mayDeleteLocalAfterFinalize,
   reconnectFinalizationAction,
   REVOKED_SIGN_IN_MESSAGE,
@@ -166,6 +167,23 @@ test('reconnect learning of finalization never conflates finalized with sync-com
   assert.equal(reconnectFinalizationAction(undefined), null);
   assert.equal(reconnectFinalizationAction(null), null);
   assert.equal(reconnectFinalizationAction({}), null);
+});
+
+test('stale/conflict codes pause sync for that version; other errors still retry (#67)', () => {
+  assert.equal(isSyncConflictCode('stale-snapshot'), true);
+  assert.equal(isSyncConflictCode('snapshot-version-conflict'), true);
+  assert.equal(isSyncConflictCode('session-complete'), true);
+  assert.equal(isSyncConflictCode('slot-finalized'), false);
+  assert.equal(isSyncConflictCode('not-finalized'), false);
+  assert.equal(isSyncConflictCode(undefined), false);
+  assert.equal(isSyncConflictCode(''), false);
+  // The conflict code rides on the thrown sync error for the caller.
+  const conflict = httpSyncError(409, 'older', 'fallback', 'stale-snapshot');
+  assert.equal(conflict.code, 'stale-snapshot');
+  assert.equal(conflict.status, 409);
+  const plain = httpSyncError(503, undefined, 'fallback');
+  assert.equal(plain.code, undefined);
+  assert.equal(plain.message, 'fallback');
 });
 
 test('server session parsing prefers the nested session object', () => {

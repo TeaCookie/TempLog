@@ -11,6 +11,7 @@ process.env.NODE_ENV = 'test';
 
 type FakeUser = { role: string; active: boolean; isOwner: boolean };
 const users = new Map<string, FakeUser>();
+const recorderStamps = new Map<string, number>();
 const identities: Array<Record<string, unknown>> = [];
 const operations = new Map<string, Record<string, unknown>>();
 const securityEvents: Array<{ actor_uid: string; action: string; outcome: string; created_at: Date }> = [];
@@ -67,10 +68,14 @@ const database = {
       users.set(uid, { role: String(values[2]), active: true, isOwner: existing?.isOwner ?? false });
       return { rows: [], rowCount: 1 };
     }
+    if (sql.includes('active_recorder_auth_time') && sql.includes('UPDATE app_users')) {
+      recorderStamps.set(String(values[0]), Number(values[1]));
+      return { rows: [], rowCount: 1 };
+    }
     if (sql.includes('SELECT role') && sql.includes('FROM app_users')) {
       const user = users.get(String(values[0]));
       return user?.active
-        ? { rows: [{ role: user.role, is_owner: user.isOwner }], rowCount: 1 }
+        ? { rows: [{ role: user.role, is_owner: user.isOwner, active_recorder_auth_time: recorderStamps.get(String(values[0])) ?? null }], rowCount: 1 }
         : { rows: [], rowCount: 0 };
     }
     if (sql.includes('INSERT INTO manager_identities')) {
