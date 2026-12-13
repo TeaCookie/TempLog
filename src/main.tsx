@@ -28,6 +28,11 @@ function App() {
   const [recorderEnrollmentCode, setRecorderEnrollmentCode] = React.useState('');
   const [recorderMode, setRecorderMode] = React.useState<'create' | 'resume'>('create');
   const [recorderBusy, setRecorderBusy] = React.useState(false);
+  const [recorderOptions, setRecorderOptions] = React.useState<Array<{ uid: string; email: string }>>([]);
+  const [assignmentDate, setAssignmentDate] = React.useState(() => new Date().toISOString().slice(0, 10));
+  const [assignmentRecorderUid, setAssignmentRecorderUid] = React.useState('');
+  const [assignmentStatus, setAssignmentStatus] = React.useState('');
+  const [assignmentBusy, setAssignmentBusy] = React.useState(false);
   const [managerEnrollmentOpen, setManagerEnrollmentOpen] = React.useState(false);
   const [managerEnrollEmail, setManagerEnrollEmail] = React.useState('');
   const [managerEnrollPassword, setManagerEnrollPassword] = React.useState('');
@@ -68,6 +73,11 @@ function App() {
     let active = true;
     void getApiToken().then(async (token) => {
       if (!token) throw new Error('Your sign-in has expired');
+      const recordersResponse = await fetch('/api/recorders', { headers: { Authorization: `Bearer ${token}` } });
+      if (recordersResponse.ok) {
+        const recordersResult = await recordersResponse.json() as { recorders?: Array<{ uid: string; email: string }> };
+        if (active) setRecorderOptions(recordersResult.recorders ?? []);
+      }
       const response = await fetch('/api/sessions', { headers: { Authorization: `Bearer ${token}` } });
       if (!response.ok) throw new Error('Could not load sessions');
       const result = await response.json() as { sessions: unknown[] };
@@ -165,6 +175,30 @@ function App() {
         : message);
     } finally {
       setRecorderBusy(false);
+    }
+  }
+
+  async function submitAssignment(event: { preventDefault(): void }, clear: boolean) {
+    event.preventDefault();
+    setAssignmentStatus('');
+    setAssignmentBusy(true);
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Your sign-in has expired');
+      const response = await fetch('/api/push/assignments', {
+        method: 'PUT',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ date: assignmentDate, recorderUid: clear ? null : assignmentRecorderUid }),
+      });
+      const result = await response.json() as { error?: string };
+      if (!response.ok) throw new Error(result.error ?? 'Could not save the daily assignment');
+      setAssignmentStatus(clear
+        ? `No recorder is assigned for ${assignmentDate}, so no hourly reminders will be sent that day.`
+        : `Assigned recorder set for ${assignmentDate}. They get an hourly reminder and one follow-up while signed in.`);
+    } catch (error) {
+      setAssignmentStatus(error instanceof Error ? error.message : 'Could not save the daily assignment');
+    } finally {
+      setAssignmentBusy(false);
     }
   }
 
@@ -369,6 +403,26 @@ function App() {
                   </button>
                 )}
               </form>
+              <form aria-label="Daily recorder assignment" onSubmit={(event) => void submitAssignment(event, false)}>
+                <h3>Daily recorder assignment</h3>
+                <p>The assigned recorder gets a push each hour and one follow-up 15 minutes later, until sign-out. An hour already uploaded gets no reminder, and a day with no assignment gets none.</p>
+                <label>
+                  Date (UTC)
+                  <input type="date" value={assignmentDate} onChange={(event) => setAssignmentDate(event.target.value)} required />
+                </label>
+                <label>
+                  Recorder
+                  <select value={assignmentRecorderUid} onChange={(event) => setAssignmentRecorderUid(event.target.value)} required>
+                    <option value="" disabled>Choose a recorder</option>
+                    {recorderOptions.map((recorder) => (
+                      <option key={recorder.uid} value={recorder.uid}>{recorder.email}</option>
+                    ))}
+                  </select>
+                </label>
+                {assignmentStatus && <p role="status">{assignmentStatus}</p>}
+                <button type="submit" disabled={assignmentBusy}>Assign recorder</button>
+                <button type="button" disabled={assignmentBusy} onClick={(event) => void submitAssignment(event, true)}>Clear assignment</button>
+              </form>
               <section className="empty-state" aria-label="Temperature log">
                 <h3>No readings yet</h3>
                 <p>Your temperature log is ready for its first session.</p>
@@ -382,6 +436,7 @@ function App() {
             <>
               <p>Your recorder account cannot open the manager dashboard.</p>
               <ReadingForm requireKeyVerification />
+              <PushProof heading="Hourly reminder notifications" showTestPush={false} showBackgroundOptIn={false} />
             </>
           )}
           <button type="button" onClick={() => void submitSignOut()}>Sign out</button>
