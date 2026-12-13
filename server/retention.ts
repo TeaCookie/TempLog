@@ -3,8 +3,8 @@
 // This module owns THE retention window. Every consumer imports the value
 // from here instead of repeating a literal: the live purge in
 // sessions/router.ts, routine security-event retention, the restore-time
-// purge below, and late-upload acceptance (#23) and the dashboard ranges
-// (#25-#27).
+// purge below, and (when they land) late-upload acceptance (#23) and the
+// dashboard ranges (#25-#27).
 //
 // The window is a rolling 90 days measured from the beginning of the hour
 // slot (`sessions.hour_slot`), NOT from first upload (`uploaded_at`): a
@@ -102,7 +102,8 @@ async function countRows(database: RetentionDatabase, sql: string, values?: unkn
 }
 
 /**
- * Restore-time purge (spec Section 9.2): reapplies the 90-day retention and
+ * Restore-time purge (spec Section 9.2, runbook in
+ * docs/runbooks/neon-backup-restore.md): reapplies the 90-day retention and
  * company-tombstone purge to a restored database. Run this BEFORE the
  * restored database is returned to normal application availability; it
  * throws (fail closed) rather than reporting success while expired or

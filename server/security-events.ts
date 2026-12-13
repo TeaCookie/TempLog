@@ -1,3 +1,5 @@
+import { SESSION_RETENTION_MS } from './retention.js';
+
 // Security-event taxonomy and storage (spec Sections 9.3 and 12.1).
 //
 // Integrator API for other issues (#69 rewrap, #74 throttling, #76 sessions):
@@ -56,7 +58,9 @@ export function securityEventClass(action: string): SecurityEventClass {
   throw new Error(`Unknown security event action: ${action}`);
 }
 
-export const ROUTINE_SECURITY_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+// Routine security records share the session-retention window (spec Section
+// 9.3); the single value is owned by retention.ts (#35).
+export const ROUTINE_SECURITY_RETENTION_MS = SESSION_RETENTION_MS;
 
 export type SecurityEventDatabase = {
   query(sql: string, values?: unknown[]): Promise<{ rows: Array<Record<string, unknown>>; rowCount: number | null }>;

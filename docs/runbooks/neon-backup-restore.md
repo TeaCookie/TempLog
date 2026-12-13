@@ -56,15 +56,38 @@ Access-control notes:
    ```
 
 3. Record baseline counts per table on the restored branch.
-4. Purge before the restored database serves traffic:
-   - Expired sessions (90-day retention, measured from the hour slot):
+4. Purge before the restored database serves traffic (issue #35). Run the
+   restore purge gate against the restored branch; it must succeed before
+   step 6 cutover. Point it at the restored branch (direct, non-pooled URL):
 
-     ```sql
-     DELETE FROM sessions WHERE hour_slot < NOW() - INTERVAL '90 days';
-     ```
+   ```bash
+   DATABASE_URL_UNPOOLED=<restored-branch-url> npm run admin:restore-purge
+   ```
 
-     Run only if the `sessions` table exists. This is the same statement the
-     app runs in `enforceRetention` (`server/sessions/router.ts`).
+   The gate (`server/restore-purge.ts` → `purgeForRestore` in
+   `server/retention.ts`) is the same purge the app runs live in
+   `enforceRetention` (`server/sessions/router.ts`), driven by the single
+   retention constant `SESSION_RETENTION_DAYS` (90):
+   - Expired sessions: deletes every session whose hour slot is more than
+     90 days old (`DELETE FROM sessions WHERE hour_slot < $1` with `$1` =
+     now − 90 days), including its ciphertext, metadata and key wraps.
+     Retention is measured from the beginning of the hour slot, never from
+     `uploaded_at`. Expired rows are gone from the live dataset, so they
+     cannot be recovered through the master recovery key. Run only if the
+     `sessions` table exists; on a legacy restored database without it the
+     gate reports a no-op instead of failing.
+   - Deleted companies: if a `deleted_company_tombstones (company_id)`
+     table exists, the gate deletes sessions stamped with a tombstoned
+     `sessions.company_id` in the same run. No multi-company deletion model
+     exists in the code or the production database as of 2026-12-12, so
+     that seam is a verified no-op today (the gate reports
+     `tombstoneTablePresent: false`). When multi-company deletion ships, it
+     must write that tombstone table and stamp `sessions.company_id`, and
+     this step must be re-tested before relying on a restore. If tombstones with
+     rows exist but sessions have no `company_id` column, the gate fails
+     closed: do not make the restored database available.
+   - The gate exits nonzero and prints no success line while expired or
+     tombstoned sessions remain. It is idempotent; re-running is safe.
    - Deleted companies (issue #70): if the `company_tombstones` table exists
      and contains the single-company tombstone (`templog-single-company`),
      the restored backup predates company deletion. Purge before serving
@@ -80,8 +103,9 @@ Access-control notes:
      Company deletion also clears and retires identity recovery material;
      the purge reapplies that too. Recovery material destroyed offline by
      the operator cannot be restored from the database backup.
-5. Verify: expired-session count is 0, remaining counts match expectations,
-   and fresh sessions remain.
+5. Verify: expired-session count is 0 (use the gate's printed counts;
+   expired and tombstoned remaining must both be 0), remaining counts
+   match expectations, and fresh sessions remain.
 6. Cut over: point Vercel Production `DATABASE_URL` at the restored
    branch's pooled URL (`neon env pull` writes `DATABASE_URL` and
    `DATABASE_URL_UNPOOLED`), redeploy, and smoke-test sign-in and record
@@ -107,6 +131,14 @@ Access-control notes:
 
 ## Limits and decisions log
 
+- 2026-12-12 (issue #35): the 90-day retention window is a single constant
+  (`SESSION_RETENTION_DAYS` in `server/retention.ts`), measured from the
+  hour slot, and the restore purge above is an executable gate
+  (`npm run admin:restore-purge`) rather than a copied SQL snippet. The
+  gate, its tombstone seam, and the fail-closed case are covered by
+  `server/retention.test.ts` against a fake database; the next quarterly
+  Neon restore test (due 2027-03-12) must re-exercise the gate itself on a
+  restored branch.
 - 2026-12-12: 6-hour RPO accepted for now; 24-hour target deferred to a
   paid-plan decision.
 - 2026-12-12: Branch protection deferred; it requires a paid plan.
