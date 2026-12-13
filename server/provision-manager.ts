@@ -3,6 +3,7 @@ import { getApps, initializeApp, cert } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { provisionManager, revokeManager } from './manager-provisioning.js';
 import { ensureSecurityEventSchema, recordSecurityEvent } from './security-events.js';
+import { ensureOwnerRecoverySchema, recordOwnerRecoveryAgreement } from './owner-recovery.js';
 
 const { Pool } = pg;
 const [action, uid, flag] = process.argv.slice(2);
@@ -33,6 +34,12 @@ try {
   await database.query('CREATE UNIQUE INDEX IF NOT EXISTS app_users_single_owner_uidx ON app_users (is_owner) WHERE is_owner');
   if (action === 'provision') {
     const manager = await provisionManager(auth, database, uid, { isOwner: flag === '--owner' }, recordEvent);
+    if (manager.isOwner) {
+      // Provisioning captures the advance exceptional-recovery agreement and
+      // disclosure (spec 7.2); recovery is gated on this record server-side.
+      await ensureOwnerRecoverySchema(database);
+      await recordOwnerRecoveryAgreement(database, manager.uid, { recordedBy: 'provisioning-cli' });
+    }
     console.log(`Provisioned manager role for ${manager.email} (${manager.uid})${manager.isOwner ? ' as designated owner' : ''}`);
   } else {
     const manager = await revokeManager(database, uid, recordEvent);

@@ -3,8 +3,10 @@ import { getApiToken } from '../auth';
 import { encryptSession, type EncryptedSession, type SessionKeyRecipient } from './session-crypto';
 import {
   buildSnapshotPayload,
+  commitLocalCells,
   createBrowserLocalSessionStore,
   probeBrowserLocalSessionStorage,
+  queueLocalFinish,
   type LocalCells,
   type LocalSessionState,
   type LocalSessionStore,
@@ -22,7 +24,10 @@ import {
   REVOKED_SIGN_IN_MESSAGE,
   serverFinalized,
   serverSessionOf,
+  SYNC_DEBOUNCE_MS,
+  SYNC_HEARTBEAT_MS,
   syncCompleteAckAccepted,
+  syncDue,
   type SessionAckBody,
 } from './session-sync';
 import { commitDecision, entryBlockMessage, needsSync, reconcileLoadedSession } from './recorder-session-state';
@@ -140,7 +145,7 @@ export function useRecorderSession(options: {
               setResumedAtLoad(false);
               setStatus(outcome.status);
             } else if (outcome.action === 'queue-finish') {
-              const next = { ...existing, finishRequested: true };
+              const next = queueLocalFinish(existing);
               applyLocalState(next);
               await store.save(deviceId, next);
               if (active) setStatus(outcome.status);
@@ -156,7 +161,7 @@ export function useRecorderSession(options: {
       }
       setLoaded(true);
       const current = localStateRef.current;
-      if (needsSync(current)) {
+      if (syncDue('reconnect', needsSync(current))) {
         void syncLatestRef.current();
       }
     })();
@@ -170,8 +175,8 @@ export function useRecorderSession(options: {
     window.addEventListener('online', retry);
     document.addEventListener('visibilitychange', onVisibility);
     const heartbeat = window.setInterval(() => {
-      if (needsSync(localStateRef.current)) void syncLatestRef.current();
-    }, 60_000);
+      if (syncDue('heartbeat', needsSync(localStateRef.current))) void syncLatestRef.current();
+    }, SYNC_HEARTBEAT_MS);
     const tick = window.setInterval(() => setNowTick(Date.now()), 30_000);
     return () => {
       window.removeEventListener('online', retry);
@@ -195,7 +200,7 @@ export function useRecorderSession(options: {
     syncTimerRef.current = window.setTimeout(() => {
       syncTimerRef.current = undefined;
       void syncLatest();
-    }, 2_000);
+    }, SYNC_DEBOUNCE_MS);
   }
 
   async function encryptStateEnvelope(state: LocalSessionState, token: string): Promise<EncryptedSession> {
@@ -301,7 +306,7 @@ export function useRecorderSession(options: {
 
   useEffect(() => {
     if (keyTrustStatus !== 'trusted') return;
-    if (needsSync(localStateRef.current)) {
+    if (syncDue('reconnect', needsSync(localStateRef.current))) {
       void syncLatestRef.current();
     }
   }, [keyTrustStatus]);
@@ -335,7 +340,7 @@ export function useRecorderSession(options: {
       } else if (action === 'close-and-upload') {
         const latest = localStateRef.current;
         if (!latest || latest.finishRequested) return;
-        const next = { ...latest, finishRequested: true };
+        const next = queueLocalFinish(latest);
         applyLocalState(next);
         await store.save(deviceId, next);
         setStatus('This session was finalized on the server. Uploading the readings recorded in time.');
@@ -426,7 +431,7 @@ export function useRecorderSession(options: {
     const store = localStore;
     const state = localStateRef.current;
     if (!store || !state || saving || state.finishRequested || !cellsHaveEntries(state.cells)) return;
-    const next = { ...state, finishRequested: true };
+    const next = queueLocalFinish(state);
     setSaving(true);
     setStatus('');
     try {
@@ -517,9 +522,7 @@ export function useRecorderSession(options: {
     const state = localStateRef.current;
     if (!store || !state) return false;
     if (!entryAllowed({ nowMs: Date.now(), deadline: state.deadline, finishRequested: state.finishRequested })) return false;
-    const next: LocalSessionState = {
-      ...state, cells: nextCells, snapshotVersion: state.snapshotVersion + 1, pendingEnvelope: null, syncBlockedVersion: undefined,
-    };
+    const next: LocalSessionState = commitLocalCells(state, nextCells);
     let committed = false;
     try {
       await enqueue(async () => {

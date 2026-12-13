@@ -27,6 +27,42 @@ export type LocalSessionState = {
 
 export type StoredLocalSnapshot = { iv: string; ciphertext: string; snapshotVersion: number };
 
+/**
+ * Pure offline-queue transitions (#21). Recording is local-first: a commit
+ * persists through the encrypted store before any network call, so it
+ * works with no signal after the online creation handshake and survives
+ * reloads on the registered device (the persisted non-exportable device
+ * key decrypts the snapshot; no reauthentication is needed to resume).
+ *
+ * `commitLocalCells` bumps the monotonic snapshot version, drops the
+ * pending envelope (the next sync re-encrypts the complete replacement),
+ * and clears any server-blocked version so sync resumes. It refuses a
+ * finished session: once Finish is queued the local copy is sealed until
+ * the server acks and the copy is wiped.
+ */
+export function commitLocalCells(state: LocalSessionState, cells: LocalCells): LocalSessionState {
+  if (state.finishRequested) {
+    throw new Error('This session is finished on this phone and waiting to upload.');
+  }
+  return {
+    ...state,
+    cells,
+    snapshotVersion: state.snapshotVersion + 1,
+    pendingEnvelope: null,
+    syncBlockedVersion: undefined,
+  };
+}
+
+/**
+ * Queue Finish locally (#21, spec Section 5.3): seals the session against
+ * further edits and leaves the finalize request persisted for retry. The
+ * snapshot version is unchanged ΓÇö finalization carries the same complete
+ * snapshot ΓÇö and queuing twice is a no-op in effect.
+ */
+export function queueLocalFinish(state: LocalSessionState): LocalSessionState {
+  return { ...state, finishRequested: true };
+}
+
 export interface LocalSessionStorageAdapter {
   getDeviceKey(deviceId: string): Promise<CryptoKey | undefined>;
   putDeviceKey(deviceId: string, key: CryptoKey): Promise<void>;
