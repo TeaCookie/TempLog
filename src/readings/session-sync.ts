@@ -66,14 +66,25 @@ export function isRevokedStatus(status: number): boolean {
   return status === 401;
 }
 
-export type SyncHttpError = Error & { status?: number };
+export type SyncHttpError = Error & { status?: number; code?: string };
 
-export function httpSyncError(status: number, serverMessage: string | undefined, fallback: string): SyncHttpError {
+export function httpSyncError(status: number, serverMessage: string | undefined, fallback: string, code?: string): SyncHttpError {
   const error = new Error(
     isRevokedStatus(status) ? REVOKED_SIGN_IN_MESSAGE : (serverMessage ?? fallback),
   ) as SyncHttpError;
   error.status = status;
+  error.code = code;
   return error;
+}
+
+/**
+ * Conflict codes where re-uploading the identical snapshot can never
+ * succeed (the server already holds a newer or different copy). The client
+ * pauses sync for that version instead of retrying it on every heartbeat;
+ * a new local commit bumps the version and sync resumes.
+ */
+export function isSyncConflictCode(code: string | undefined): boolean {
+  return code === 'stale-snapshot' || code === 'snapshot-version-conflict' || code === 'session-complete';
 }
 
 /** Recorder-facing message for a server conflict code (or HTTP status). */

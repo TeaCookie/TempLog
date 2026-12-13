@@ -3,7 +3,7 @@ import { after, before, test } from 'node:test';
 import type { Server } from 'node:http';
 import type { Pool } from 'pg';
 import { createApp } from './app.js';
-import { createFakeAuthService } from './auth.js';
+import { createFakeAuthService, createFirebaseAuthService, type FirebaseAdminAuth } from './auth.js';
 
 process.env.NODE_ENV = 'test';
 
@@ -18,6 +18,7 @@ type FakeRow = {
 
 const sessions = new Map<string, FakeRow>();
 const roles = new Map<string, string>();
+const recorderStamps = new Map<string, number>();
 function deadlineMs(row: FakeRow): number {
   return new Date(row.hour_slot).getTime() + 2 * 60 * 60 * 1000;
 }
@@ -29,13 +30,17 @@ const database = {
       return { rows: [], rowCount: 0 };
     }
     if (sql.includes('security_events') || sql.includes('device_registrations')) return { rows: [], rowCount: 1 };
+    if (sql.includes('active_recorder_auth_time') && sql.includes('UPDATE app_users')) {
+      recorderStamps.set(String(values[0]), Number(values[1]));
+      return { rows: [], rowCount: 1 };
+    }
     if (sql.includes('INSERT INTO app_users')) {
       roles.set(String(values[0]), String(values[2]));
       return { rows: [], rowCount: 1 };
     }
     if (sql.includes('SELECT role') && sql.includes('FROM app_users')) {
       const role = roles.get(String(values[0]));
-      return { rows: role ? [{ role, is_owner: false }] : [], rowCount: role ? 1 : 0 };
+      return { rows: role ? [{ role, is_owner: false, active_recorder_auth_time: recorderStamps.get(String(values[0])) ?? null }] : [], rowCount: role ? 1 : 0 };
     }
     if (sql.includes('INSERT INTO sessions')) {
       const [id, accountUid, deviceId, hourSlot] = values as [string, string, string | null, string];
@@ -497,6 +502,64 @@ test('a second recorder sign-in revokes the first; managers stay exempt', async 
   const managerB = await login('manager@example.test', 'manager-password');
   assert.equal((await fetch(`${baseUrl}/api/sessions`, { headers: { Authorization: `Bearer ${managerA}` } })).status, 200);
   assert.equal((await fetch(`${baseUrl}/api/sessions`, { headers: { Authorization: `Bearer ${managerB}` } })).status, 200);
+});
+
+test('a Firebase recorder take-over sign-in revokes the prior device session; managers stay exempt (#67)', async () => {
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const stamps: Record<string, number> = {
+    'fb-recorder-old': nowSeconds - 30,
+    'fb-recorder-new': nowSeconds,
+    'fb-manager-a': nowSeconds - 30,
+    'fb-manager-b': nowSeconds,
+  };
+  const uids: Record<string, string> = {
+    'fb-recorder-old': 'fb-recorder', 'fb-recorder-new': 'fb-recorder',
+    'fb-manager-a': 'fb-manager', 'fb-manager-b': 'fb-manager',
+  };
+  const adminAuth = {
+    async createUser() { throw new Error('Not used'); },
+    async deleteUser() { throw new Error('Not used'); },
+    async updateUser() {},
+    async verifyIdToken(token: string) {
+      const uid = uids[token];
+      if (!uid || stamps[token] === undefined) throw new Error('Unknown token');
+      return { uid, email: `${uid}@example.test`, auth_time: stamps[token], firebase: { sign_in_second_factor: 'phone' } };
+    },
+  } as unknown as FirebaseAdminAuth;
+  roles.set('fb-recorder', 'recorder');
+  roles.set('fb-manager', 'manager');
+  recorderStamps.delete('fb-recorder');
+  recorderStamps.delete('fb-manager');
+  const fbApp = createApp(createFirebaseAuthService({ adminAuth }), database as unknown as Pool);
+  const fbServer = fbApp.listen(0);
+  await new Promise<void>(resolve => fbServer.once('listening', resolve));
+  const fbAddress = fbServer.address();
+  assert.ok(fbAddress && typeof fbAddress === 'object');
+  const fbBase = `http://127.0.0.1:${fbAddress.port}`;
+  const fbFetch = (path: string, token: string, init: RequestInit = {}) => fetch(`${fbBase}${path}`, {
+    ...init, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+  });
+  try {
+    // First device signs in (records its stamp) and creates a session.
+    assert.equal((await fbFetch('/api/auth/login-event', 'fb-recorder-old', { method: 'POST', body: '{}' })).status, 204);
+    const created = await fbFetch('/api/readings/sessions/create', 'fb-recorder-old', { method: 'POST', body: '{}' });
+    assert.ok([200, 201].includes(created.status), `create status ${created.status}`);
+    const sessionId = (await created.json() as { id: string }).id;
+    assert.equal((await fbFetch(`/api/readings/sessions/${sessionId}/state`, 'fb-recorder-old')).status, 200);
+    // Second device signs in: the login-event itself is accepted (it records
+    // the new stamp), then the prior device session is revoked everywhere.
+    assert.equal((await fbFetch('/api/auth/login-event', 'fb-recorder-new', { method: 'POST', body: '{}' })).status, 204);
+    assert.equal((await fbFetch(`/api/readings/sessions/${sessionId}/state`, 'fb-recorder-old')).status, 401);
+    assert.equal((await fbFetch(`/api/readings/sessions/${sessionId}/state`, 'fb-recorder-new')).status, 200);
+    // Managers are exempt: a second manager sign-in revokes nothing.
+    assert.equal((await fbFetch('/api/auth/login-event', 'fb-manager-a', { method: 'POST', body: '{}' })).status, 204);
+    assert.equal((await fbFetch('/api/sessions', 'fb-manager-a')).status, 200);
+    assert.equal((await fbFetch('/api/auth/login-event', 'fb-manager-b', { method: 'POST', body: '{}' })).status, 204);
+    assert.equal((await fbFetch('/api/sessions', 'fb-manager-a')).status, 200);
+    assert.equal((await fbFetch('/api/sessions', 'fb-manager-b')).status, 200);
+  } finally {
+    await new Promise<void>((resolve, reject) => fbServer.close(error => error ? reject(error) : resolve()));
+  }
 });
 
 test('manager replacement bumps the version after sync-complete; recorder uploads stay rejected', async () => {

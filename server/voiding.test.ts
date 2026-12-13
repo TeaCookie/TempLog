@@ -31,6 +31,7 @@ const voids = new Map<string, FakeVoidRow>();
 const audit: FakeAuditRow[] = [];
 let auditSeq = 0;
 const roles = new Map<string, string>();
+const recorderStamps = new Map<string, number>();
 function deadlineMs(row: FakeRow): number {
   return new Date(row.hour_slot).getTime() + 2 * 60 * 60 * 1000;
 }
@@ -102,9 +103,13 @@ async function fakeQuery(sql: string, values: unknown[] = []) {
     roles.set(String(values[0]), String(values[2]));
     return { rows: [], rowCount: 1 };
   }
+  if (sql.includes('active_recorder_auth_time') && sql.includes('UPDATE app_users')) {
+    recorderStamps.set(String(values[0]), Number(values[1]));
+    return { rows: [], rowCount: 1 };
+  }
   if (sql.includes('SELECT role') && sql.includes('FROM app_users')) {
     const role = roles.get(String(values[0]));
-    return { rows: role ? [{ role, is_owner: false }] : [], rowCount: role ? 1 : 0 };
+    return { rows: role ? [{ role, is_owner: false, active_recorder_auth_time: recorderStamps.get(String(values[0])) ?? null }] : [], rowCount: role ? 1 : 0 };
   }
   if (sql.includes('SELECT is_owner FROM app_users')) {
     return { rows: [{ is_owner: false }], rowCount: 1 };
