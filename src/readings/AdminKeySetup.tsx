@@ -229,7 +229,9 @@ export function AdminKeySetup() {
         recoveryKdfIterations: recoveryEnvelope.kdfIterations,
       });
       resetUnlockBackoff(backoffStorage, created.identity?.managerIdentityId ?? 'current-admin-key');
-      acceptUnlockedPrivateKey(privatePem);
+      // storedKey state is still null in this closure on first setup, so
+      // pass the just-created public key explicitly (see accept below).
+      acceptUnlockedPrivateKey(privatePem, publicKeyPem);
       setRecoveryKeyToPrint(recoveryKey);
       setPassphrase('');
       setConfirmation('');
@@ -243,9 +245,10 @@ export function AdminKeySetup() {
   // private-key PEM into this one function. Pair verification and the
   // unlocked-key lifecycle (lockKey here, timeout under #74) are identical
   // for both proofs, and neither proof bypasses this check.
-  async function acceptUnlockedPrivateKey(unlocked: string) {
-    if (!storedKey) return;
-    await verifyAdminKeyPair(storedKey.publicKeyPem, unlocked);
+  async function acceptUnlockedPrivateKey(unlocked: string, publicKeyPemOverride?: string) {
+    const publicKeyPem = publicKeyPemOverride ?? storedKey?.publicKeyPem;
+    if (!publicKeyPem) return;
+    await verifyAdminKeyPair(publicKeyPem, unlocked);
     unlockSession.unlock({ privateKeyPem: unlocked });
     setPrivateKeyPem(unlocked);
     setPassphrase('');
@@ -280,13 +283,31 @@ export function AdminKeySetup() {
 
   async function unlockWithBiometrics() {
     if (!storedKey) return;
+    // Same exponential backoff as passphrase unlock (issue #74): biometric
+    // is just another proof into the same unlock lifecycle, so repeated
+    // failures must not be retryable without the growing wait either.
+    const key = backoffKeyFor(storedKey);
+    const remaining = backoffRemainingMs(readBackoffState(backoffStorage, key), Date.now());
+    if (remaining > 0) {
+      setNowMs(Date.now());
+      setStatus(`Too many failed unlock attempts. Try again in ${Math.ceil(remaining / 1000)} seconds.`);
+      return;
+    }
     setBusy(true);
     setStatus('Waiting for Face ID or fingerprint…');
     try {
       const unlocked = await biometricUnlock.unlock();
       await acceptUnlockedPrivateKey(unlocked);
+      resetUnlockBackoff(backoffStorage, key);
     } catch (error) {
-      // The passphrase form stays available below as the fallback.
+      // A user cancellation is not a failed guess; every other failure
+      // (including a key-pair mismatch after release) backs off like a
+      // wrong passphrase. The passphrase form stays available as fallback.
+      const cancelled = error instanceof BiometricUnlockError && error.kind === 'cancelled';
+      if (!cancelled) {
+        recordFailedUnlock(backoffStorage, key, Date.now());
+        setNowMs(Date.now());
+      }
       setStatus(error instanceof Error && error.message.includes('does not match')
         ? error.message
         : error instanceof BiometricUnlockError
@@ -504,7 +525,7 @@ export function AdminKeySetup() {
                 <button type="submit" disabled={busy || backoffRemaining > 0}>{busy ? 'Unlocking…' : 'Unlock admin key'}</button>
               </form>
               {biometricState?.kind === 'enrolled' && (
-                <button type="button" disabled={busy} onClick={() => void unlockWithBiometrics()}>
+                <button type="button" disabled={busy || backoffRemaining > 0} onClick={() => void unlockWithBiometrics()}>
                   Unlock with Face ID or fingerprint
                 </button>
               )}

@@ -31,6 +31,7 @@ const voids = new Map<string, FakeVoidRow>();
 const audit: FakeAuditRow[] = [];
 let auditSeq = 0;
 const roles = new Map<string, string>();
+const recorderStamps = new Map<string, number>();
 function deadlineMs(row: FakeRow): number {
   return new Date(row.hour_slot).getTime() + 2 * 60 * 60 * 1000;
 }
@@ -102,9 +103,13 @@ async function fakeQuery(sql: string, values: unknown[] = []) {
     roles.set(String(values[0]), String(values[2]));
     return { rows: [], rowCount: 1 };
   }
+  if (sql.includes('active_recorder_auth_time') && sql.includes('UPDATE app_users')) {
+    recorderStamps.set(String(values[0]), Number(values[1]));
+    return { rows: [], rowCount: 1 };
+  }
   if (sql.includes('SELECT role') && sql.includes('FROM app_users')) {
     const role = roles.get(String(values[0]));
-    return { rows: role ? [{ role, is_owner: false }] : [], rowCount: role ? 1 : 0 };
+    return { rows: role ? [{ role, is_owner: false, active_recorder_auth_time: recorderStamps.get(String(values[0])) ?? null }] : [], rowCount: role ? 1 : 0 };
   }
   if (sql.includes('SELECT is_owner FROM app_users')) {
     return { rows: [{ is_owner: false }], rowCount: 1 };
@@ -262,6 +267,12 @@ test('draft cells cannot be voided; finalized cells can be voided and restored b
   assert.equal(draftVoid.status, 409);
   assert.equal((await draftVoid.json() as { code: string }).code, 'session-not-finalized');
 
+  // Reads stay available while draft; only writes are forbidden.
+  const draftList = await getJson(`/api/sessions/${sessionId}/cells/voids`, manager);
+  assert.equal(draftList.status, 200);
+  assert.deepEqual(draftList.body.voids, []);
+  assert.equal(draftList.body.recordingStatus, 'draft');
+
   const finalized = await fetch(`${baseUrl}/api/sessions/${sessionId}/finalize`, {
     method: 'POST', headers: { Authorization: `Bearer ${recorder}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ deviceId: deviceA }),
@@ -300,6 +311,13 @@ test('draft cells cannot be voided; finalized cells can be voided and restored b
   const noop = await setVoid(manager, sessionId, 3, 'temp', false);
   assert.equal(noop.status, 200);
   assert.equal((await noop.json() as { changed: boolean }).changed, false);
+
+  // The no-op writes nothing: attribution stays with the last manager who
+  // actually changed the cell (manager2 restored it above).
+  const afterNoop = await getJson(`/api/sessions/${sessionId}/cells/3/temp/void`, manager);
+  assert.equal(afterNoop.status, 200);
+  assert.equal(afterNoop.body.voided, false);
+  assert.equal(afterNoop.body.updatedByEmail, 'manager2@example.test');
 });
 
 test('non-managers and unauthenticated callers are rejected server-side', async () => {
@@ -314,6 +332,7 @@ test('non-managers and unauthenticated callers are rejected server-side', async 
   assert.equal(unauthenticated.status, 401);
 
   assert.equal((await getJson(`/api/sessions/${sessionId}/cells/voids`, recorder)).status, 403);
+  assert.equal((await getJson(`/api/sessions/${sessionId}/cells/3/temp/void`, recorder)).status, 403);
   assert.equal((await getJson(`/api/sessions/${sessionId}/cells/3/temp/void/history`, recorder)).status, 403);
   assert.equal((await getJson(`/api/sessions/${sessionId}/cells/voids`, manager)).status, 200);
 });
@@ -327,6 +346,10 @@ test('invalid cells and unknown sessions are rejected without writes', async () 
   const unknown = '123e4567-e89b-42d3-a456-426614174777';
   assert.equal((await setVoid(manager, unknown, 3, 'temp', true)).status, 404);
   assert.equal((await getJson(`/api/sessions/${unknown}/cells/voids`, manager)).status, 404);
+  assert.equal((await getJson(`/api/sessions/${unknown}/cells/3/temp/void`, manager)).status, 404);
+  assert.equal((await getJson(`/api/sessions/${unknown}/cells/3/temp/void/history`, manager)).status, 404);
+  assert.equal((await getJson(`/api/sessions/${sessionId}/cells/51/temp/void`, manager)).status, 400);
+  assert.equal((await getJson(`/api/sessions/${sessionId}/cells/3/cooler/void/history`, manager)).status, 400);
 });
 
 test('a delayed reading after voiding inherits the annotation in list and manager payload', async () => {

@@ -33,7 +33,11 @@ function fakeDatabase(initial: Row[] = []) {
         let removed = 0;
         for (let i = events.length - 1; i >= 0; i--) {
           const row = events[i];
-          if (row.event_class === 'routine' && Date.parse(String(row.created_at)) < cutoff) {
+          // Mirror the real SQL: NULL-class rows with a known routine
+          // action (legacy #74 throttle rows) count as routine.
+          const isRoutine = row.event_class === 'routine' ||
+            (row.event_class == null && (ROUTINE_SECURITY_ACTIONS as readonly string[]).includes(String(row.action)));
+          if (isRoutine && Date.parse(String(row.created_at)) < cutoff) {
             events.splice(i, 1);
             removed++;
           }
@@ -52,12 +56,15 @@ test('security taxonomy classifies routine actions for 90-day retention', () => 
   for (const action of ROUTINE_SECURITY_ACTIONS) assert.equal(securityEventClass(action), 'routine', action);
   assert.ok(ROUTINE_SECURITY_ACTIONS.includes('login.success'));
   assert.ok(ROUTINE_SECURITY_ACTIONS.includes('envelope.fetch'));
+  assert.ok(ROUTINE_SECURITY_ACTIONS.includes('key-envelope.fetch'));
+  assert.equal(securityEventClass('key-envelope.fetch'), 'routine');
   assert.ok(ROUTINE_SECURITY_ACTIONS.includes('device.registered'));
 });
 
 test('security taxonomy classifies significant actions as retained indefinitely', () => {
   for (const action of SIGNIFICANT_SECURITY_ACTIONS) assert.equal(securityEventClass(action), 'significant', action);
-  for (const action of ['manager.onboarded', 'manager.removed', 'compromise.reported', 'owner.recovery', 'rewrap.started', 'rewrap.committed', 'key.rotation', 'device.revoked', 'company.deleted']) {
+  assert.equal(securityEventClass('recovery.key-rotated'), 'significant');
+  for (const action of ['manager.onboarded', 'manager.removed', 'compromise.reported', 'owner.recovery', 'rewrap.started', 'rewrap.committed', 'key.rotation', 'recovery.key-rotated', 'device.revoked', 'company.deleted']) {
     assert.ok(SIGNIFICANT_SECURITY_ACTIONS.includes(action as never), action);
   }
   assert.throws(() => securityEventClass('login.whatever'), /Unknown security event action/);
@@ -95,11 +102,16 @@ test('routine events purge after 90 days while significant events are kept indef
     { id: '2', action: 'login.success', outcome: 'success', event_class: 'routine', actor_uid: 'm', actor_email: null, target_uid: null, target_id: null, created_at: new Date(now.getTime() - 89 * dayMs).toISOString() },
     { id: '3', action: 'manager.removed', outcome: 'success', event_class: 'significant', actor_uid: 'm', actor_email: null, target_uid: 'x', target_id: null, created_at: new Date(now.getTime() - 365 * dayMs).toISOString() },
     { id: '4', action: 'device.revoked', outcome: 'success', event_class: 'significant', actor_uid: 'm', actor_email: null, target_uid: 'x', target_id: 'r', created_at: new Date(now.getTime() - 900 * dayMs).toISOString() },
+    // Legacy rows from the #74 throttle writer before event_class existed.
+    { id: '5', action: 'key-envelope.fetch', outcome: 'allowed', event_class: null, actor_uid: 'm', actor_email: null, target_uid: null, target_id: null, created_at: new Date(now.getTime() - 100 * dayMs).toISOString() },
+    { id: '6', action: 'recovery.key-rotated', outcome: 'rotated', event_class: null, actor_uid: 'm', actor_email: null, target_uid: 'x', target_id: null, created_at: new Date(now.getTime() - 400 * dayMs).toISOString() },
   ]);
-  assert.equal(await purgeRoutineSecurityEvents(database, now), 1);
+  assert.equal(await purgeRoutineSecurityEvents(database, now), 2);
   const remaining = await listSecurityEvents(database);
   const actions = remaining.map((event) => event.action).sort();
-  assert.deepEqual(actions, ['device.revoked', 'login.success', 'manager.removed']);
+  assert.deepEqual(actions, ['device.revoked', 'login.success', 'manager.removed', 'recovery.key-rotated']);
+  // Legacy NULL-class rows surface with their taxonomy class, never null.
+  assert.equal(remaining.find((event) => event.action === 'recovery.key-rotated')?.eventClass, 'significant');
   // Second purge is a no-op.
   assert.equal(await purgeRoutineSecurityEvents(database, now), 0);
 });

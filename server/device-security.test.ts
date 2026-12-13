@@ -13,6 +13,7 @@ const deviceA = '123e4567-e89b-42d3-a456-426614174000';
 const deviceB = '123e4567-e89b-42d3-a456-426614174999';
 
 const roles = new Map<string, { email: string; role: string; active: boolean }>();
+const recorderStamps = new Map<string, number>();
 const registrations: Row[] = [];
 const events: Row[] = [];
 let eventSeq = 0;
@@ -27,9 +28,13 @@ const database = {
       roles.set(String(values[0]), { email: String(values[1]), role: String(values[2] ?? 'manager'), active: true });
       return { rows: [], rowCount: 1 };
     }
+    if (sql.includes('active_recorder_auth_time') && sql.includes('UPDATE app_users')) {
+      recorderStamps.set(String(values[0]), Number(values[1]));
+      return { rows: [], rowCount: 1 };
+    }
     if (sql.includes('SELECT role') && sql.includes('FROM app_users')) {
       const user = roles.get(String(values[0]));
-      return { rows: user?.active ? [{ role: user.role, is_owner: false }] : [], rowCount: user?.active ? 1 : 0 };
+      return { rows: user?.active ? [{ role: user.role, is_owner: false, active_recorder_auth_time: recorderStamps.get(String(values[0])) ?? null }] : [], rowCount: user?.active ? 1 : 0 };
     }
     if (sql.includes('SELECT is_owner FROM app_users')) {
       return { rows: [{ is_owner: false }], rowCount: 1 };

@@ -258,15 +258,31 @@ function operationFromRow(row: Record<string, unknown>): RewrapOperation {
   };
 }
 
+/**
+ * Retention class for events written by this module, mirroring the taxonomy
+ * in security-events.ts (routine = 90-day purge, significant = indefinite).
+ * Envelope fetches are the routine anomaly signal (spec 12.1); recovery
+ * rotation and rewrapping are significant. Unknown actions default to
+ * significant so a new action is never silently purged.
+ */
+export function securityEventClassForAction(action: string): 'routine' | 'significant' {
+  if (action === ENVELOPE_FETCH_ACTION || action === 'envelope.fetch') return 'routine';
+  return 'significant';
+}
+
 export async function writeSecurityEvent(
   database: IdentityDatabase,
   event: { actorUid: string; target: string; action: string; outcome: string; operationId?: string | null },
 ): Promise<string> {
   // No explicit id: the unified schema defaults it (gen_random_uuid() on
   // new databases, the BIGSERIAL sequence on pre-unification ones).
+  // event_class is appended last so existing writers/readers keep their
+  // value positions; it makes routine envelope-fetch rows purgeable after
+  // 90 days and significant rows (e.g. recovery.key-rotated) classed in
+  // GET /security-events instead of NULL.
   const result = await database.query(
-    'INSERT INTO security_events (actor_uid,target,action,outcome,operation_id) VALUES ($1,$2,$3,$4,$5) RETURNING id::text AS id',
-    [event.actorUid, event.target, event.action, event.outcome, event.operationId ?? null],
+    'INSERT INTO security_events (actor_uid,target,action,outcome,operation_id,event_class) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id::text AS id',
+    [event.actorUid, event.target, event.action, event.outcome, event.operationId ?? null, securityEventClassForAction(event.action)],
   );
   return String(result.rows[0]?.id ?? '');
 }

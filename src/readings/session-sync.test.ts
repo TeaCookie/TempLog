@@ -6,6 +6,7 @@ import {
   finalizeAckAccepted,
   httpSyncError,
   isRevokedStatus,
+  isSyncConflictCode,
   mayDeleteLocalAfterFinalize,
   REVOKED_SIGN_IN_MESSAGE,
   serverSessionOf,
@@ -97,6 +98,23 @@ test('only the sync-complete confirmation together with finalize permits deletio
   assert.equal(mayDeleteLocalAfterFinalize(complete), true);
   // Sync-complete shape without the finalize confirmation still keeps data.
   assert.equal(mayDeleteLocalAfterFinalize({ ack: 'sync-complete', syncCompleteAck: true }), false);
+});
+
+test('stale/conflict codes pause sync for that version; other errors still retry (#67)', () => {
+  assert.equal(isSyncConflictCode('stale-snapshot'), true);
+  assert.equal(isSyncConflictCode('snapshot-version-conflict'), true);
+  assert.equal(isSyncConflictCode('session-complete'), true);
+  assert.equal(isSyncConflictCode('slot-finalized'), false);
+  assert.equal(isSyncConflictCode('not-finalized'), false);
+  assert.equal(isSyncConflictCode(undefined), false);
+  assert.equal(isSyncConflictCode(''), false);
+  // The conflict code rides on the thrown sync error for the caller.
+  const conflict = httpSyncError(409, 'older', 'fallback', 'stale-snapshot');
+  assert.equal(conflict.code, 'stale-snapshot');
+  assert.equal(conflict.status, 409);
+  const plain = httpSyncError(503, undefined, 'fallback');
+  assert.equal(plain.code, undefined);
+  assert.equal(plain.message, 'fallback');
 });
 
 test('server session parsing prefers the nested session object', () => {

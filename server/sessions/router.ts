@@ -1094,21 +1094,25 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
         ) as unknown as { rows: Array<{ voided: boolean }>; rowCount: number | null };
         const previousVoided = current.rows[0]?.voided ?? false;
         const changed = desired !== previousVoided;
+        // Only an actual state change writes: it appends the audit row and
+        // moves the stored attribution. A no-op repeat of the current state
+        // leaves both untouched, so the recorded updater stays the manager
+        // who last changed the cell (matching the audit history).
         if (changed) {
           await query(
             `INSERT INTO cell_void_audit /* void-audit-insert */ (id, session_id, row_number, field, manager_uid, manager_email, previous_voided, new_voided, changed_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
             [randomUUID(), id, cell.row, cell.field, managerUid, managerEmail, previousVoided, desired, nowDate.toISOString()],
           );
+          await query(
+            `INSERT INTO cell_voids /* void-upsert */ (session_id, row_number, field, voided, updated_by, updated_by_email, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)
+             ON CONFLICT (session_id, row_number, field)
+             DO UPDATE SET voided = EXCLUDED.voided, updated_by = EXCLUDED.updated_by,
+               updated_by_email = EXCLUDED.updated_by_email, updated_at = EXCLUDED.updated_at`,
+            [id, cell.row, cell.field, desired, managerUid, managerEmail, nowDate.toISOString()],
+          );
         }
-        await query(
-          `INSERT INTO cell_voids /* void-upsert */ (session_id, row_number, field, voided, updated_by, updated_by_email, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)
-           ON CONFLICT (session_id, row_number, field)
-           DO UPDATE SET voided = EXCLUDED.voided, updated_by = EXCLUDED.updated_by,
-             updated_by_email = EXCLUDED.updated_by_email, updated_at = EXCLUDED.updated_at`,
-          [id, cell.row, cell.field, desired, managerUid, managerEmail, nowDate.toISOString()],
-        );
         return { draft: false as const, previousVoided, changed };
       });
       if (outcome.draft) {
