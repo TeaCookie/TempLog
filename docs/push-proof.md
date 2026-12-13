@@ -1,4 +1,6 @@
-# Closed-app push proof
+# Closed-app push proof and new-upload alerts (#33)
+
+The new-upload alert (#33) reuses this proof's subscriptions and VAPID sending with a distinct payload event, `new-upload`. When a session's first encrypted snapshot is stored, the API pushes manager devices a generic "A new session arrived." notice carrying only the session ID; the server never reads values. On a manager device that opted in (per-device `background_opt_in` plus background-decryption enrollment of the unlocked admin key, see `src/push/background-decryption.ts`), the service worker fetches the session's opaque envelope from `POST /api/push/background-bundle`, decrypts it locally, and reports only how many readings are outside the device's limits (`src/push/out-of-range.ts`, limits owned by #29). Without opt-in, enrollment, or any failure, the notice stays generic and no count is invented. The sections below describe the original proof path, which still handles pushes with no distinct event.
 
 The app shell is installable through `public/manifest.webmanifest` and registers `public/service-worker.js`. The API stores device subscriptions in Postgres and sends a one-off test notification using VAPID. When the worker wakes for that push, it fetches a fixed encrypted 50-reading sample and decrypts it before showing the count. The proof uses a per-device RSA-OAEP key pair: the private `CryptoKey` is non-exportable and stored in IndexedDB, while only its public key is sent to the API. This is a proof path, not yet the production alert or reading-delivery flow.
 

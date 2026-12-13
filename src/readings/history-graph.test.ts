@@ -1,0 +1,295 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import {
+  HOUR_MS,
+  MAX_HOURLY_SLOTS,
+  buildRowSeries,
+  clampHistoryRange,
+  dateRangeToMs,
+  decryptInChunks,
+  formatUtcDateInput,
+  historyRetentionStartMs,
+  historySessionsPath,
+  parseUtcDateInput,
+  seriesValueBounds,
+  splitCountedRuns,
+  type GraphPoint,
+  type GraphSession,
+} from './history-graph.js';
+import { voidKeySet, type SessionCell, type SessionPayload } from './voiding.js';
+
+const NOW = Date.parse('2026-12-10T12:00:00.000Z');
+
+function valueCell(value: number, recordedAt: string): SessionCell {
+  return { state: 'value', value, history: [{ state: 'value', value, recordedAt }] };
+}
+
+function emptyCell(recordedAt: string): SessionCell {
+  return { state: 'empty', history: [{ state: 'empty', recordedAt }] };
+}
+
+function notRecordedCell(): SessionCell {
+  return { state: 'not-recorded', history: [] };
+}
+
+function payloadFor(hourSlot: string, cells: Map<number, { temp?: SessionCell; product?: SessionCell }>): SessionPayload {
+  return {
+    version: 1,
+    hourSlot,
+    rows: Array.from({ length: 50 }, (_, index) => {
+      const override = cells.get(index + 1);
+      return {
+        number: index + 1,
+        temp: override?.temp ?? notRecordedCell(),
+        product: override?.product ?? notRecordedCell(),
+      };
+    }),
+  };
+}
+
+function graphSession(hourSlot: string, payload: SessionPayload, voidedCells: Array<[number, 'temp' | 'product']> = []): GraphSession {
+  return {
+    hourSlot,
+    payload,
+    voids: voidKeySet(voidedCells.map(([row, field]) => ({ row, field }))),
+  };
+}
+
+test('history ranges clamp to the 90-day retention window', () => {
+  const cutoff = historyRetentionStartMs(NOW);
+  assert.equal(new Date(cutoff).toISOString(), '2026-09-11T12:00:00.000Z');
+
+  const wide = clampHistoryRange(NOW - 200 * 24 * HOUR_MS, NOW + 24 * HOUR_MS, NOW);
+  assert.equal(wide.fromMs, cutoff);
+  assert.equal(wide.toMs, NOW);
+  assert.equal(wide.clamped, true);
+
+  const inside = clampHistoryRange(cutoff + 3 * 24 * HOUR_MS, NOW - 24 * HOUR_MS, NOW);
+  assert.equal(inside.fromMs, cutoff + 3 * 24 * HOUR_MS);
+  assert.equal(inside.toMs, NOW - 24 * HOUR_MS);
+  assert.equal(inside.clamped, false);
+
+  // Bounds snap outward to whole hours so edge slots are included.
+  const unaligned = clampHistoryRange(Date.parse('2026-12-09T12:34:56.000Z'), Date.parse('2026-12-10T01:15:00.000Z'), NOW);
+  assert.equal(unaligned.fromMs, Date.parse('2026-12-09T12:00:00.000Z'));
+  assert.equal(unaligned.toMs, Date.parse('2026-12-10T02:00:00.000Z'));
+});
+
+test('date inputs parse as real UTC dates and ranges are half-open', () => {
+  assert.equal(parseUtcDateInput('2026-12-07'), Date.UTC(2026, 11, 7));
+  assert.equal(parseUtcDateInput('2026-02-30'), null);
+  assert.equal(parseUtcDateInput('2026-13-01'), null);
+  assert.equal(parseUtcDateInput('07/12/2026'), null);
+  assert.equal(parseUtcDateInput(''), null);
+  assert.equal(formatUtcDateInput(Date.UTC(2026, 11, 7)), '2026-12-07');
+
+  const oneDay = dateRangeToMs('2026-12-07', '2026-12-07');
+  assert.deepEqual(oneDay, { fromMs: Date.UTC(2026, 11, 7), toMs: Date.UTC(2026, 11, 8) });
+  assert.equal(dateRangeToMs('2026-12-08', '2026-12-07'), null);
+  assert.equal(dateRangeToMs('2026-12-07', 'nope'), null);
+});
+
+test('history fetch path carries the clamped range and wrap filter', () => {
+  const path = historySessionsPath({ fromMs: NOW - 24 * HOUR_MS, toMs: NOW }, 'manager-a');
+  const url = new URL(path, 'http://localhost');
+  assert.equal(url.pathname, '/api/sessions');
+  assert.equal(url.searchParams.get('from'), new Date(NOW - 24 * HOUR_MS).toISOString());
+  assert.equal(url.searchParams.get('to'), new Date(NOW).toISOString());
+  assert.equal(url.searchParams.get('managerIdentityId'), 'manager-a');
+  assert.equal(historySessionsPath({ fromMs: NOW, toMs: NOW }).includes('managerIdentityId'), false);
+});
+
+function twoRecorderSessions(): GraphSession[] {
+  const slotA = '2026-12-07T10:00:00.000Z';
+  const recorder1 = graphSession(slotA, payloadFor(slotA, new Map([
+    [1, { temp: valueCell(-10, '2026-12-07T10:05:00.000Z'), product: emptyCell('2026-12-07T10:05:00.000Z') }],
+    [2, { temp: valueCell(99, '2026-12-07T10:05:00.000Z') }],
+  ])));
+  const recorder2 = graphSession(slotA, payloadFor(slotA, new Map([
+    [1, { temp: valueCell(-11, '2026-12-07T10:20:00.000Z') }],
+  ])));
+  const slotC = '2026-12-07T12:00:00.000Z';
+  const voidedSlot = graphSession(slotC, payloadFor(slotC, new Map([
+    [1, { temp: valueCell(-9, '2026-12-07T12:05:00.000Z') }],
+  ])), [[1, 'temp']]);
+  return [recorder1, recorder2, voidedSlot];
+}
+
+const SLOT_RANGE = { fromMs: Date.parse('2026-12-07T10:00:00.000Z'), toMs: Date.parse('2026-12-07T13:00:00.000Z') };
+
+test('hourly view shows the latest reading per hour, gaps, empty distinct from missed, voided excluded', () => {
+  const series = buildRowSeries(twoRecorderSessions(), 1, 'hourly', SLOT_RANGE);
+
+  // 10:00 latest across recorders is -11; 11:00 has no session (gap);
+  // 12:00 is voided, so kept as a faded point but never counted.
+  assert.deepEqual(series.temp.points.map(point => [point.kind, point.value]), [
+    ['value', -11],
+    ['missing', null],
+    ['voided', -9],
+  ]);
+  assert.equal(series.temp.counted, 1);
+  assert.equal(series.temp.voided, 1);
+  assert.equal(series.temp.missing, 1);
+  assert.equal(series.temp.empty, 0);
+
+  // Product was explicitly empty at 10:00 and missed afterwards: distinct kinds.
+  assert.deepEqual(series.product.points.map(point => point.kind), ['empty', 'missing', 'missing']);
+  assert.equal(series.product.empty, 1);
+  assert.equal(series.product.missing, 2);
+  assert.equal(series.product.counted, 0);
+});
+
+test('exact view shows every reading from both recorders and every correction', () => {
+  const slotA = '2026-12-07T10:00:00.000Z';
+  const corrected: SessionCell = {
+    state: 'value',
+    value: -10.5,
+    history: [
+      { state: 'value', value: -10, recordedAt: '2026-12-07T10:05:00.000Z' },
+      { state: 'value', value: -10.5, recordedAt: '2026-12-07T10:06:00.000Z' },
+    ],
+  };
+  const sessions = [
+    graphSession(slotA, payloadFor(slotA, new Map([
+      [1, { temp: corrected }],
+      [2, { temp: valueCell(99, '2026-12-07T10:05:00.000Z') }],
+    ]))),
+    graphSession(slotA, payloadFor(slotA, new Map([
+      [1, { temp: valueCell(-11, '2026-12-07T10:20:00.000Z') }],
+    ])), [[1, 'temp']]),
+  ];
+
+  const row1 = buildRowSeries(sessions, 1, 'exact');
+  assert.deepEqual(row1.temp.points.map(point => [point.value, point.kind]), [
+    [-10, 'value'],
+    [-10.5, 'value'],
+    [-11, 'voided'],
+  ]);
+  assert.equal(row1.temp.counted, 2);
+  assert.equal(row1.temp.voided, 1);
+  assert.equal(row1.temp.missing, 0);
+
+  const row2 = buildRowSeries(sessions, 2, 'exact');
+  assert.equal(row2.temp.counted, 1);
+  assert.equal(row2.temp.points[0].value, 99);
+});
+
+test('restoring a voided cell returns its reading to the hourly line', () => {
+  const sessions = twoRecorderSessions();
+  const voided = buildRowSeries(sessions, 1, 'hourly', SLOT_RANGE);
+  assert.equal(voided.temp.counted, 1);
+
+  const restoredSessions = sessions.map(session => (
+    session.hourSlot === '2026-12-07T12:00:00.000Z'
+      ? { ...session, voids: new Set<string>() }
+      : session
+  ));
+  const restored = buildRowSeries(restoredSessions, 1, 'hourly', SLOT_RANGE);
+  assert.equal(restored.temp.counted, 2);
+  assert.equal(restored.temp.voided, 0);
+  assert.deepEqual(restored.temp.points[2].kind, 'value');
+});
+
+test('runs break at gaps, empties, and voided points; bounds ignore nulls but keep voided values', () => {
+  const point = (hour: number, kind: GraphPoint['kind'], value: number | null): GraphPoint => ({
+    tMs: Date.parse(`2026-12-07T${String(hour).padStart(2, '0')}:00:00.000Z`),
+    hourSlotMs: Date.parse(`2026-12-07T${String(hour).padStart(2, '0')}:00:00.000Z`),
+    kind,
+    value,
+  });
+  const points = [
+    point(10, 'value', -20),
+    point(11, 'value', -19),
+    point(12, 'missing', null),
+    point(13, 'value', -18),
+    point(14, 'voided', -30),
+    point(15, 'value', -17),
+    point(16, 'empty', null),
+    point(17, 'value', -16),
+  ];
+  const runs = splitCountedRuns(points);
+  assert.deepEqual(runs.map(run => run.map(item => item.value)), [[-20, -19], [-18], [-17], [-16]]);
+
+  const series = buildRowSeries(twoRecorderSessions(), 1, 'hourly', SLOT_RANGE);
+  assert.deepEqual(seriesValueBounds(series.temp, series.product), { min: -11, max: -9 });
+  assert.equal(seriesValueBounds(buildRowSeries([], 1, 'hourly', SLOT_RANGE).temp), null);
+});
+
+test('invalid rows are rejected', () => {
+  for (const row of [0, 51, 1.5, Number.NaN]) {
+    assert.throws(() => buildRowSeries([], row, 'hourly'), RangeError, String(row));
+  }
+});
+
+test('decryption runs in chunks, yields between them, reports progress, and keeps going after failures', async () => {
+  const items = Array.from({ length: 50 }, (_, index) => index);
+  let active = 0;
+  let maxActive = 0;
+  let yields = 0;
+  const progress: Array<[number, number]> = [];
+  const results = await decryptInChunks(items, async item => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise(resolve => setTimeout(resolve, 1));
+    active -= 1;
+    if (item === 13) throw new Error('cannot decrypt');
+    return item * 2;
+  }, {
+    chunkSize: 10,
+    yieldControl: async () => { yields += 1; },
+    onProgress: (done, total) => progress.push([done, total]),
+  });
+
+  assert.equal(results.length, 50);
+  assert.equal(results[0], 0);
+  assert.equal(results[13], null);
+  assert.equal(results[49], 98);
+  assert.ok(maxActive <= 10, `concurrency ${maxActive} exceeded chunk size`);
+  assert.ok(maxActive >= 2, 'chunk decryption should overlap within a chunk');
+  assert.equal(yields, 4);
+  assert.deepEqual(progress, [[10, 50], [20, 50], [30, 50], [40, 50], [50, 50]]);
+
+  const emptyProgress: Array<[number, number]> = [];
+  assert.deepEqual(await decryptInChunks([], async () => 1, { onProgress: (done, total) => emptyProgress.push([done, total]) }), []);
+  assert.deepEqual(emptyProgress, []);
+});
+
+test('a full 90-day sample builds hourly and exact series without exceeding slot bounds', () => {
+  const range = clampHistoryRange(NOW - 200 * 24 * HOUR_MS, NOW + 24 * HOUR_MS, NOW);
+  const totalSlots = Math.round((range.toMs - range.fromMs) / HOUR_MS);
+  assert.equal(totalSlots, 90 * 24);
+  assert.ok(totalSlots <= MAX_HOURLY_SLOTS);
+
+  const sessions: GraphSession[] = [];
+  let gaps = 0;
+  let voidedSlots = 0;
+  for (let slot = 0; slot < totalSlots; slot += 1) {
+    if (slot % 10 === 9) { gaps += 1; continue; }
+    const slotMs = range.fromMs + slot * HOUR_MS;
+    const hourSlot = new Date(slotMs).toISOString();
+    const recordedAt = new Date(slotMs + 5 * 60 * 1000).toISOString();
+    const isVoidedSlot = slot % 500 === 0;
+    if (isVoidedSlot) voidedSlots += 1;
+    sessions.push(graphSession(hourSlot, payloadFor(hourSlot, new Map([
+      [3, {
+        temp: valueCell(-18 + (slot % 7), recordedAt),
+        product: slot % 5 === 0 ? emptyCell(recordedAt) : valueCell(-4 + (slot % 3), recordedAt),
+      }],
+    ])), isVoidedSlot ? [[3, 'temp'] as [number, 'temp']] : []));
+  }
+
+  const hourly = buildRowSeries(sessions, 3, 'hourly', range);
+  assert.equal(hourly.temp.points.length, totalSlots);
+  assert.equal(hourly.temp.missing, gaps);
+  assert.equal(hourly.temp.voided, voidedSlots);
+  assert.equal(hourly.temp.counted, totalSlots - gaps - voidedSlots);
+  assert.equal(hourly.temp.counted + hourly.temp.voided + hourly.temp.empty + hourly.temp.missing, totalSlots);
+  assert.equal(hourly.product.missing, gaps);
+  assert.ok(hourly.product.empty > 0);
+  assert.equal(hourly.product.counted + hourly.product.voided + hourly.product.empty + hourly.product.missing, totalSlots);
+
+  const exact = buildRowSeries(sessions, 3, 'exact');
+  assert.equal(exact.temp.counted, totalSlots - gaps - voidedSlots);
+  assert.equal(exact.temp.voided, voidedSlots);
+  assert.equal(exact.product.empty, hourly.product.empty);
+});

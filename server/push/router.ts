@@ -29,7 +29,7 @@ import webpush from 'web-push';
  * targeting possible. `background_opt_in` is per device and defaults off.
  */
 
-type PushSubscription = {
+export type PushSubscription = {
   endpoint: string;
   expirationTime?: number | null;
   keys: { p256dh: string; auth: string };
