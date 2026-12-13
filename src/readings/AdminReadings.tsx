@@ -12,6 +12,12 @@ import {
   type VoidAuditEntry,
 } from './voiding';
 import {
+  buildDayGraphReadings,
+  dayGraphBounds,
+  dayGraphFieldPoints,
+  utcDayKey,
+} from './day-graph';
+import {
   runRevertUndo,
   runSessionRevert,
   runRewrapOperation,
@@ -66,6 +72,8 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const [loading, setLoading] = React.useState(false);
   const [rewrapping, setRewrapping] = React.useState(false);
   const [reverting, setReverting] = React.useState('');
+  const [graphDay, setGraphDay] = React.useState(() => new Date().toISOString().slice(0, 10));
+  const [graphRow, setGraphRow] = React.useState(1);
   const [layouts, setLayouts] = React.useState<LayoutVersion[]>([]);
   const [view, setView] = React.useState<'exact' | 'hourly'>('exact');
   const [hourlyRow, setHourlyRow] = React.useState(1);
@@ -93,6 +101,13 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       }));
       const valid = decrypted.filter((item): item is { record: EncryptedSessionRecord; payload: SessionPayload } => item !== null);
       setSessions(valid);
+      // Default the day graph to the UTC day of the newest loaded session.
+      const latestDay = valid
+        .map(({ record }) => utcDayKey(record.hourSlot))
+        .filter((day): day is string => day !== null)
+        .sort()
+        .pop();
+      if (latestDay) setGraphDay(latestDay);
       // Join current void annotations at presentation time. The list payload
       // carries them; fall back to the per-session endpoint for older servers.
       const initialVoids: Record<string, VoidAnnotation[]> = {};
@@ -272,6 +287,44 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
     } finally { setRewrapping(false); }
   }
 
+  const graphPoints = React.useMemo(() => buildDayGraphReadings(
+    sessions.map(({ record, payload }) => ({
+      sessionId: record.id,
+      accountId: record.accountId,
+      hourSlot: record.hourSlot,
+      payload,
+      voids: voidsBySession[record.id] ?? record.voids,
+    })),
+    { day: graphDay, row: graphRow },
+  ), [sessions, voidsBySession, graphDay, graphRow]);
+  const graphBounds = dayGraphBounds(graphPoints);
+  const graphWidth = 640;
+  const graphHeight = 240;
+  const graphPad = { left: 48, right: 16, top: 16, bottom: 32 };
+  const paddedBounds = React.useMemo(() => {
+    if (!graphBounds) return null;
+    const timeSpan = graphBounds.maxTimeMs - graphBounds.minTimeMs;
+    const valueSpan = graphBounds.maxValue - graphBounds.minValue;
+    const timePad = timeSpan > 0 ? timeSpan * 0.02 : 30 * 60 * 1000;
+    const valuePad = valueSpan > 0 ? valueSpan * 0.1 : 1;
+    return {
+      minTimeMs: graphBounds.minTimeMs - timePad,
+      maxTimeMs: graphBounds.maxTimeMs + timePad,
+      minValue: graphBounds.minValue - valuePad,
+      maxValue: graphBounds.maxValue + valuePad,
+    };
+  }, [graphBounds]);
+  function projectGraphPoint(point: { timeMs: number; value: number | null }) {
+    if (!paddedBounds || point.value === null) return null;
+    const x = graphPad.left + (point.timeMs - paddedBounds.minTimeMs) / (paddedBounds.maxTimeMs - paddedBounds.minTimeMs) * (graphWidth - graphPad.left - graphPad.right);
+    const y = graphPad.top + (1 - (point.value - paddedBounds.minValue) / (paddedBounds.maxValue - paddedBounds.minValue)) * (graphHeight - graphPad.top - graphPad.bottom);
+    return { x, y };
+  }
+  const graphLine = (field: ReadingField) => dayGraphFieldPoints(graphPoints, field)
+    .filter(point => point.kind === 'value')
+    .map(point => { const projected = projectGraphPoint(point); return projected ? `${projected.x},${projected.y}` : ''; })
+    .filter(Boolean)
+    .join(' ');
   const hourlyInputs: HourlySessionInput[] = sessions.map(({ record, payload }) => ({
     sessionId: record.id,
     hourSlot: record.hourSlot,
@@ -304,6 +357,82 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
         </select>
       </p>
       <p role="status">{status}</p>
+      <section className="day-graph" aria-label="Day graph for chosen row">
+        <h3>Day graph for chosen row (exact view)</h3>
+        <p>Temp and product lines for one row over one UTC day. Exact view shows every reading, including readings from two recorders in the same hour. Voided readings stay visible but faded and excluded; empty product is distinct from missed.</p>
+        <div className="day-graph-controls">
+          <label htmlFor="day-graph-day">Day</label>
+          <input
+            id="day-graph-day"
+            type="date"
+            value={graphDay}
+            onChange={event => setGraphDay(event.target.value)}
+          />
+          <label htmlFor="day-graph-row">Row</label>
+          <select
+            id="day-graph-row"
+            value={graphRow}
+            onChange={event => setGraphRow(Number(event.target.value))}
+          >
+            {Array.from({ length: 50 }, (_, index) => (
+              <option key={index + 1} value={index + 1}>{index + 1}</option>
+            ))}
+          </select>
+        </div>
+        {sessions.length === 0 ? (
+          <p>Load sessions to see the day graph.</p>
+        ) : graphPoints.length === 0 ? (
+          <p>No readings for row {graphRow} on {graphDay}.</p>
+        ) : (
+          <>
+            <p>
+              Temp ({dayGraphFieldPoints(graphPoints, 'temp').length} readings) · Product ({dayGraphFieldPoints(graphPoints, 'product').length} readings) · {new Set(graphPoints.map(point => point.accountId)).size} recorder(s)
+            </p>
+            {paddedBounds && (
+              <svg className="day-graph-svg" viewBox={`0 0 ${graphWidth} ${graphHeight}`} role="img" aria-label={`Day graph for row ${graphRow} on ${graphDay}`}>
+                {graphLine('temp') && <polyline points={graphLine('temp')} fill="none" stroke="#b91c1c" strokeWidth="2" />}
+                {graphLine('product') && <polyline points={graphLine('product')} fill="none" stroke="#1d4ed8" strokeWidth="2" strokeDasharray="6 3" />}
+                {graphPoints.map((point, index) => {
+                  const label = `${point.field === 'temp' ? 'Temp' : 'Product'} ${point.kind === 'value' ? `${point.value} °C` : 'Empty'} at ${new Date(point.recordedAt).toLocaleString()} from ${point.accountId}${point.voided ? ' (void, excluded)' : ''}`;
+                  if (point.kind === 'empty') {
+                    const x = graphPad.left + (point.timeMs - paddedBounds.minTimeMs) / (paddedBounds.maxTimeMs - paddedBounds.minTimeMs) * (graphWidth - graphPad.left - graphPad.right);
+                    return (
+                      <g key={`${point.sessionId}:${point.field}:${point.recordedAt}:${index}`} opacity={point.voided ? 0.45 : 1}>
+                        <title>{label}</title>
+                        <path d={`M ${x - 5} ${graphHeight - graphPad.bottom - 5} L ${x + 5} ${graphHeight - graphPad.bottom + 5} M ${x + 5} ${graphHeight - graphPad.bottom - 5} L ${x - 5} ${graphHeight - graphPad.bottom + 5}`} stroke={point.field === 'temp' ? '#b91c1c' : '#1d4ed8'} strokeWidth="2" />
+                      </g>
+                    );
+                  }
+                  const projected = projectGraphPoint(point);
+                  if (!projected) return null;
+                  return (
+                    <circle
+                      key={`${point.sessionId}:${point.field}:${point.recordedAt}:${index}`}
+                      cx={projected.x}
+                      cy={projected.y}
+                      r="4"
+                      fill={point.field === 'temp' ? '#b91c1c' : '#1d4ed8'}
+                      fillOpacity={point.voided ? 0.25 : 1}
+                      stroke={point.field === 'temp' ? '#b91c1c' : '#1d4ed8'}
+                      strokeWidth={point.voided ? 2 : 0}
+                      opacity={point.voided ? 0.45 : 1}
+                    >
+                      <title>{label}</title>
+                    </circle>
+                  );
+                })}
+              </svg>
+            )}
+            <ul aria-label="Exact readings for chosen row">
+              {graphPoints.map((point, index) => (
+                <li key={`${point.sessionId}:${point.field}:${point.recordedAt}:${index}`} style={point.voided ? { opacity: 0.45 } : undefined}>
+                  {new Date(point.recordedAt).toLocaleString()} · {point.field === 'temp' ? 'Temp' : 'Product'}: {point.kind === 'value' ? `${point.value} °C` : 'Empty'} · {point.accountId}{point.voided ? ' (void, excluded)' : ''}
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </section>
       {view === 'exact' && sessions.map(({ record, payload }) => {
         const voids = voidKeySet(voidsBySession[record.id] ?? record.voids);
         const summary = summarizeSession(payload, voids);
