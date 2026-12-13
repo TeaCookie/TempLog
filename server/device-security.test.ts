@@ -182,6 +182,29 @@ test('authenticated login-event endpoint records a routine login.success for cli
   assert.equal((await fetch(`${baseUrl}/api/auth/login-event`, { method: 'POST' })).status, 401);
 });
 
+test('logout-event ends the active recorder session and records a routine logout.success', async () => {
+  const token = await login('recorder@example.test', 'recorder-password');
+  assert.equal((await fetch(`${baseUrl}/api/auth/me`, { headers: { Authorization: `Bearer ${token}` } })).status, 200);
+  const before = events.filter((e) => e.action === 'logout.success').length;
+  const response = await fetch(`${baseUrl}/api/auth/logout-event`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(response.status, 204);
+  assert.equal(events.filter((e) => e.action === 'logout.success').length, before + 1);
+  assert.equal(events.some((e) => e.action === 'logout.success' && e.event_class === 'routine'), true);
+  // The ended session is rejected like any superseded recorder sign-in.
+  assert.equal((await fetch(`${baseUrl}/api/auth/me`, { headers: { Authorization: `Bearer ${token}` } })).status, 401);
+  assert.equal((await fetch(`${baseUrl}/api/auth/logout-event`, { method: 'POST' })).status, 401);
+
+  // Managers hold no recorder stamp: their sign-out report is a no-op for
+  // their other sessions.
+  const managerToken = await login('manager@example.test', 'manager-password');
+  assert.equal((await fetch(`${baseUrl}/api/auth/logout-event`, {
+    method: 'POST', headers: { Authorization: `Bearer ${managerToken}` },
+  })).status, 204);
+  assert.equal((await fetch(`${baseUrl}/api/auth/me`, { headers: { Authorization: `Bearer ${managerToken}` } })).status, 200);
+});
+
 test('manager registration sends email once per new device and lists active separately', async () => {
   const token = await login('manager@example.test', 'manager-password');
   const created = await registerDevice(token, deviceA);

@@ -231,15 +231,32 @@ export async function beginSmsEnrollment(
     : beginRecorderSmsEnrollment(email, password, phoneNumber);
 }
 
+function notifyServerSignOut(token: string | null | undefined): void {
+  if (!token) return;
+  // Best-effort and dispatched, not awaited: ending the #32 hourly
+  // reminders needs the server to clear the active recorder session, but
+  // local sign-out must never wait on (or be trapped by) the network.
+  // keepalive lets the report finish even if the app is closed right
+  // after signing out.
+  void fetch('/api/auth/logout-event', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+    keepalive: true,
+  }).catch(() => undefined);
+}
+
 export async function signOutUser(): Promise<void> {
   pendingSmsSignIn = undefined;
   await recorderMfaEnrollment.cancel();
   await managerMfaEnrollment.cancel().catch(() => undefined);
   if (useFakeProvider) {
+    notifyServerSignOut(localStorage.getItem(fakeTokenKey));
     localStorage.removeItem(fakeTokenKey);
     return;
   }
-  await signOut(firebaseAuth());
+  const auth = firebaseAuth();
+  notifyServerSignOut(await auth.currentUser?.getIdToken().catch(() => null));
+  await signOut(auth);
 }
 
 export function observeUser(callback: (user: SignedInUser | null) => void): () => void {

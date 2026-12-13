@@ -217,6 +217,34 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
     });
     response.status(204).end();
   });
+  app.post('/api/auth/logout-event', requireSignInEventUser, async (request, response) => {
+    // Client-side sign-out completed: end the active recorder session so
+    // hourly reminders (#32) stop and the old token is rejected, instead
+    // of running on until the 16-hour expiry. The clear is conditional on
+    // the caller's own SMS stamp, so a superseded device signing out
+    // cannot end a newer device's session. The cleared value is 0, not
+    // NULL: requireUser grandfathers NULL (pre-column sign-ins) but
+    // rejects a stamp that no longer matches the token, and 0 is in the
+    // past for the reminder sweep's 16-hour check. Managers hold no
+    // stamp, so for them this only records the event.
+    const user = request.authUser!;
+    if (user.role === 'recorder' && typeof user.smsAuthTime === 'number') {
+      try {
+        await database.query(
+          'UPDATE app_users SET active_recorder_auth_time = $2 WHERE firebase_uid = $1 AND role = \'recorder\' AND active_recorder_auth_time = $3',
+          [user.uid, 0, user.smsAuthTime],
+        );
+      } catch {
+        response.status(503).json({ error: 'Could not end the sign-in session' });
+        return;
+      }
+    }
+    await recordEventBestEffort({
+      actorUid: user.uid, actorEmail: user.email,
+      targetUid: user.uid, action: 'logout.success', outcome: 'success',
+    });
+    response.status(204).end();
+  });
   app.get('/api/recorders', requireManagerUser, async (_request, response) => {
     try {
       const result = await database.query<{ firebase_uid: string; email: string }>(

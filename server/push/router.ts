@@ -18,10 +18,12 @@ import webpush from 'web-push';
  *   generic.
  * - `recording-reminder`: hourly reminder (plus one follow-up 15 minutes
  *   later) for the day's assigned recorder. Sent only to that recorder's
- *   devices, only while signed in (16-hour SMS session), and suppressed
- *   when the hour is already uploaded or no assignment exists. The server
- *   sends the reminder text only. No store hours are configured anywhere:
- *   the assignment is per UTC date and reminders run until sign-out.
+ *   devices, only while signed in (16-hour SMS session; manual sign-out
+ *   clears the sign-in stamp via `POST /api/auth/logout-event`), and
+ *   suppressed when the hour is already uploaded by any recorder or no
+ *   assignment exists. The server sends the reminder text only. No store
+ *   hours are configured anywhere: the assignment is per UTC date and
+ *   reminders run until sign-out.
  * - `test`: the legacy #5 closed-app proof path (PUSH_TEST_TOKEN gated).
  *
  * Subscriptions are bound to the authenticated account that created them
@@ -234,9 +236,11 @@ export async function runReminderSweep(
     return { ...result, suppressed: 1 };
   }
 
+  // Any recorder's upload fills the hour (another recorder may help), so
+  // the assigned recorder is not reminded for an already-uploaded hour.
   const uploaded = await pool.query<{ id: string }>(
-    'SELECT id FROM sessions WHERE account_uid = $1 AND hour_slot = $2 AND ciphertext IS NOT NULL',
-    [recorderUid, slotIso],
+    'SELECT id FROM sessions WHERE hour_slot = $1 AND ciphertext IS NOT NULL',
+    [slotIso],
   );
   if (uploaded.rowCount) return { ...result, suppressed: 1 };
 
@@ -261,7 +265,7 @@ export async function runReminderSweep(
 
   const recorded = await pool.query(
     `INSERT INTO reminder_sends (date_utc, recorder_uid, hour_slot, kind)
-     VALUES ($1, $2, $3, $4) ON CONFLICT (date_utc, hour_slot, kind) DO NOTHING RETURNING kind`,
+     VALUES ($1, $2, $3, $4) ON CONFLICT (date_utc, recorder_uid, hour_slot, kind) DO NOTHING RETURNING kind`,
     [dateUtc, recorderUid, slotIso, kind],
   );
   if (!recorded.rowCount) return { ...result, suppressed: 1 };
@@ -324,8 +328,25 @@ export function createPushRouter(pool: Pool, deps: PushRouterDeps = {}): Router 
           hour_slot TIMESTAMPTZ NOT NULL,
           kind TEXT NOT NULL CHECK (kind IN ('hourly', 'follow-up')),
           sent_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-          PRIMARY KEY (date_utc, hour_slot, kind)
+          PRIMARY KEY (date_utc, recorder_uid, hour_slot, kind)
         )
+      `);
+      // Databases created before the per-recorder dedup key (#32) carry a
+      // (date_utc, hour_slot, kind) primary key, which blocks a reminder
+      // to a recorder assigned mid-hour. Widen it in place, once.
+      await pool.query(`
+        DO $$
+        BEGIN
+          IF EXISTS (
+            SELECT 1 FROM pg_constraint
+            WHERE conname = 'reminder_sends_pkey'
+              AND conrelid = 'reminder_sends'::regclass
+              AND pg_get_constraintdef(oid) NOT LIKE '%recorder_uid%'
+          ) THEN
+            ALTER TABLE reminder_sends DROP CONSTRAINT reminder_sends_pkey;
+            ALTER TABLE reminder_sends ADD PRIMARY KEY (date_utc, recorder_uid, hour_slot, kind);
+          END IF;
+        END $$
       `);
     })();
     try {
