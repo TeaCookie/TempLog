@@ -2,6 +2,16 @@
 
 The app shell is installable through `public/manifest.webmanifest` and registers `public/service-worker.js`. The API stores device subscriptions in Postgres and sends a one-off test notification using VAPID. When the worker wakes for that push, it fetches a fixed encrypted 50-reading sample and decrypts it before showing the count. The proof uses a per-device RSA-OAEP key pair: the private `CryptoKey` is non-exportable and stored in IndexedDB, while only its public key is sent to the API. This is a proof path, not yet the production alert or reading-delivery flow.
 
+## Production push events (issues #32 and #33)
+
+Subscriptions are bound to the signed-in account that created them. Push payloads carry an `event` field and the service worker routes on it:
+
+- `new-upload` (#33): sent to manager devices only, once per session, when its first encrypted snapshot is stored. The server payload is generic ("A new session arrived.") and the server never reads values. On a manager device that opted in (`POST /api/push/subscriptions/background-opt-in`) and enrolled background decryption while the admin key was unlocked, the service worker fetches the session's opaque envelope from `POST /api/push/background-bundle`, decrypts it locally with the stored key copy, and upgrades the notice with the out-of-range count ("N readings out of range"). Without opt-in, enrolment, or configured limits, the notice stays generic and no count is invented. Limits are device-local configuration owned by unit types (#29); until limits exist on the device, enrolled devices still decrypt in the background but show the generic notice.
+- `recording-reminder` (#32): sent to the day's assigned recorder only (`PUT /api/push/assignments`, manager only; dates are UTC). A sweep (`GET /api/push/reminders/sweep`, `CRON_SECRET` gated, every 15 minutes via Vercel Schedules) sends one hourly reminder per hour slot plus one follow-up 15 minutes later, until the recorder's 16-hour sign-in expires. Reminders are suppressed when there is no assignment, when the hour is already uploaded, or when the due reminder was already sent. No store hours are configured anywhere. The server sends the reminder text only and never fetches or decrypts readings for it.
+- `test`: the legacy proof path above (`POST /api/push/test`, `PUSH_TEST_TOKEN` gated).
+
+Delivery and timing are not guaranteed: the browser vendor's push service controls delays, and a closed iOS app may defer or drop background work. Manual sign-out does not unsubscribe a device; reminders stop at the 16-hour sign-in expiry or when the assignment is cleared.
+
 ## API configuration
 
 Set these environment variables on the API deployment:

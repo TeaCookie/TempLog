@@ -65,8 +65,19 @@ export function createFakeAuthService(options: { accounts: FakeAccount[]; now?: 
       return { user: { uid: normalizedEmail, email: normalizedEmail, role: 'recorder' } };
     },
     async disableRecorder(uid) {
+      // Disable and reset (issue #31): a fresh unknown password and no phone
+      // number, so the old credentials cannot sign in again, and every live
+      // session for the account ends — including the active recorder device
+      // session — so the next request verifies as signed out, not merely
+      // role-blocked by the database row.
       const account = accounts.find(a => a.email.toLowerCase() === uid.toLowerCase());
-      if (account) account.password = randomBytes(32).toString('hex');
+      if (account) {
+        account.password = randomBytes(32).toString('hex');
+        account.phoneNumber = undefined;
+      }
+      for (const [existingToken, existing] of sessions) {
+        if (existing.user.uid.toLowerCase() === uid.toLowerCase()) sessions.delete(existingToken);
+      }
     },
     async deleteRecorder(uid) {
       const index = accounts.findIndex(a => a.email.toLowerCase() === uid.toLowerCase());
@@ -79,7 +90,7 @@ export function createFakeAuthService(options: { accounts: FakeAccount[]; now?: 
     },
   };
 }
-export type FirebaseAdminAuth = Pick<ReturnType<typeof getAuth>, 'createUser' | 'deleteUser' | 'updateUser' | 'verifyIdToken'>;
+export type FirebaseAdminAuth = Pick<ReturnType<typeof getAuth>, 'createUser' | 'deleteUser' | 'updateUser' | 'verifyIdToken' | 'revokeRefreshTokens'>;
 export function createFirebaseAuthService(options: { projectId?: string; clientEmail?: string; privateKey?: string; adminAuth?: FirebaseAdminAuth }): AuthService {
   let adminAuth = options.adminAuth;
   if (!adminAuth) {
@@ -101,7 +112,20 @@ export function createFirebaseAuthService(options: { projectId?: string; clientE
         throw error;
       }
     },
-    async disableRecorder(uid) { await adminAuth!.updateUser(uid, { disabled: true }); },
+    async disableRecorder(uid) {
+      // Disable and reset (issue #31): disable the account, replace its
+      // password with an unknown random one, remove its phone number, and
+      // revoke refresh tokens so every existing session (including the
+      // active recorder device session) ends. The app_users row is also
+      // deactivated and its recorder stamp cleared by the caller, so a
+      // still-unexpired ID token is rejected server-side as well.
+      await adminAuth!.updateUser(uid, {
+        disabled: true,
+        password: randomBytes(32).toString('hex'),
+        phoneNumber: null,
+      });
+      await adminAuth!.revokeRefreshTokens?.(uid);
+    },
     async deleteRecorder(uid) { await adminAuth!.deleteUser(uid); },
     async verify(token) {
       try {

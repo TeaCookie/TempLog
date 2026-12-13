@@ -20,6 +20,12 @@ const database = {
       const user = roles.get(String(values[0]));
       return { rows: user?.active ? [{ role: user.role, is_owner: false, active_recorder_auth_time: recorderStamps.get(String(values[0])) ?? null }] : [], rowCount: user?.active ? 1 : 0 };
     }
+    if (sql.includes('/* disable-recorder */')) {
+      const user = roles.get(String(values[0]));
+      recorderStamps.delete(String(values[0]));
+      if (user?.active && user.role === 'recorder') { user.active = false; return { rows: [{ firebase_uid: values[0] }], rowCount: 1 }; }
+      return { rows: [], rowCount: 0 };
+    }
     if (sql.includes('active_recorder_auth_time') && sql.includes('UPDATE app_users')) {
       recorderStamps.set(String(values[0]), Number(values[1]));
       return { rows: [], rowCount: 1 };
@@ -162,9 +168,28 @@ test('recorders cannot create or disable recorder accounts', async () => {
 test('manager can disable a recorder but cannot disable a manager', async () => {
   const manager = await login('manager@example.test', 'manager-password');
   const recorder = await login('recorder@example.test', 'recorder-password');
+  assert.equal((await get('/api/auth/me', recorder)).status, 200);
   assert.equal((await fetch(`${baseUrl}/api/recorders/recorder@example.test/disable`, { method: 'POST', headers: { Authorization: `Bearer ${manager}` } })).status, 204);
-  assert.equal((await get('/api/auth/me', recorder)).status, 403);
+  // Disabling ends every session, including the active recorder device
+  // session: the old token verifies as signed out (401), not just blocked.
+  assert.equal((await get('/api/auth/me', recorder)).status, 401);
+  // Pending uploads from the disabled account are rejected with that token.
+  const envelope = { version: 1, wrappedKey: 'A'.repeat(342), iv: 'A'.repeat(16), ciphertext: 'A'.repeat(87_403) };
+  const pendingUpload = await fetch(`${baseUrl}/api/sessions/123e4567-e89b-42d3-a456-426614174001/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${recorder}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId: '123e4567-e89b-42d3-a456-426614174000', snapshotVersion: 3, envelope }),
+  });
+  assert.equal(pendingUpload.status, 401);
+  // The password was reset: the old password can no longer sign in.
+  const oldPassword = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'recorder@example.test', password: 'recorder-password' }),
+  });
+  assert.equal(oldPassword.status, 401);
+  // Disabling again finds no active recorder, and managers cannot be disabled here.
+  assert.equal((await fetch(`${baseUrl}/api/recorders/recorder@example.test/disable`, { method: 'POST', headers: { Authorization: `Bearer ${manager}` } })).status, 404);
   assert.equal((await fetch(`${baseUrl}/api/recorders/manager@example.test/disable`, { method: 'POST', headers: { Authorization: `Bearer ${manager}` } })).status, 404);
+  assert.equal((await get('/api/auth/me', manager)).status, 200);
 });
 test('fake sign-in retains the 16-hour and UTC-day session limits', async () => {
   let now = 0;
