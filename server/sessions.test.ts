@@ -104,6 +104,22 @@ const database = {
       if (sql.includes('INSERT INTO security_events')) securityInsertCount++;
       return { rows: [], rowCount: 1 };
     }
+    if (sql.includes('/* bulk-revert-candidates */')) {
+      const sinceMs = Date.parse(String(values[1]));
+      const rows = [...sessions.values()]
+        .filter(row => row.account_uid === values[0] && row.recording_status === 'finalized' && row.ciphertext !== null && new Date(row.uploaded_at).getTime() >= sinceMs)
+        .sort((a, b) => new Date(a.uploaded_at).getTime() - new Date(b.uploaded_at).getTime() || a.id.localeCompare(b.id));
+      return { rows, rowCount: rows.length };
+    }
+    if (sql.includes('/* disable-recorder */')) {
+      const uid = String(values[0]);
+      recorderStamps.delete(uid);
+      if (roles.get(uid) === 'recorder') {
+        roles.delete(uid);
+        return { rows: [{ firebase_uid: uid }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
     if (sql.includes('active_recorder_auth_time') && sql.includes('UPDATE app_users')) {
       recorderStamps.set(String(values[0]), Number(values[1]));
       return { rows: [], rowCount: 1 };
@@ -1098,4 +1114,187 @@ test('prior ciphertext and revert audit are deleted with the expired session (#3
 
   const gone = await fetch(`${base}/reverts`, { headers: { Authorization: `Bearer ${manager}` } });
   assert.equal(gone.status, 404);
+});
+
+async function finalizedSessionFor(email: string, password: string, clockIso: string, character: string, uploadedIso: string): Promise<{ sessionId: string; base: string; token?: string }> {
+  if (email === 'recorder@example.test') {
+    const { sessionId } = await finalizedSessionAt(clockIso, character);
+    sessions.get(sessionId)!.uploaded_at = new Date(uploadedIso);
+    return { sessionId, base: `${baseUrl}/api/readings/sessions/${sessionId}` };
+  }
+  await setClock(clockIso);
+  const token = await login(email, password);
+  const created = await frozenCreate(token, {});
+  assert.equal(created.status, 201);
+  const id = (await created.json() as { id: string }).id;
+  const base = `${baseUrl}/api/readings/sessions/${id}`;
+  assert.equal((await fetch(`${base}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 1, ...frozenSnapshot(character) }),
+  })).status, 200);
+  assert.equal((await fetch(`${base}/finalize`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}' })).status, 200);
+  assert.equal((await fetch(`${base}/sync-complete`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}' })).status, 200);
+  sessions.get(id)!.uploaded_at = new Date(uploadedIso);
+  return { sessionId: id, base, token };
+}
+
+test('bulk revert applies the #30 replacement per finalized upload since the chosen time and undoes per session (#31)', async () => {
+  const before = await finalizedSessionFor('recorder@example.test', 'recorder-password', '2026-12-10T09:05:00.000Z', 'A', '2026-12-10T10:00:00.000Z');
+  const afterOne = await finalizedSessionFor('recorder@example.test', 'recorder-password', '2026-12-11T09:05:00.000Z', 'B', '2026-12-11T10:00:00.000Z');
+  const afterTwo = await finalizedSessionFor('recorder@example.test', 'recorder-password', '2026-12-11T11:05:00.000Z', 'C', '2026-12-11T12:00:00.000Z');
+  const otherAccount = await finalizedSessionFor('recorder2@example.test', 'recorder2-password', '2026-12-11T10:05:00.000Z', 'Z', '2026-12-11T11:00:00.000Z');
+
+  // A draft of the same account, uploaded after `since`, is never a candidate.
+  await setClock('2026-12-12T09:05:00.000Z');
+  const recorderToken = await login('recorder@example.test', 'recorder-password');
+  const draftCreated = await frozenCreate(recorderToken, {});
+  assert.equal(draftCreated.status, 201);
+  const draftId = (await draftCreated.json() as { id: string }).id;
+  const draftBase = `${baseUrl}/api/readings/sessions/${draftId}`;
+  assert.equal((await fetch(`${draftBase}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${recorderToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 1, ...frozenSnapshot('G') }),
+  })).status, 200);
+  sessions.get(draftId)!.uploaded_at = new Date('2026-12-12T10:00:00.000Z');
+
+  const manager = await login('manager@example.test', 'manager-password');
+  const since = '2026-12-11T00:00:00.000Z';
+  const candidatesUrl = `${baseUrl}/api/readings/sessions/bulk-revert?accountUid=${encodeURIComponent('recorder@example.test')}&since=${encodeURIComponent(since)}`;
+  assert.equal((await fetch(candidatesUrl, { headers: { Authorization: `Bearer ${recorderToken}` } })).status, 403);
+  const invalidCandidates = await fetch(`${baseUrl}/api/readings/sessions/bulk-revert?accountUid=recorder@example.test`, { headers: { Authorization: `Bearer ${manager}` } });
+  assert.equal(invalidCandidates.status, 400);
+  assert.equal((await invalidCandidates.json() as { code: string }).code, 'invalid-bulk-revert');
+  const candidates = await fetch(candidatesUrl, { headers: { Authorization: `Bearer ${manager}` } });
+  assert.equal(candidates.status, 200);
+  const candidatesBody = await candidates.json() as { sessions: Array<{ sessionId: string; snapshotVersion: number }> };
+  assert.deepEqual(candidatesBody.sessions.map(entry => entry.sessionId), [afterOne.sessionId, afterTwo.sessionId]);
+  assert.deepEqual(candidatesBody.sessions.map(entry => entry.snapshotVersion), [1, 1]);
+
+  const replacement = (sessionId: string, character: string) => ({
+    sessionId, snapshotVersion: 2, envelope: envelopeV2(character), scope: { kind: 'session' },
+  });
+  const bulkUrl = `${baseUrl}/api/readings/sessions/bulk-revert`;
+  const postBulk = (body: Record<string, unknown>, token: string) => fetch(bulkUrl, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  assert.equal((await postBulk({ accountUid: 'recorder@example.test', since, replacements: [replacement(afterOne.sessionId, 'D')] }, recorderToken)).status, 403);
+  const invalidBulk = await postBulk({ accountUid: 'recorder@example.test', since: 'not-a-date', replacements: [replacement(afterOne.sessionId, 'D')] }, manager);
+  assert.equal(invalidBulk.status, 400);
+  assert.equal((await invalidBulk.json() as { code: string }).code, 'invalid-bulk-revert');
+  const duplicateBulk = await postBulk({
+    accountUid: 'recorder@example.test', since,
+    replacements: [replacement(afterOne.sessionId, 'D'), replacement(afterOne.sessionId, 'D')],
+  }, manager);
+  assert.equal(duplicateBulk.status, 400);
+  const oversizedBulk = await postBulk({
+    accountUid: 'recorder@example.test', since,
+    replacements: Array.from({ length: 101 }, () => ({})),
+  }, manager);
+  assert.equal(oversizedBulk.status, 400);
+  assert.equal((await oversizedBulk.json() as { code: string }).code, 'invalid-bulk-revert');
+
+  const securityBefore = securityInsertCount;
+  const bulk = await postBulk({
+    accountUid: 'recorder@example.test',
+    since,
+    replacements: [
+      replacement(afterOne.sessionId, 'D'),
+      replacement(before.sessionId, 'F'),
+      replacement(afterTwo.sessionId, 'E'),
+      replacement(draftId, 'H'),
+      replacement(otherAccount.sessionId, 'I'),
+      replacement('123e4567-e89b-42d3-a456-426614174777', 'J'),
+    ],
+  }, manager);
+  assert.equal(bulk.status, 200);
+  const bulkBody = await bulk.json() as {
+    ack: string; revertedCount: number; rejectedCount: number;
+    results: Array<{ sessionId: string; outcome: string; code?: string; snapshotVersion?: number; revertId?: string }>;
+  };
+  assert.equal(bulkBody.ack, 'bulk-revert');
+  assert.equal(bulkBody.revertedCount, 2);
+  assert.equal(bulkBody.rejectedCount, 4);
+  const byId = new Map(bulkBody.results.map(result => [result.sessionId, result]));
+  assert.equal(byId.get(afterOne.sessionId)!.outcome, 'reverted');
+  assert.equal(byId.get(afterOne.sessionId)!.snapshotVersion, 2);
+  assert.equal(byId.get(afterTwo.sessionId)!.outcome, 'reverted');
+  assert.equal(byId.get(before.sessionId)!.code, 'session-before-since');
+  assert.equal(byId.get(draftId)!.code, 'session-not-finalized');
+  assert.equal(byId.get(otherAccount.sessionId)!.code, 'account-mismatch');
+  assert.equal(byId.get('123e4567-e89b-42d3-a456-426614174777')!.code, 'not-found');
+  assert.equal(securityInsertCount, securityBefore);
+
+  // Live blobs swapped per session under bumped versions; others untouched.
+  assert.equal(sessions.get(afterOne.sessionId)!.ciphertext, 'D'.repeat(87_403));
+  assert.equal(sessions.get(afterOne.sessionId)!.snapshot_version, 2);
+  assert.equal(sessions.get(afterOne.sessionId)!.envelope_version, 2);
+  assert.equal(sessions.get(afterTwo.sessionId)!.ciphertext, 'E'.repeat(87_403));
+  assert.equal(sessions.get(before.sessionId)!.ciphertext, 'A'.repeat(87_403));
+  assert.equal(sessions.get(draftId)!.ciphertext, 'G'.repeat(87_403));
+  assert.equal(sessions.get(otherAccount.sessionId)!.ciphertext, 'Z'.repeat(87_403));
+  // Prior ciphertexts kept only for undo, audited as reverted/rejected session scope.
+  assert.equal(reverts.find(row => row.session_id === afterOne.sessionId && row.outcome === 'reverted')!.prior_ciphertext, 'B'.repeat(87_403));
+  assert.equal(reverts.find(row => row.session_id === afterTwo.sessionId && row.outcome === 'reverted')!.prior_ciphertext, 'C'.repeat(87_403));
+  const auditOne = await listReverts(afterOne.base, manager);
+  assert.deepEqual(auditOne.reverts.map(entry => [entry.outcome, entry.scope]), [['reverted', { kind: 'session' }]]);
+  const auditBefore = await listReverts(before.base, manager);
+  assert.deepEqual(auditBefore.reverts.map(entry => entry.outcome), ['rejected']);
+
+  // Stale recorder uploads cannot resurrect a bulk-reverted session.
+  const freshRecorder = await login('recorder@example.test', 'recorder-password');
+  const stale = await fetch(`${afterOne.base}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${freshRecorder}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 1, ...frozenSnapshot('B') }),
+  });
+  assert.equal(stale.status, 409);
+
+  // Undo is per session: undoing one leaves the other bulk revert live.
+  const undone = await fetch(`${afterOne.base}/revert-undo`, {
+    method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(undone.status, 200);
+  assert.equal((await undone.json() as { snapshotVersion: number }).snapshotVersion, 3);
+  assert.equal(sessions.get(afterOne.sessionId)!.ciphertext, 'B'.repeat(87_403));
+  assert.equal(sessions.get(afterTwo.sessionId)!.ciphertext, 'E'.repeat(87_403));
+  assert.equal(sessions.get(afterTwo.sessionId)!.snapshot_version, 2);
+  const secondUndo = await fetch(`${afterOne.base}/revert-undo`, {
+    method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(secondUndo.status, 409);
+});
+
+test('disabling an account ends its sessions and rejects pending uploads, but its stored uploads remain manager-revertable (#31)', async () => {
+  const otherAccount = await finalizedSessionFor('recorder2@example.test', 'recorder2-password', '2026-12-12T11:05:00.000Z', 'K', '2026-12-12T12:00:00.000Z');
+  const manager = await login('manager@example.test', 'manager-password');
+  const recorderToken = otherAccount.token;
+  assert.ok(recorderToken);
+  const me = await fetch(`${baseUrl}/api/auth/me`, { headers: { Authorization: `Bearer ${recorderToken}` } });
+  assert.equal(me.status, 200);
+
+  const disabled = await fetch(`${baseUrl}/api/recorders/recorder2@example.test/disable`, {
+    method: 'POST', headers: { Authorization: `Bearer ${manager}` },
+  });
+  assert.equal(disabled.status, 204);
+
+  // The active recorder device session ended with the account.
+  assert.equal((await fetch(`${baseUrl}/api/auth/me`, { headers: { Authorization: `Bearer ${recorderToken}` } })).status, 401);
+  const pending = await fetch(`${otherAccount.base}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${recorderToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 2, ...frozenSnapshot('L') }),
+  });
+  assert.equal(pending.status, 401);
+  assert.equal(sessions.get(otherAccount.sessionId)!.ciphertext, 'K'.repeat(87_403));
+  const oldPassword = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'recorder2@example.test', password: 'recorder2-password' }),
+  });
+  assert.equal(oldPassword.status, 401);
+
+  // The manager can still bulk-revert the disabled account's stored uploads.
+  const candidates = await fetch(`${baseUrl}/api/readings/sessions/bulk-revert?accountUid=recorder2%40example.test&since=2026-12-12T00%3A00%3A00.000Z`, {
+    headers: { Authorization: `Bearer ${manager}` },
+  });
+  assert.equal(candidates.status, 200);
+  const candidateIds = (await candidates.json() as { sessions: Array<{ sessionId: string }> }).sessions.map(entry => entry.sessionId);
+  assert.ok(candidateIds.includes(otherAccount.sessionId));
 });

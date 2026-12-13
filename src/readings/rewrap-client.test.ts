@@ -3,7 +3,9 @@ import { test } from 'node:test';
 import { decryptSession, encryptSession, getManagerKeyId, type EncryptedSession } from './session-crypto.js';
 import {
   applyRevertScope,
+  fetchBulkRevertCandidates,
   fetchRevertAudit,
+  runBulkRevert,
   runRevertUndo,
   runSessionRevert,
   runRewrapOperation,
@@ -390,4 +392,167 @@ test('browser revert re-encrypts for all managers and undo replays the prior pay
   assert.deepEqual(audit.reverts.map(entry => entry.outcome), ['reverted', 'undone']);
   assert.deepEqual(audit.reverts[0].scope, { kind: 'cell', row: 3, field: 'temp' });
   await assert.rejects(() => runRevertUndo(api, { sessionId }), /no revert to undo/);
+});
+
+/** In-memory stand-in for the server bulk-revert endpoints (#31), mirroring #30 per-session rules. */
+class FakeBulkRevertApi implements RewrapApi {
+  sessions = new Map<string, {
+    envelope: EncryptedSession; version: number; accountUid: string;
+    uploadedAt: string; recordingStatus: string; priors: EncryptedSession[];
+  }>();
+  bulkPosts = 0;
+
+  constructor(rows: Array<{ id: string; envelope: EncryptedSession; version: number; accountUid: string; uploadedAt: string; recordingStatus: string }>) {
+    for (const row of rows) this.sessions.set(row.id, { ...row, priors: [] });
+  }
+
+  async request<T>(path: string, init?: RequestInit): Promise<T> {
+    const method = init?.method ?? 'GET';
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+    if (method === 'GET' && path.startsWith('/api/sessions/bulk-revert?')) {
+      const query = new URLSearchParams(path.split('?')[1]);
+      const accountUid = query.get('accountUid')!;
+      const since = query.get('since')!;
+      const sessions = [...this.sessions.entries()]
+        .filter(([, row]) => row.accountUid === accountUid && row.recordingStatus === 'finalized' && row.uploadedAt >= since)
+        .sort((a, b) => a[1].uploadedAt.localeCompare(b[1].uploadedAt))
+        .map(([id, row]) => ({
+          sessionId: id, id, accountUid: row.accountUid, hourSlot: '2026-12-11T09:00:00.000Z',
+          recordingStatus: row.recordingStatus, snapshotVersion: row.version,
+          finalizedAt: row.uploadedAt, uploadedAt: row.uploadedAt, updatedAt: row.uploadedAt,
+        }));
+      return { accountUid, since, sessions } as T;
+    }
+    if (method === 'POST' && path === '/api/sessions/bulk-revert') {
+      this.bulkPosts++;
+      const accountUid = body!.accountUid as string;
+      const since = body!.since as string;
+      const results = (body!.replacements as Array<Record<string, unknown>>).map(item => {
+        const sessionId = item.sessionId as string;
+        const row = this.sessions.get(sessionId);
+        const scope = item.scope as RevertScope;
+        if (!row) return { sessionId, outcome: 'rejected', code: 'not-found', scope };
+        if (row.accountUid !== accountUid) return { sessionId, outcome: 'rejected', code: 'account-mismatch', scope };
+        if (row.uploadedAt < since) return { sessionId, outcome: 'rejected', code: 'session-before-since', scope };
+        if (row.recordingStatus !== 'finalized') return { sessionId, outcome: 'rejected', code: 'session-not-finalized', scope };
+        const snapshotVersion = item.snapshotVersion as number;
+        if (snapshotVersion <= row.version) {
+          return { sessionId, outcome: 'rejected', code: 'snapshot-version-conflict', scope, currentVersion: row.version };
+        }
+        row.priors.push(row.envelope);
+        row.envelope = item.envelope as EncryptedSession;
+        row.version = snapshotVersion;
+        return { sessionId, outcome: 'reverted', scope, snapshotVersion, revertId: `revert-${sessionId}` };
+      });
+      return {
+        ack: 'bulk-revert', accountUid, since, results,
+        revertedCount: results.filter(result => result.outcome === 'reverted').length,
+        rejectedCount: results.filter(result => result.outcome === 'rejected').length,
+      } as T;
+    }
+    const undoMatch = path.match(/^\/api\/sessions\/([^/]+)\/revert-undo$/);
+    if (method === 'POST' && undoMatch) {
+      const row = this.sessions.get(undoMatch[1])!;
+      const prior = row.priors.pop();
+      if (!prior) throw new Error('There is no revert to undo for this session');
+      row.envelope = prior;
+      row.version += 1;
+      return {
+        ack: 'revert-undo', snapshotVersion: row.version, recordingStatus: 'finalized',
+        syncStatus: 'pending', finalizedAt: row.uploadedAt, finalizationReason: 'finish',
+        managerReplacement: true, scope: { kind: 'session' }, outcome: 'undone', revertId: `undo-${undoMatch[1]}`,
+      } as T;
+    }
+    throw new Error(`Unexpected fake request: ${method} ${path}`);
+  }
+}
+
+test('browser bulk revert deletes the account cells per session since the chosen time and undo is per session (#31)', async () => {
+  const owner = await makeManager('manager-owner');
+  const second = await makeManager('manager-second');
+  const account = 'recorder@example.test';
+  const since = '2026-12-11T00:00:00.000Z';
+  const original = fullPayload();
+  const targets = [{ managerIdentityId: owner.managerIdentityId, publicKeyPem: owner.publicKeyPem }];
+  const ids = {
+    before: '11111111-2222-4333-8444-555555555501',
+    afterOne: '11111111-2222-4333-8444-555555555502',
+    afterTwo: '11111111-2222-4333-8444-555555555503',
+    missing: '11111111-2222-4333-8444-555555555504',
+    other: '11111111-2222-4333-8444-555555555505',
+  };
+  const envelopes = new Map<string, EncryptedSession>();
+  for (const id of Object.values(ids)) envelopes.set(id, await encryptSession(original, targets));
+  const api = new FakeBulkRevertApi([
+    { id: ids.before, envelope: envelopes.get(ids.before)!, version: 3, accountUid: account, uploadedAt: '2026-12-10T10:00:00.000Z', recordingStatus: 'finalized' },
+    { id: ids.afterOne, envelope: envelopes.get(ids.afterOne)!, version: 1, accountUid: account, uploadedAt: '2026-12-11T10:00:00.000Z', recordingStatus: 'finalized' },
+    { id: ids.afterTwo, envelope: envelopes.get(ids.afterTwo)!, version: 5, accountUid: account, uploadedAt: '2026-12-11T12:00:00.000Z', recordingStatus: 'finalized' },
+    { id: ids.missing, envelope: envelopes.get(ids.missing)!, version: 1, accountUid: account, uploadedAt: '2026-12-11T13:00:00.000Z', recordingStatus: 'finalized' },
+    { id: ids.other, envelope: envelopes.get(ids.other)!, version: 1, accountUid: 'recorder2@example.test', uploadedAt: '2026-12-11T11:00:00.000Z', recordingStatus: 'finalized' },
+  ]);
+
+  const candidates = await fetchBulkRevertCandidates(api, { accountUid: account, since });
+  assert.deepEqual(candidates.sessions.map(entry => entry.sessionId), [ids.afterOne, ids.afterTwo, ids.missing]);
+
+  const ack = await runBulkRevert(api, {
+    accountUid: account,
+    since,
+    // The missing candidate deliberately has no local envelope.
+    sessions: [ids.afterOne, ids.afterTwo, ids.before, ids.other].map(id => ({
+      id, snapshotVersion: api.sessions.get(id)!.version, envelope: api.sessions.get(id)!.envelope,
+    })),
+    privateKeyPem: owner.privateKeyPem,
+    ownManagerIdentityId: owner.managerIdentityId,
+    targetManagers: [
+      { managerIdentityId: owner.managerIdentityId, publicKeyPem: owner.publicKeyPem },
+      { managerIdentityId: second.managerIdentityId, publicKeyPem: second.publicKeyPem },
+    ],
+  });
+  assert.equal(ack.ack, 'bulk-revert');
+  assert.equal(ack.revertedCount, 2);
+  assert.equal(ack.rejectedCount, 1);
+  assert.equal(ack.results.find(result => result.sessionId === ids.missing)!.code, 'missing-envelope');
+  assert.equal(api.bulkPosts, 1);
+
+  // Each reverted live blob has every cell deleted and decrypts for both managers.
+  for (const [id, version] of [[ids.afterOne, 2], [ids.afterTwo, 6]] as const) {
+    const row = api.sessions.get(id)!;
+    assert.equal(row.version, version);
+    const payload = await decryptSession(row.envelope, second.privateKeyPem, {
+      managerIdentityId: second.managerIdentityId,
+    }) as SessionPayload;
+    assert.ok(payload.rows.every(rowItem => rowItem.temp.state === 'not-recorded' && rowItem.temp.history.length === 0 &&
+      rowItem.product.state === 'not-recorded' && rowItem.product.history.length === 0));
+  }
+  // Before-since and other-account sessions are untouched.
+  assert.equal(api.sessions.get(ids.before)!.envelope, envelopes.get(ids.before));
+  assert.equal(api.sessions.get(ids.other)!.envelope, envelopes.get(ids.other));
+
+  // Undo restores one session only; the other bulk revert stays live.
+  const undoAck = await runRevertUndo(api, { sessionId: ids.afterOne }) as RevertUndoAck;
+  assert.equal(undoAck.snapshotVersion, 3);
+  assert.deepEqual(await decryptSession(api.sessions.get(ids.afterOne)!.envelope, owner.privateKeyPem, {
+    managerIdentityId: owner.managerIdentityId,
+  }), original);
+  const stillReverted = await decryptSession(api.sessions.get(ids.afterTwo)!.envelope, owner.privateKeyPem, {
+    managerIdentityId: owner.managerIdentityId,
+  }) as SessionPayload;
+  assert.ok(stillReverted.rows.every(rowItem => rowItem.temp.state === 'not-recorded'));
+
+  // No candidates in window: no bulk upload is made.
+  const empty = await runBulkRevert(api, {
+    accountUid: account,
+    since: '2027-01-01T00:00:00.000Z',
+    sessions: [],
+    privateKeyPem: owner.privateKeyPem,
+    ownManagerIdentityId: owner.managerIdentityId,
+    targetManagers: targets,
+  });
+  assert.equal(empty.revertedCount, 0);
+  assert.deepEqual(empty.results, []);
+  assert.equal(api.bulkPosts, 1);
+  await assert.rejects(() => runBulkRevert(api, {
+    accountUid: account, since: 'not-a-date', sessions: [],
+    privateKeyPem: owner.privateKeyPem, ownManagerIdentityId: owner.managerIdentityId, targetManagers: targets,
+  }), /valid since/);
 });

@@ -36,6 +36,9 @@ function App() {
   const [managerEnrollStep, setManagerEnrollStep] = React.useState<'email' | 'sms' | null>(null);
   const [managerEnrollStatus, setManagerEnrollStatus] = React.useState('');
   const [managerEnrollBusy, setManagerEnrollBusy] = React.useState(false);
+  const [disableAccountId, setDisableAccountId] = React.useState('');
+  const [disableStatus, setDisableStatus] = React.useState('');
+  const [disableBusy, setDisableBusy] = React.useState(false);
 
   React.useEffect(() => {
     const stopObserving = observeUser((signedInUser) => {
@@ -165,6 +168,31 @@ function App() {
         : message);
     } finally {
       setRecorderBusy(false);
+    }
+  }
+
+  async function submitDisableRecorder(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setDisableStatus('');
+    setDisableBusy(true);
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Your sign-in has expired');
+      const accountId = disableAccountId.trim();
+      const response = await fetch(`/api/recorders/${encodeURIComponent(accountId)}/disable`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) {
+        const result = await response.json().catch(() => ({})) as { error?: string };
+        throw new Error(result.error ?? 'Could not disable recorder account');
+      }
+      setDisableStatus(`Recorder account ${accountId} disabled: its sessions ended and its password and phone were reset. Its stored uploads can still be bulk-reverted from Admin sessions.`);
+      setDisableAccountId('');
+    } catch (error) {
+      setDisableStatus(error instanceof Error ? error.message : 'Could not disable recorder account');
+    } finally {
+      setDisableBusy(false);
     }
   }
 
@@ -368,6 +396,17 @@ function App() {
                     {recorderMode === 'create' ? 'Already created this recorder? Resume setup' : 'Create a new recorder instead'}
                   </button>
                 )}
+              </form>
+              <form aria-label="Disable recorder account" onSubmit={(event) => void submitDisableRecorder(event)}>
+                <h3>Disable and reset recorder account</h3>
+                <label>
+                  Recorder account ID or email
+                  <input autoComplete="off" value={disableAccountId} onChange={(event) => setDisableAccountId(event.target.value)} required />
+                </label>
+                {disableStatus && <p role="status">{disableStatus}</p>}
+                <button type="submit" disabled={disableBusy}>
+                  {disableBusy ? 'Disabling…' : 'Disable account, end its sessions, and reset password and phone'}
+                </button>
               </form>
               <section className="empty-state" aria-label="Temperature log">
                 <h3>No readings yet</h3>

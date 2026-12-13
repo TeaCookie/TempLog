@@ -309,6 +309,147 @@ export async function runRevertUndo(
   });
 }
 
+/**
+ * Bulk revert (issue #31, spec Section 8.5): revert every finalized upload
+ * of one account since a chosen time, reusing the #30 per-session mechanism.
+ * The server lists the candidates (finalized, uploaded at or after `since`,
+ * where `since` compares against the server upload time) and applies each
+ * replacement under a bumped snapshot version with the prior ciphertext
+ * kept only for undo until session expiry. This browser driver decrypts
+ * each candidate envelope it was given, deletes the account's cells by
+ * applying the whole-session scope, re-encrypts for all target managers,
+ * and uploads all replacements in one bulk request; the server still
+ * checks account, since, finalized state, and version per session inside
+ * each per-session transaction, so a stale or out-of-window candidate is
+ * rejected per session without affecting the others. Undo remains the
+ * per-session POST /:id/revert-undo (`runRevertUndo`) until expiry.
+ */
+
+export type BulkRevertCandidate = {
+  sessionId: string;
+  id?: string;
+  accountUid: string;
+  hourSlot: string | null;
+  recordingStatus: string;
+  snapshotVersion: number;
+  finalizedAt: string | null;
+  uploadedAt: string | null;
+  updatedAt: string | null;
+};
+
+export type BulkRevertSessionRecord = {
+  id: string;
+  accountId?: string;
+  snapshotVersion: number;
+  envelope: EncryptedSession;
+  uploadedAt?: string | null;
+  recordingStatus?: string;
+};
+
+export type BulkRevertResult = {
+  sessionId: string;
+  outcome: 'reverted' | 'rejected';
+  code?: string;
+  snapshotVersion?: number;
+  revertId?: string;
+  scope?: RevertScope;
+  currentVersion?: number;
+};
+
+export type BulkRevertAck = {
+  ack: 'bulk-revert';
+  accountUid: string;
+  since: string;
+  results: BulkRevertResult[];
+  revertedCount: number;
+  rejectedCount: number;
+};
+
+/** List the finalized uploads of one account at or after `since` (ISO time or Date). */
+export async function fetchBulkRevertCandidates(
+  api: RewrapApi,
+  options: { accountUid: string; since: string | Date },
+): Promise<{ accountUid: string; since: string; sessions: BulkRevertCandidate[] }> {
+  const since = options.since instanceof Date ? options.since.toISOString() : options.since;
+  return api.request(
+    `/api/sessions/bulk-revert?accountUid=${encodeURIComponent(options.accountUid)}&since=${encodeURIComponent(since)}`,
+  );
+}
+
+/**
+ * Run a bulk revert from the acting manager's browser. Candidates come from
+ * the server list above; each candidate's envelope must be present in
+ * `sessions` (the decrypted-session records the manager already loaded).
+ * A candidate without a local envelope is reported as rejected with code
+ * `missing-envelope` and is not uploaded. When the server lists no
+ * candidates, no upload is made and an empty bulk ack is returned.
+ */
+export async function runBulkRevert(
+  api: RewrapApi,
+  options: {
+    accountUid: string;
+    since: string | Date;
+    sessions: BulkRevertSessionRecord[];
+    privateKeyPem: string;
+    ownManagerIdentityId: string;
+    targetManagers: SessionKeyRecipient[];
+  },
+): Promise<BulkRevertAck> {
+  const since = options.since instanceof Date ? options.since.toISOString() : options.since;
+  if (!options.accountUid) throw new Error('An account is required to bulk-revert its uploads.');
+  if (Number.isNaN(Date.parse(since))) throw new Error('A valid since time is required to bulk-revert uploads.');
+  const candidates = await fetchBulkRevertCandidates(api, { accountUid: options.accountUid, since });
+  const byId = new Map(options.sessions.map(record => [record.id, record]));
+  const replacements: Array<Record<string, unknown>> = [];
+  const localResults: BulkRevertResult[] = [];
+  for (const candidate of candidates.sessions ?? []) {
+    const record = byId.get(candidate.sessionId);
+    if (!record) {
+      localResults.push({ sessionId: candidate.sessionId, outcome: 'rejected', code: 'missing-envelope', scope: { kind: 'session' } });
+      continue;
+    }
+    const payload = await decryptSession(record.envelope, options.privateKeyPem, {
+      managerIdentityId: options.ownManagerIdentityId,
+    }) as SessionPayload;
+    const reverted = applyRevertScope(payload, { kind: 'session' });
+    const envelope = await encryptSession(reverted, options.targetManagers);
+    replacements.push({
+      sessionId: candidate.sessionId,
+      snapshotVersion: candidate.snapshotVersion + 1,
+      envelope,
+      scope: { kind: 'session' },
+    });
+  }
+  if (!replacements.length) {
+    return {
+      ack: 'bulk-revert', accountUid: options.accountUid, since,
+      results: localResults, revertedCount: 0, rejectedCount: localResults.length,
+    };
+  }
+  // The server accepts at most 100 replacements per request and each
+  // envelope is ~90 KB, so upload in batches of 10 and aggregate the
+  // per-session results; application stays per-session either way.
+  const batchSize = 10;
+  const serverResults: BulkRevertResult[] = [];
+  for (let index = 0; index < replacements.length; index += batchSize) {
+    const ack = await api.request<BulkRevertAck>('/api/sessions/bulk-revert', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountUid: options.accountUid, since, replacements: replacements.slice(index, index + batchSize) }),
+    });
+    serverResults.push(...(ack.results ?? []));
+  }
+  const results = [...localResults, ...serverResults];
+  return {
+    ack: 'bulk-revert',
+    accountUid: options.accountUid,
+    since,
+    results,
+    revertedCount: results.filter(result => result.outcome === 'reverted').length,
+    rejectedCount: results.filter(result => result.outcome === 'rejected').length,
+  };
+}
+
 /** Load the revert audit history retained with a session (no ciphertext material is returned). */
 export async function fetchRevertAudit(
   api: RewrapApi,

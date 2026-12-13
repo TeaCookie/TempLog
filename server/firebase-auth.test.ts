@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createFirebaseAuthService, type FirebaseAdminAuth } from './auth.js';
+import { createFakeAuthService, createFirebaseAuthService, type FirebaseAdminAuth } from './auth.js';
 
 test('Firebase recorder creation provisions an email/password account without a custom token', async () => {
   const calls: string[] = [];
@@ -24,6 +24,43 @@ test('Firebase recorder creation propagates account-creation errors', async () =
   } as unknown as FirebaseAdminAuth;
   const auth = createFirebaseAuthService({ adminAuth });
   await assert.rejects(auth.createRecorder!('recorder@example.test', 'password', '+14155550123'), /Firebase account creation failed/);
+});
+
+test('Firebase disable resets the password and phone and revokes refresh tokens (#31)', async () => {
+  const calls: Array<{ uid: string; update?: Record<string, unknown> }> = [];
+  let revokedUid: string | undefined;
+  const adminAuth = {
+    async createUser() { throw new Error('Not used'); },
+    async deleteUser() { throw new Error('Not used'); },
+    async updateUser(uid: string, update: Record<string, unknown>) { calls.push({ uid, update }); return {}; },
+    async revokeRefreshTokens(uid: string) { revokedUid = uid; },
+    async verifyIdToken() { throw new Error('Not used'); },
+  } as unknown as FirebaseAdminAuth;
+  const auth = createFirebaseAuthService({ adminAuth });
+  await auth.disableRecorder!('recorder-uid');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].uid, 'recorder-uid');
+  assert.equal(calls[0].update!.disabled, true);
+  assert.equal(typeof calls[0].update!.password, 'string');
+  assert.ok((calls[0].update!.password as string).length >= 32);
+  assert.equal(calls[0].update!.phoneNumber, null);
+  assert.equal(revokedUid, 'recorder-uid');
+});
+
+test('fake disable ends every session and clears the phone credential (#31)', async () => {
+  const local = createFakeAuthService({ accounts: [
+    { email: 'manager@example.test', password: 'manager-password', role: 'manager' },
+    { email: 'recorder@example.test', password: 'recorder-password', phoneNumber: '+14155550123', role: 'recorder' },
+  ] });
+  const manager = await local.signIn!('manager@example.test', 'manager-password');
+  const recorder = await local.signIn!('recorder@example.test', 'recorder-password');
+  assert.ok(await local.verify(recorder.token));
+  await local.disableRecorder!('recorder@example.test');
+  // The recorder session ended; the manager session is untouched.
+  assert.equal(await local.verify(recorder.token), null);
+  assert.ok(await local.verify(manager.token));
+  // The old password was reset, so it can no longer sign in either.
+  await assert.rejects(() => local.signIn!('recorder@example.test', 'recorder-password'));
 });
 
 test('Firebase verification rejects first-factor-only tokens and accepts an enrolled daily SMS factor', async () => {
