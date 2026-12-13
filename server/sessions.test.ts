@@ -784,6 +784,79 @@ test('v2 envelopes upload with one wrap per manager and manager fetch can filter
   assert.deepEqual(filteredV2.envelope.wraps?.map(wrap => wrap.managerIdentityId), ['manager-b']);
 });
 
+test('deadline is slot start plus two hours regardless of creation minute or client-supplied values (#22)', async () => {
+  await setClock('2026-12-09T15:45:00.000Z');
+  const token = await login('recorder@example.test', 'recorder-password');
+  // A client-supplied deadline must be ignored: the server derives the
+  // deadline only from the authoritative UTC hour slot it assigns.
+  const created = await frozenCreate(token, { deadline: '2026-12-09T23:00:00.000Z' });
+  assert.equal(created.status, 201);
+  const createdBody = await created.json() as { id: string; hourSlotUtc: string; deadline: string; session: Record<string, unknown> };
+  assert.equal(createdBody.hourSlotUtc, '2026-12-09T15:00:00.000Z');
+  assert.equal(createdBody.deadline, '2026-12-09T17:00:00.000Z');
+  assert.equal(createdBody.session.deadline, '2026-12-09T17:00:00.000Z');
+  const sessionId = createdBody.id;
+
+  // A device-chosen future slot cannot move the deadline: only the
+  // server's current or previous hour is accepted at creation.
+  const future = await frozenCreate(token, { hourSlotUtc: '2026-12-09T18:00:00.000Z' });
+  assert.equal(future.status, 400);
+  assert.equal((await future.json() as { code: string }).code, 'invalid-hour-slot');
+
+  // The sweep finalizes exactly at the deadline, not a millisecond before,
+  // with no recorder action and no intervening session request.
+  process.env.CRON_SECRET = 'test-cron-secret';
+  try {
+    const sweep = (method: string) => fetch(`${baseUrl}/api/readings/sessions/sweep`, {
+      method, headers: { Authorization: 'Bearer test-cron-secret' },
+    });
+    await setClock('2026-12-09T16:59:59.999Z');
+    assert.equal((await sweep('GET')).status, 200);
+    assert.equal(sessions.get(sessionId)!.recording_status, 'draft');
+
+    await setClock('2026-12-09T17:00:00.000Z');
+    const swept = await sweep('GET');
+    assert.equal(swept.status, 200);
+    assert.equal((await swept.json() as { ack: string }).ack, 'sweep');
+    const row = sessions.get(sessionId)!;
+    assert.equal(row.recording_status, 'finalized');
+    assert.equal(row.finalization_reason, 'deadline');
+    assert.equal(row.sync_status, 'pending');
+    assert.equal(row.finalized_at?.toISOString(), '2026-12-09T17:00:00.000Z');
+
+    // Re-running the sweep is harmless and finalizes nothing new.
+    const again = await sweep('POST');
+    assert.equal(again.status, 200);
+    assert.equal((await again.json() as { finalizedCount: number }).finalizedCount, 0);
+  } finally {
+    delete process.env.CRON_SECRET;
+  }
+
+  // Finalized is not sync-complete: delayed in-window sync still lands,
+  // and only the sync-complete confirmation completes the lifecycle.
+  const delayed = await fetch(`${baseUrl}/api/readings/sessions/${sessionId}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 1, ...frozenSnapshot('Z') }),
+  });
+  assert.equal(delayed.status, 200);
+  const delayedBody = await delayed.json() as Record<string, unknown>;
+  assert.equal(delayedBody.ack, 'draft');
+  assert.equal(delayedBody.recordingStatus, 'finalized');
+  assert.equal(delayedBody.finalizationReason, 'deadline');
+  assert.equal(delayedBody.syncStatus, 'pending');
+  assert.equal(delayedBody.finalizationAck, true);
+  assert.equal(delayedBody.syncCompleteAck, false);
+
+  const stateResponse = await fetch(`${baseUrl}/api/readings/sessions/${sessionId}/state`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(stateResponse.status, 200);
+  const stateBody = await stateResponse.json() as Record<string, unknown>;
+  assert.equal(stateBody.recordingStatus, 'finalized');
+  assert.equal(stateBody.syncStatus, 'pending');
+  assert.equal(stateBody.deadline, '2026-12-09T17:00:00.000Z');
+});
+
 type RevertListEntry = {
   id: string; managerUid: string; managerEmail: string | null; scope: unknown;
   outcome: string; priorSnapshotVersion: number | null; newSnapshotVersion: number | null;

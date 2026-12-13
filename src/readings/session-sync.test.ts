@@ -2,13 +2,18 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   conflictMessage,
+  deadlineFromHourSlot,
   draftAckAccepted,
+  entryAllowed,
   finalizeAckAccepted,
   httpSyncError,
+  isEntryClosedAtDeadline,
   isRevokedStatus,
   isSyncConflictCode,
   mayDeleteLocalAfterFinalize,
+  reconnectFinalizationAction,
   REVOKED_SIGN_IN_MESSAGE,
+  serverFinalized,
   serverSessionOf,
   syncCompleteAckAccepted,
 } from './session-sync.js';
@@ -98,6 +103,70 @@ test('only the sync-complete confirmation together with finalize permits deletio
   assert.equal(mayDeleteLocalAfterFinalize(complete), true);
   // Sync-complete shape without the finalize confirmation still keeps data.
   assert.equal(mayDeleteLocalAfterFinalize({ ack: 'sync-complete', syncCompleteAck: true }), false);
+});
+
+test('deadline is hour-slot start plus two hours in UTC (#22)', () => {
+  // Spec example: a 3pm slot closes at 5pm, even when started at 3:45pm.
+  assert.equal(deadlineFromHourSlot('2026-12-07T15:00:00.000Z'), '2026-12-07T17:00:00.000Z');
+  assert.equal(deadlineFromHourSlot('2026-12-07T00:00:00.000Z'), '2026-12-07T02:00:00.000Z');
+  // Day rollover stays exact UTC arithmetic, not local or creation time.
+  assert.equal(deadlineFromHourSlot('2026-12-07T23:00:00.000Z'), '2026-12-08T01:00:00.000Z');
+  assert.equal(deadlineFromHourSlot('not-a-date'), null);
+  assert.equal(deadlineFromHourSlot(''), null);
+});
+
+test('entry closes exactly at the deadline and stays closed after it (#22)', () => {
+  const deadline = '2026-12-07T14:00:00.000Z';
+  const deadlineMs = Date.parse(deadline);
+  assert.equal(isEntryClosedAtDeadline(deadline, deadlineMs - 1), false);
+  assert.equal(isEntryClosedAtDeadline(deadline, deadlineMs), true);
+  assert.equal(isEntryClosedAtDeadline(deadline, deadlineMs + 1), true);
+  assert.equal(isEntryClosedAtDeadline(deadline, deadlineMs + 86_400_000), true);
+  assert.equal(isEntryClosedAtDeadline(undefined, deadlineMs + 1), false);
+  assert.equal(isEntryClosedAtDeadline('not-a-date', deadlineMs + 1), false);
+});
+
+test('entryAllowed combines the deadline with learned finalization (#22)', () => {
+  const before = Date.parse('2026-12-07T13:59:59.999Z');
+  const at = Date.parse('2026-12-07T14:00:00.000Z');
+  const base = { deadline: '2026-12-07T14:00:00.000Z', recordingStatus: 'draft', finishRequested: false };
+  assert.equal(entryAllowed({ ...base, nowMs: before }), true);
+  assert.equal(entryAllowed({ ...base, nowMs: at }), false);
+  assert.equal(entryAllowed({ ...base, nowMs: at + 1000 }), false);
+  // Finished on this phone closes entry even before the deadline.
+  assert.equal(entryAllowed({ ...base, nowMs: before, finishRequested: true }), false);
+  // Learning server finalization on reconnect closes entry even before
+  // the local device clock reaches the deadline (device clock cannot
+  // reopen a finalized recording window).
+  assert.equal(entryAllowed({ ...base, nowMs: before, recordingStatus: 'finalized' }), false);
+  // The deadline can be derived from the server hour slot alone.
+  assert.equal(entryAllowed({ nowMs: before, hourSlotUtc: '2026-12-07T12:00:00.000Z', recordingStatus: 'draft' }), true);
+  assert.equal(entryAllowed({ nowMs: at, hourSlotUtc: '2026-12-07T12:00:00.000Z', recordingStatus: 'draft' }), false);
+  assert.equal(serverFinalized({ recordingStatus: 'finalized' }), true);
+  assert.equal(serverFinalized({ recordingStatus: 'draft' }), false);
+  assert.equal(serverFinalized(undefined), false);
+});
+
+test('reconnect learning of finalization never conflates finalized with sync-complete (#22)', () => {
+  // Finalized with sync pending: close entry and upload in-window
+  // readings; the local copy must be retained until sync-complete.
+  assert.equal(
+    reconnectFinalizationAction({ recordingStatus: 'finalized', syncStatus: 'pending' }),
+    'close-and-upload',
+  );
+  // Finalized and fully synchronized: both confirmations present, the
+  // local copy may be cleared.
+  assert.equal(
+    reconnectFinalizationAction({ recordingStatus: 'finalized', syncStatus: 'complete' }),
+    'clear-local',
+  );
+  // A draft is never cleared and never closed by reconnect state alone,
+  // whatever its sync status; unknown state changes nothing.
+  assert.equal(reconnectFinalizationAction({ recordingStatus: 'draft', syncStatus: 'pending' }), null);
+  assert.equal(reconnectFinalizationAction({ recordingStatus: 'draft', syncStatus: 'complete' }), null);
+  assert.equal(reconnectFinalizationAction(undefined), null);
+  assert.equal(reconnectFinalizationAction(null), null);
+  assert.equal(reconnectFinalizationAction({}), null);
 });
 
 test('stale/conflict codes pause sync for that version; other errors still retry (#67)', () => {

@@ -51,6 +51,68 @@ export function syncCompleteAckAccepted(result: SessionAckBody): boolean {
 }
 
 /**
+ * Issue #22 deadline rule: the recording window closes two hours after
+ * the start of the server-assigned UTC hour slot. The deadline is always
+ * derived from the server slot, never from the device clock or the time
+ * the recorder happened to start.
+ */
+export const SESSION_DEADLINE_WINDOW_MS = 2 * 60 * 60 * 1000;
+
+export function deadlineFromHourSlot(hourSlotUtc: string): string | null {
+  const slotMs = Date.parse(hourSlotUtc);
+  if (Number.isNaN(slotMs)) return null;
+  return new Date(slotMs + SESSION_DEADLINE_WINDOW_MS).toISOString();
+}
+
+/** Entry is closed at the deadline instant itself and at every moment after it. */
+export function isEntryClosedAtDeadline(deadline: string | null | undefined, nowMs: number): boolean {
+  if (!deadline) return false;
+  const deadlineMs = Date.parse(deadline);
+  return !Number.isNaN(deadlineMs) && nowMs >= deadlineMs;
+}
+
+export function serverFinalized(session: { recordingStatus?: string | null } | null | undefined): boolean {
+  return session?.recordingStatus === 'finalized';
+}
+
+/**
+ * Whether the recorder may still enter a reading. Entry closes when the
+ * session was finished on this phone, when the server says the recording
+ * window is finalized (learned on reconnect), or at/after the deadline.
+ * The deadline may be supplied directly or derived from the server hour
+ * slot; with no parseable deadline evidence only the finalization flags
+ * close entry.
+ */
+export function entryAllowed(args: {
+  nowMs: number;
+  deadline?: string | null;
+  hourSlotUtc?: string | null;
+  recordingStatus?: string | null;
+  finishRequested?: boolean;
+}): boolean {
+  if (args.finishRequested) return false;
+  if (serverFinalized(args)) return false;
+  const deadline = args.deadline ?? (args.hourSlotUtc ? deadlineFromHourSlot(args.hourSlotUtc) : null);
+  return !isEntryClosedAtDeadline(deadline, args.nowMs);
+}
+
+export type ReconnectFinalizationAction = 'clear-local' | 'close-and-upload';
+
+/**
+ * What a reconnecting recorder must do upon learning the server state:
+ * finalized + sync-complete clears the local copy (both confirmations are
+ * present); finalized + sync-pending closes entry and uploads the
+ * in-window readings still held locally. Finalized is never treated as
+ * sync-complete, and a draft is never cleared.
+ */
+export function reconnectFinalizationAction(
+  session: { recordingStatus?: string | null; syncStatus?: string | null } | null | undefined,
+): ReconnectFinalizationAction | null {
+  if (!serverFinalized(session)) return null;
+  return session?.syncStatus === 'complete' ? 'clear-local' : 'close-and-upload';
+}
+
+/**
  * The single rule for deleting the encrypted local copy: the server must
  * have confirmed both finalization and that every valid reading is durably
  * synchronized. A finalize-only ack (sync still pending) keeps local data.

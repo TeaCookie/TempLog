@@ -1,5 +1,5 @@
 import type { LocalSessionState } from './local-session-store';
-import { REVOKED_SIGN_IN_MESSAGE } from './session-sync';
+import { isEntryClosedAtDeadline, REVOKED_SIGN_IN_MESSAGE } from './session-sync';
 
 /**
  * Pure lifecycle-state decisions for the recorder session (issue #68),
@@ -41,7 +41,7 @@ export function recorderPhase(args: {
  */
 export function entryBlockMessage(state: LocalSessionState, nowMs: number): string | null {
   if (state.finishRequested) return 'This session is finished on this phone and waiting to upload.';
-  if (nowMs >= Date.parse(state.deadline)) {
+  if (isEntryClosedAtDeadline(state.deadline, nowMs)) {
     return 'This session reached its two-hour deadline. Finish to upload the readings recorded in time.';
   }
   return null;
