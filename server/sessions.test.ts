@@ -16,19 +16,93 @@ type FakeRow = {
   uploaded_at: Date; updated_at: Date;
 };
 
+type FakeRevertRow = {
+  id: string; session_id: string; manager_uid: string; manager_email: string | null;
+  scope: unknown; outcome: string;
+  prior_ciphertext: string | null; prior_iv: string | null; prior_wrapped_key: string | null;
+  prior_envelope_version: number | null; prior_key_wraps: unknown;
+  prior_snapshot_version: number | null; new_snapshot_version: number | null;
+  undone_revert_id: string | null; changed_at: Date; seq: number;
+};
+
 const sessions = new Map<string, FakeRow>();
+const reverts: FakeRevertRow[] = [];
+let revertSeq = 0;
+let securityInsertCount = 0;
+let fakeNowMs = Date.parse('2026-12-07T12:34:56.000Z');
 const roles = new Map<string, string>();
 function deadlineMs(row: FakeRow): number {
   return new Date(row.hour_slot).getTime() + 2 * 60 * 60 * 1000;
 }
 const database = {
   async query(sql: string, values: unknown[] = []) {
+    if (sql.trim() === 'BEGIN' || sql.trim() === 'COMMIT' || sql.trim() === 'ROLLBACK') {
+      return { rows: [], rowCount: 0 };
+    }
+    if (sql.includes("DELETE FROM sessions WHERE hour_slot < NOW()")) {
+      const cutoff = fakeNowMs - 90 * 24 * 60 * 60 * 1000;
+      let removed = 0;
+      for (const [id, row] of [...sessions.entries()]) {
+        if (Date.parse(row.hour_slot) < cutoff) { sessions.delete(id); removed++; }
+      }
+      // Prior ciphertexts/audit cascade-delete with the expired session.
+      for (let index = reverts.length - 1; index >= 0; index--) {
+        if (!sessions.has(reverts[index].session_id)) reverts.splice(index, 1);
+      }
+      return { rows: [], rowCount: removed };
+    }
+    if (sql.includes('/* revert-lock-session */')) {
+      const row = sessions.get(String(values[0]));
+      return { rows: row ? [{ ...row }] : [], rowCount: row ? 1 : 0 };
+    }
+    if (sql.includes('/* revert-audit-insert */')) {
+      const [id, sessionId, managerUid, managerEmail, scopeJson, outcome, priorCiphertext, priorIv, priorWrappedKey, priorEnvelopeVersion, priorKeyWraps, priorSnapshotVersion, newSnapshotVersion, undoneRevertId, changedAt] =
+        values as [string, string, string, string | null, string, string, string | null, string | null, string | null, number | null, string | null, number | null, number | null, string | null, string];
+      reverts.push({
+        id, session_id: sessionId, manager_uid: managerUid, manager_email: managerEmail,
+        scope: JSON.parse(scopeJson) as unknown, outcome,
+        prior_ciphertext: priorCiphertext, prior_iv: priorIv, prior_wrapped_key: priorWrappedKey,
+        prior_envelope_version: priorEnvelopeVersion,
+        prior_key_wraps: priorKeyWraps ? JSON.parse(priorKeyWraps) as unknown : null,
+        prior_snapshot_version: priorSnapshotVersion, new_snapshot_version: newSnapshotVersion,
+        undone_revert_id: undoneRevertId, changed_at: new Date(changedAt), seq: revertSeq++,
+      });
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes('/* revert-undo-candidate */')) {
+      const undone = new Set(reverts.filter(row => row.outcome === 'undone' && row.undone_revert_id).map(row => row.undone_revert_id));
+      const candidates = reverts
+        .filter(row => row.session_id === values[0] && row.outcome === 'reverted' && row.prior_ciphertext !== null && !undone.has(row.id))
+        .sort((a, b) => b.seq - a.seq);
+      return { rows: candidates.slice(0, 1), rowCount: Math.min(1, candidates.length) };
+    }
+    if (sql.includes('/* revert-undo */')) {
+      const [id, wrappedKey, envelopeVersion, keyWraps, iv, ciphertext, version, nowIso] =
+        values as [string, string | null, number | null, string | null, string, string, number, string];
+      const row = sessions.get(id);
+      if (!row || version <= row.snapshot_version) return { rows: [], rowCount: 0 };
+      row.wrapped_key = envelopeVersion === 2 ? null : wrappedKey;
+      row.envelope_version = envelopeVersion ?? row.envelope_version;
+      row.key_wraps = envelopeVersion === 2 ? (keyWraps ? JSON.parse(keyWraps) as unknown : null) : null;
+      row.iv = iv; row.ciphertext = ciphertext; row.snapshot_version = version;
+      row.sync_status = 'pending'; row.sync_completed_at = null; row.updated_at = new Date(nowIso);
+      return { rows: [row], rowCount: 1 };
+    }
+    if (sql.includes('/* revert-list */')) {
+      const rows = reverts.filter(row => row.session_id === values[0])
+        .sort((a, b) => a.seq - b.seq)
+        .map(({ seq: _seq, ...row }) => row);
+      return { rows, rowCount: rows.length };
+    }
     if (sql.includes('CREATE TABLE') || sql.includes('ALTER TABLE') || sql.includes('DO $$') ||
       sql.includes('CREATE UNIQUE INDEX') || sql.includes('CREATE INDEX') || sql.includes('DELETE FROM sessions') ||
       sql.includes('UPDATE sessions SET sync_completed_at = finalized_at')) {
       return { rows: [], rowCount: 0 };
     }
-    if (sql.includes('security_events') || sql.includes('device_registrations')) return { rows: [], rowCount: 1 };
+    if (sql.includes('security_events') || sql.includes('device_registrations')) {
+      if (sql.includes('INSERT INTO security_events')) securityInsertCount++;
+      return { rows: [], rowCount: 1 };
+    }
     if (sql.includes('INSERT INTO app_users')) {
       roles.set(String(values[0]), String(values[2]));
       return { rows: [], rowCount: 1 };
@@ -152,6 +226,7 @@ const app = createApp(auth, database as unknown as Pool);
 let server: Server;
 let baseUrl: string;
 async function setClock(currentTime: string) {
+  fakeNowMs = Date.parse(currentTime);
   const response = await fetch(`${baseUrl}/api/test/clock`, {
     method: 'PUT', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ currentTime }),
@@ -644,4 +719,247 @@ test('v2 envelopes upload with one wrap per manager and manager fetch can filter
   })).json() as { sessions: ListedSession[] };
   const filteredV2 = filtered.sessions.find(session => session.id === v2SessionId)!;
   assert.deepEqual(filteredV2.envelope.wraps?.map(wrap => wrap.managerIdentityId), ['manager-b']);
+});
+
+type RevertListEntry = {
+  id: string; managerUid: string; managerEmail: string | null; scope: unknown;
+  outcome: string; priorSnapshotVersion: number | null; newSnapshotVersion: number | null;
+  undoneRevertId: string | null; changedAt: string | null;
+};
+
+async function finalizedSessionAt(clockIso: string, character: string) {
+  await setClock(clockIso);
+  const token = await login('recorder@example.test', 'recorder-password');
+  const created = await frozenCreate(token, {});
+  assert.equal(created.status, 201);
+  const sessionId = (await created.json() as { id: string }).id;
+  const base = `${baseUrl}/api/readings/sessions/${sessionId}`;
+  const put = await fetch(`${base}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 1, ...frozenSnapshot(character) }),
+  });
+  assert.equal(put.status, 200);
+  assert.equal((await fetch(`${base}/finalize`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
+  })).status, 200);
+  assert.equal((await fetch(`${base}/sync-complete`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
+  })).status, 200);
+  return { token, sessionId, base };
+}
+
+function managerReplacement(base: string, manager: string, body: Record<string, unknown>) {
+  return fetch(`${base}/manager-replacement`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+async function listReverts(base: string, manager: string) {
+  const response = await fetch(`${base}/reverts`, { headers: { Authorization: `Bearer ${manager}` } });
+  assert.equal(response.status, 200);
+  return await response.json() as { sessionId: string; snapshotVersion: number; reverts: RevertListEntry[] };
+}
+
+test('drafts cannot be reverted; the rejected attempt is audited without undo material (#30)', async () => {
+  await setClock('2026-12-10T09:05:00.000Z');
+  const token = await login('recorder@example.test', 'recorder-password');
+  const created = await frozenCreate(token, {});
+  assert.equal(created.status, 201);
+  const sessionId = (await created.json() as { id: string }).id;
+  const base = `${baseUrl}/api/readings/sessions/${sessionId}`;
+  const put = await fetch(`${base}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 1, ...frozenSnapshot('Q') }),
+  });
+  assert.equal(put.status, 200);
+
+  const manager = await login('manager@example.test', 'manager-password');
+  const rejected = await managerReplacement(base, manager, {
+    snapshotVersion: 2, envelope: envelopeV2('R'), scope: { kind: 'cell', row: 3, field: 'temp' },
+  });
+  assert.equal(rejected.status, 409);
+  const rejectedBody = await rejected.json() as { code: string; currentVersion: number };
+  assert.equal(rejectedBody.code, 'session-not-finalized');
+  assert.equal(rejectedBody.currentVersion, 1);
+  assert.equal(sessions.get(sessionId)!.ciphertext, 'Q'.repeat(87_403));
+
+  const audit = await listReverts(base, manager);
+  assert.equal(audit.reverts.length, 1);
+  assert.equal(audit.reverts[0].outcome, 'rejected');
+  assert.deepEqual(audit.reverts[0].scope, { kind: 'cell', row: 3, field: 'temp' });
+  assert.equal(audit.reverts[0].managerEmail, 'manager@example.test');
+  assert.equal(typeof audit.reverts[0].managerUid, 'string');
+  assert.ok(audit.reverts[0].managerUid.length > 0);
+  assert.equal(typeof audit.reverts[0].changedAt, 'string');
+
+  const undo = await fetch(`${base}/revert-undo`, {
+    method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(undo.status, 409);
+  assert.equal((await undo.json() as { code: string }).code, 'session-not-finalized');
+});
+
+test('revert swaps ciphertext and wraps atomically, audits, rejects stale recorder uploads, and undo restores as a new version (#30)', async () => {
+  const { token, sessionId, base } = await finalizedSessionAt('2026-12-10T11:20:00.000Z', 'K');
+  const manager = await login('manager@example.test', 'manager-password');
+  const securityBefore = securityInsertCount;
+
+  const recorderUndo = await fetch(`${base}/revert-undo`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(recorderUndo.status, 403);
+
+  const reverted = await managerReplacement(base, manager, {
+    snapshotVersion: 2, envelope: envelopeV2('M'), scope: { kind: 'cell', row: 3, field: 'temp' },
+  });
+  assert.equal(reverted.status, 200);
+  const revertedBody = await reverted.json() as Record<string, unknown>;
+  assert.equal(revertedBody.ack, 'manager-replacement');
+  assert.equal(revertedBody.snapshotVersion, 2);
+  assert.equal(revertedBody.syncStatus, 'pending');
+  assert.equal(revertedBody.outcome, 'reverted');
+  assert.deepEqual(revertedBody.scope, { kind: 'cell', row: 3, field: 'temp' });
+  assert.equal(typeof revertedBody.revertId, 'string');
+  // Ciphertext and v2 wraps swapped together under the bumped version.
+  const live = sessions.get(sessionId)!;
+  assert.equal(live.ciphertext, 'M'.repeat(87_403));
+  assert.equal(live.snapshot_version, 2);
+  assert.equal(live.envelope_version, 2);
+  assert.equal((live.key_wraps as Array<{ managerIdentityId: string }>).length, 2);
+  assert.equal(live.wrapped_key, null);
+  // Prior ciphertext is kept server-side only for undo.
+  const storedPrior = reverts.find(row => row.session_id === sessionId)!;
+  assert.equal(storedPrior.prior_ciphertext, 'K'.repeat(87_403));
+  assert.equal(storedPrior.prior_snapshot_version, 1);
+
+  // Delayed recorder snapshots at or below the pre-revert version are stale.
+  for (const [version, character] of [[1, 'K'], [2, 'K']] as const) {
+    const stale = await fetch(`${base}/draft`, {
+      method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ snapshotVersion: version, ...frozenSnapshot(character) }),
+    });
+    assert.equal(stale.status, 409);
+    assert.equal((await stale.json() as { currentVersion: number }).currentVersion, 2);
+  }
+
+  // Undo writes the prior payload back as a new snapshot version.
+  const undone = await fetch(`${base}/revert-undo`, {
+    method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(undone.status, 200);
+  const undoneBody = await undone.json() as Record<string, unknown>;
+  assert.equal(undoneBody.ack, 'revert-undo');
+  assert.equal(undoneBody.snapshotVersion, 3);
+  assert.equal(undoneBody.outcome, 'undone');
+  assert.equal(undoneBody.undoneRevertId, revertedBody.revertId);
+  assert.equal(sessions.get(sessionId)!.ciphertext, 'K'.repeat(87_403));
+  assert.equal(sessions.get(sessionId)!.envelope_version, 1);
+
+  const secondUndo = await fetch(`${base}/revert-undo`, {
+    method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(secondUndo.status, 409);
+  assert.equal((await secondUndo.json() as { code: string }).code, 'no-revert-to-undo');
+
+  const audit = await listReverts(base, manager);
+  assert.deepEqual(audit.reverts.map(entry => entry.outcome), ['reverted', 'undone']);
+  assert.equal(audit.reverts[0].managerEmail, 'manager@example.test');
+  assert.equal(audit.reverts[0].priorSnapshotVersion, 1);
+  assert.equal(audit.reverts[0].newSnapshotVersion, 2);
+  assert.equal(audit.reverts[1].newSnapshotVersion, 3);
+  assert.equal(audit.reverts[1].undoneRevertId, audit.reverts[0].id);
+  for (const entry of audit.reverts) {
+    assert.equal('priorCiphertext' in entry, false);
+    assert.equal('ciphertext' in entry, false);
+    assert.equal('priorKeyWraps' in entry, false);
+  }
+  // Revert audit is not a security event.
+  assert.equal(securityInsertCount, securityBefore);
+});
+
+test('invalid revert scopes are rejected and undo without a revert conflicts (#30)', async () => {
+  const { sessionId, base } = await finalizedSessionAt('2026-12-10T14:05:00.000Z', 'S');
+  const manager = await login('manager@example.test', 'manager-password');
+  for (const scope of [
+    { kind: 'bogus' },
+    { kind: 'row', row: 51 },
+    { kind: 'row' },
+    { kind: 'cell', row: 3 },
+    { kind: 'cell', row: 0, field: 'temp' },
+    { kind: 'cell', row: 3, field: 'middle' },
+    'session',
+  ]) {
+    const invalid = await managerReplacement(base, manager, {
+      snapshotVersion: 2, envelope: envelopeV2('T'), scope,
+    });
+    assert.equal(invalid.status, 400, JSON.stringify(scope));
+    assert.equal((await invalid.json() as { code: string }).code, 'invalid-revert-scope');
+  }
+  assert.equal(sessions.get(sessionId)!.ciphertext, 'S'.repeat(87_403));
+  assert.equal(reverts.some(row => row.session_id === sessionId), false);
+
+  const undo = await fetch(`${base}/revert-undo`, {
+    method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(undo.status, 409);
+  assert.equal((await undo.json() as { code: string }).code, 'no-revert-to-undo');
+
+  const missing = await fetch(`${baseUrl}/api/readings/sessions/123e4567-e89b-42d3-a456-426614174777/reverts`, {
+    headers: { Authorization: `Bearer ${manager}` },
+  });
+  assert.equal(missing.status, 404);
+});
+
+test('repeated reverts undo in LIFO order as new snapshot versions (#30)', async () => {
+  const { sessionId, base } = await finalizedSessionAt('2026-12-10T16:40:00.000Z', 'U');
+  const manager = await login('manager@example.test', 'manager-password');
+  const first = await managerReplacement(base, manager, {
+    snapshotVersion: 2, envelope: envelopeV2('V'), scope: { kind: 'row', row: 2 },
+  });
+  assert.equal(first.status, 200);
+  const second = await managerReplacement(base, manager, {
+    snapshotVersion: 3, envelope: envelopeV2('W'), scope: { kind: 'session' },
+  });
+  assert.equal(second.status, 200);
+  assert.equal(sessions.get(sessionId)!.ciphertext, 'W'.repeat(87_403));
+
+  const undoSecond = await fetch(`${base}/revert-undo`, {
+    method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(undoSecond.status, 200);
+  assert.equal((await undoSecond.json() as { snapshotVersion: number }).snapshotVersion, 4);
+  assert.equal(sessions.get(sessionId)!.ciphertext, 'V'.repeat(87_403));
+
+  const undoFirst = await fetch(`${base}/revert-undo`, {
+    method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(undoFirst.status, 200);
+  assert.equal((await undoFirst.json() as { snapshotVersion: number }).snapshotVersion, 5);
+  assert.equal(sessions.get(sessionId)!.ciphertext, 'U'.repeat(87_403));
+
+  const audit = await listReverts(base, manager);
+  assert.deepEqual(audit.reverts.map(entry => entry.outcome), ['reverted', 'reverted', 'undone', 'undone']);
+  assert.deepEqual(audit.reverts.map(entry => entry.scope), [
+    { kind: 'row', row: 2 }, { kind: 'session' }, { kind: 'session' }, { kind: 'row', row: 2 },
+  ]);
+});
+
+test('prior ciphertext and revert audit are deleted with the expired session (#30)', async () => {
+  const { sessionId, base } = await finalizedSessionAt('2026-12-11T08:15:00.000Z', 'X');
+  const manager = await login('manager@example.test', 'manager-password');
+  const reverted = await managerReplacement(base, manager, {
+    snapshotVersion: 2, envelope: envelopeV2('Y'), scope: { kind: 'session' },
+  });
+  assert.equal(reverted.status, 200);
+  assert.ok(reverts.some(row => row.session_id === sessionId && row.prior_ciphertext === 'X'.repeat(87_403)));
+
+  await setClock('2027-03-15T08:15:00.000Z');
+  const listed = await fetch(`${baseUrl}/api/sessions`, { headers: { Authorization: `Bearer ${manager}` } });
+  assert.equal(listed.status, 200);
+  assert.equal(sessions.has(sessionId), false);
+  assert.equal(reverts.some(row => row.session_id === sessionId), false);
+
+  const gone = await fetch(`${base}/reverts`, { headers: { Authorization: `Bearer ${manager}` } });
+  assert.equal(gone.status, 404);
 });
