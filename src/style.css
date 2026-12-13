@@ -665,3 +665,101 @@ output {
   border: 0;
   border-radius: 0.35rem;
 }
+
+.history-graph {
+  display: grid;
+  gap: 0.65rem;
+  padding: 0.85rem;
+  background: #f7f8fa;
+  border: 1px solid #dce2e8;
+  border-radius: 0.45rem;
+}
+
+.history-graph h3,
+.history-graph p {
+  margin: 0;
+}
+
+.history-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.65rem;
+}
+
+.history-controls label {
+  display: grid;
+  gap: 0.2rem;
+  font-size: 0.9rem;
+  color: #536178;
+}
+
+.history-controls select,
+.history-controls input[type="date"] {
+  min-height: 2.75rem;
+  padding: 0.55rem 0.65rem;
+  font: inherit;
+  color: #172033;
+  background: #fff;
+  border: 1px solid #cbd5df;
+  border-radius: 0.35rem;
+}
+
+.history-mode {
+  display: flex;
+  gap: 0.8rem;
+  align-items: center;
+  min-height: 2.75rem;
+  margin: 0;
+  padding: 0.35rem 0.65rem;
+  border: 1px solid #cbd5df;
+  border-radius: 0.35rem;
+  background: #fff;
+}
+
+.history-mode legend {
+  padding: 0 0.25rem;
+  font-size: 0.9rem;
+  color: #536178;
+}
+
+.history-mode label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 0.3rem;
+  color: #172033;
+}
+
+.history-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.history-graph .history-presets button {
+  min-height: 2.75rem;
+  padding: 0.55rem 0.8rem;
+  color: #153d4b;
+  background: #e7f5f7;
+  border: 1px solid #153d4b;
+  border-radius: 0.35rem;
+  font: inherit;
+}
+
+.history-chart {
+  width: 100%;
+  height: auto;
+  background: #fff;
+  border: 1px solid #dce2e8;
+  border-radius: 0.35rem;
+}
+
+.history-legend .history-swatch {
+  display: inline-block;
+  width: 0.8rem;
+  height: 0.8rem;
+  margin-right: 0.25rem;
+  border-radius: 0.2rem;
+  vertical-align: -0.1rem;
+}
