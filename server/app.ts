@@ -4,6 +4,7 @@ import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { createPushRouter } from './push/router.js';
 import { createReadingsRouter } from './readings/router.js';
 import { createSessionsRouter } from './sessions/router.js';
+import { createUnitTypesRouter } from './unit-types/router.js';
 import { createSecurityRouter } from './security/router.js';
 import { createAuthService, type AuthService, type AuthUser, type UserRole } from './auth.js';
 import { createMailProviderFromEnv, type MailProvider } from './mail.js';
@@ -146,6 +147,8 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
   app.use('/api/sessions', sessionsRouter);
   // Frozen #76 contract mount used by the #67 client.
   app.use('/api/readings/sessions', sessionsRouter);
+  // Encrypted unit types + limits (#29): manager-only opaque blob storage.
+  app.use('/api/unit-types-config', createUnitTypesRouter(database, requireManagerUser));
   app.use('/api', createSecurityRouter(database, requireManagerUser, { mail: mailProvider, now }));
   app.post('/api/auth/login', async (request, response) => {
     if (!auth.signIn) { response.status(404).json({ error: 'Use Firebase Auth to sign in' }); return; }

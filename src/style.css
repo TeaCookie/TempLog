@@ -159,6 +159,63 @@ output {
 }
 
 
+/* Highlighted limits (#29): out-of-range readings in admin views. */
+.limit-out-of-range {
+  color: #b42318;
+  font-weight: 700;
+  background: #fde8e8;
+  border-radius: 0.3rem;
+  padding: 0.1rem 0.3rem;
+}
+
+.unit-types {
+  display: grid;
+  gap: 0.85rem;
+  margin-top: 2.5rem;
+  padding: 1.25rem;
+  background: #fff;
+  border: 1px solid #dce2e8;
+  border-radius: 0.75rem;
+}
+
+.unit-types h2,
+.unit-types h3,
+.unit-types p {
+  margin: 0;
+}
+
+.unit-types p {
+  color: #536178;
+  line-height: 1.45;
+}
+
+.unit-types input,
+.unit-types select,
+.unit-types button {
+  min-height: 2.75rem;
+  padding: 0.55rem 0.8rem;
+  font: inherit;
+}
+
+.unit-types button {
+  color: #fff;
+  background: #153d4b;
+  border: 0;
+  border-radius: 0.35rem;
+}
+
+.unit-types button:disabled {
+  opacity: 0.55;
+}
+
+.unit-type-fields {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0.85rem;
+  border: 1px solid #dce2e8;
+  border-radius: 0.45rem;
+}
+
 .recorder {
   display: grid;
   gap: 1rem;
