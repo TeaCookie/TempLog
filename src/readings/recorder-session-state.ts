@@ -34,6 +34,17 @@ export function recorderPhase(args: {
   return 'recording';
 }
 
+/** The form heading for the current session state, as shown before this extraction. */
+export function recorderTitle(args: {
+  finishRequested: boolean;
+  resumedAtLoad: boolean;
+  state: LocalSessionState | null;
+}): string {
+  if (args.finishRequested) return 'Finish queued';
+  if (args.resumedAtLoad && args.state) return 'Resume session';
+  return 'Record a session';
+}
+
 /**
  * Why entry is blocked for an existing session, or null when editable.
  * The no-session case is handled by the caller (blocked silently), and

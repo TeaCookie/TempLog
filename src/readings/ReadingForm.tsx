@@ -1,15 +1,5 @@
 import React from 'react';
-import {
-  advanceFocus,
-  appendDigit,
-  applyManualReading,
-  applyProductEmpty,
-  cellsHaveEntries,
-  entrySeed,
-  parseManualReading,
-  ROW_COUNT,
-  type FocusedCell,
-} from './reading-cells';
+import { cellsHaveEntries } from './reading-cells';
 import {
   FinishPendingPanel,
   KeyVerificationPanel,
@@ -19,10 +9,11 @@ import {
   SessionToolbar,
   StorageUnsupportedPanel,
 } from './reading-form-view';
-import { recorderPhase } from './recorder-session-state';
+import { recorderPhase, recorderTitle } from './recorder-session-state';
 import { useRecorderSession, type RecorderSessionCallbacks } from './use-recorder-session';
 import { useAdminKeyTrust } from './use-admin-key-trust';
-import { applyVoiceNumber, playRejectSound, useVoiceEntry } from './voice-entry';
+import { useReadingEntry } from './use-reading-entry';
+import { useReadingVoice } from './use-reading-voice';
 
 /**
  * Recorder form composition (issue #68 refactor, behavior-preserving).
@@ -34,28 +25,17 @@ import { applyVoiceNumber, playRejectSound, useVoiceEntry } from './voice-entry'
  *   gating) behind the encrypted local snapshot store (#67) and the
  *   frozen #76 contract in session-sync.ts;
  * - manager-key trust: useAdminKeyTrust;
- * - validation/cell-update/focus rules: reading-cells.ts (pure, tested);
- * - voice (#19): saveVoiceNumber -> applyVoiceNumber -> commitCells,
- *   unchanged, with the dev `__templogVoiceTest` seam below.
+ * - manual entry state and handlers: useReadingEntry, over the pure
+ *   validation/cell-update/focus rules in reading-cells.ts and the pure
+ *   keyboard/queue rules in reading-entry.ts;
+ * - voice (#19): useReadingVoice wires the voice-entry.ts controller to
+ *   the same commit path, including the dev `__templogVoiceTest` seam.
  *
- * This component keeps only entry-control state (focus, numpad draft,
- * toggles) and wires the manual/voice entry handlers to the session hook.
+ * This component only composes those pieces and picks the top-level
+ * display phase; it owns no entry, voice, or session state of its own.
  */
 export function ReadingForm({ requireKeyVerification = false }: { requireKeyVerification?: boolean }) {
-  const [focused, setFocused] = React.useState<FocusedCell>({ row: 0, field: 'temp' });
-  const [value, setValue] = React.useState('');
-  const [negative, setNegative] = React.useState(true);
-  const [skipProduct, setSkipProduct] = React.useState(false);
-
-  // Entry resets the session hook asks for after local commits / Finish wipe.
   const sessionCallbacksRef = React.useRef<RecorderSessionCallbacks | undefined>(undefined);
-  sessionCallbacksRef.current = {
-    onCommitted: () => setValue(''),
-    onSessionCleared: () => {
-      setValue('');
-      setFocused({ row: 0, field: 'temp' });
-    },
-  };
 
   const keyTrust = useAdminKeyTrust(requireKeyVerification);
   const session = useRecorderSession({
@@ -65,159 +45,28 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
   });
   const {
     localStore, loaded, storageUnsupported, localState, cells, finishRequested,
-    pastDeadline, resumedAtLoad, starting, saving, setSaving, status, setStatus,
+    pastDeadline, resumedAtLoad, starting, saving, status,
   } = session;
 
-  // Voice entry (#19): refs mirror the latest focus and toggles so async
-  // recognizer callbacks never act on stale render state. The controller
-  // itself lives in voice-entry.ts; this form only supplies save/reject.
-  const focusedRef = React.useRef(focused);
-  const negativeRef = React.useRef(negative);
-  const skipProductRef = React.useRef(skipProduct);
-  const voiceQueueRef = React.useRef<Promise<void>>(Promise.resolve());
-  const voiceStopRef = React.useRef<() => Promise<void>>(async () => undefined);
-  const voiceRejectTimerRef = React.useRef<number | undefined>(undefined);
-  const [voiceFlash, setVoiceFlash] = React.useState(false);
-  const [voiceRejectCount, setVoiceRejectCount] = React.useState(0);
-  React.useEffect(() => { focusedRef.current = focused; }, [focused]);
-  React.useEffect(() => { negativeRef.current = negative; }, [negative]);
-  React.useEffect(() => { skipProductRef.current = skipProduct; }, [skipProduct]);
-  React.useEffect(() => () => {
-    if (voiceRejectTimerRef.current) window.clearTimeout(voiceRejectTimerRef.current);
-  }, []);
-
-  function saveVoiceNumber(voiceValue: number): Promise<void> {
-    const run = async () => {
-      if (!session.editableNow()) { void voiceStopRef.current(); return; }
-      // Read the ref-backed latest state at execution time: queued voice
-      // saves must see cells committed by earlier queued saves.
-      const state = session.getLocalState();
-      if (!state) return;
-      const applied = applyVoiceNumber({
-        cells: state.cells,
-        focused: focusedRef.current,
-        value: voiceValue,
-        skipProduct: skipProductRef.current,
-        recordedAt: new Date().toISOString(),
-        rowCount: ROW_COUNT,
-      });
-      if (await session.commitCells(applied.cells)) {
-        focusedRef.current = applied.nextFocus;
-        setFocused(applied.nextFocus);
-        setStatus(applied.status);
-      }
-    };
-    const queued = voiceQueueRef.current.then(run, run);
-    voiceQueueRef.current = queued.then(() => undefined, () => undefined);
-    return queued;
-  }
-
-  function handleVoiceReject() {
-    playRejectSound();
-    setVoiceRejectCount((count) => count + 1);
-    setVoiceFlash(true);
-    setStatus("Didn't recognize that number. Try again.");
-    if (voiceRejectTimerRef.current) window.clearTimeout(voiceRejectTimerRef.current);
-    voiceRejectTimerRef.current = window.setTimeout(() => setVoiceFlash(false), 900);
-  }
-
-  const voice = useVoiceEntry(
-    { onNumber: (voiceValue) => saveVoiceNumber(voiceValue), onReject: handleVoiceReject, getNegativeOn: () => negativeRef.current },
-    { testMode: import.meta.env.DEV },
-  );
-  voiceStopRef.current = voice.stop;
-
-  // Test seam only (dev builds): typed word sequences in place of the mic.
-  React.useEffect(() => {
-    if (!import.meta.env.DEV) return;
-    const testWindow = window as unknown as {
-      __templogVoiceTest?: {
-        start: () => Promise<void>; stop: () => Promise<void>;
-        injectWords: (words: string) => boolean; isListening: () => boolean;
-      };
-    };
-    testWindow.__templogVoiceTest = {
-      start: () => voice.start({ typedTestMode: true }),
-      stop: () => voice.stop(),
-      injectWords: (words: string) => voice.injectWords(words),
-      isListening: () => voice.listening,
-    };
-    return () => { delete testWindow.__templogVoiceTest; };
-  }, [voice, voice.listening]);
-
-  function focusCell(next: FocusedCell) {
-    focusedRef.current = next;
-    const seed = entrySeed(cells[next.row][next.field]);
-    setFocused(next);
-    setValue(seed.text);
-    if (seed.negative !== null) setNegative(seed.negative);
-    setStatus('');
-  }
-
-  function moveFocus(rowDelta: number, fieldDelta: number) {
-    focusCell(advanceFocus(focused, rowDelta, fieldDelta, ROW_COUNT));
-  }
-
-  function handleKeyDown(event: React.KeyboardEvent<HTMLElement>) {
-    if (saving || finishRequested) return;
-    const moves: Record<string, [number, number]> = {
-      ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1],
-    };
-    const movement = moves[event.key];
-    if (movement) {
-      event.preventDefault();
-      moveFocus(...movement);
-    }
-  }
-
-  function enterDigit(digit: string) {
-    setValue((current) => appendDigit(current, digit));
-    setStatus('');
-  }
-
-  async function markProductEmpty() {
-    const cell = focused;
-    if (cell.field !== 'product' || saving || !session.editableNow()) return;
-    setSaving(true); setStatus('');
-    try {
-      const applied = applyProductEmpty({ cells, focused: cell, recordedAt: new Date().toISOString(), rowCount: ROW_COUNT });
-      if (await session.commitCells(applied.cells)) {
-        setFocused(applied.nextFocus);
-        setStatus(applied.status);
-      }
-    } finally { setSaving(false); }
-  }
-
-  async function saveReading() {
-    const reading = parseManualReading(value, negative);
-    if (reading === null) { setStatus('Enter a valid temperature.'); return; }
-    if (saving || !session.editableNow()) return;
-    setSaving(true); setStatus('');
-    try {
-      const applied = applyManualReading({
-        cells, focused, reading, skipProduct, recordedAt: new Date().toISOString(), rowCount: ROW_COUNT,
-      });
-      if (await session.commitCells(applied.cells)) {
-        setFocused(applied.nextFocus);
-        setStatus(applied.status);
-      }
-    } finally { setSaving(false); }
-  }
+  const entry = useReadingEntry(session);
+  // Entry resets the session hook asks for after local commits / Finish wipe.
+  sessionCallbacksRef.current = {
+    onCommitted: entry.onCommitted,
+    onSessionCleared: entry.onSessionCleared,
+  };
 
   const entryClosed = finishRequested || pastDeadline;
+  const { voice, voiceFlash, voiceRejectCount } = useReadingVoice(session, entry, entryClosed);
+
   const phase = recorderPhase({
     loaded,
     storageAvailable: !!localStore && !storageUnsupported,
     state: localState,
   });
 
-  React.useEffect(() => {
-    if (entryClosed && voice.listening) void voice.stop();
-  }, [entryClosed, voice.listening, voice.stop]);
-
   return (
-    <section className="recorder" aria-labelledby="reading-title" onKeyDown={handleKeyDown}>
-      <h2 id="reading-title">{finishRequested ? 'Finish queued' : resumedAtLoad && localState ? 'Resume session' : 'Record a session'}</h2>
+    <section className="recorder" aria-labelledby="reading-title" onKeyDown={entry.handleKeyDown}>
+      <h2 id="reading-title">{recorderTitle({ finishRequested, resumedAtLoad, state: localState })}</h2>
       {loaded && localStore && !finishRequested && requireKeyVerification && (
         <KeyVerificationPanel
           managers={keyTrust.managers}
@@ -251,16 +100,16 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
           />
           <RecorderTable
             cells={cells}
-            focused={focused}
+            focused={entry.focused}
             voiceFlash={voiceFlash}
             disabled={saving || entryClosed}
-            onFocusCell={focusCell}
+            onFocusCell={entry.focusCell}
           />
           <RecorderControls
-            focused={focused}
-            value={value}
-            negative={negative}
-            skipProduct={skipProduct}
+            focused={entry.focused}
+            value={entry.value}
+            negative={entry.negative}
+            skipProduct={entry.skipProduct}
             saving={saving}
             entryClosed={entryClosed}
             requireKeyVerification={requireKeyVerification}
@@ -270,14 +119,14 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
             voiceRejectCount={voiceRejectCount}
             status={status}
             onToggleVoice={() => void (voice.listening ? voice.stop() : voice.start())}
-            onToggleNegative={() => setNegative((current) => !current)}
-            onToggleSkipProduct={() => setSkipProduct((current) => !current)}
-            onDigit={enterDigit}
-            onBackspace={() => setValue((current) => current.slice(0, -1))}
-            onClear={() => setValue('')}
-            onMove={moveFocus}
-            onMarkProductEmpty={() => void markProductEmpty()}
-            onSave={() => void saveReading()}
+            onToggleNegative={entry.toggleNegative}
+            onToggleSkipProduct={entry.toggleSkipProduct}
+            onDigit={entry.enterDigit}
+            onBackspace={entry.backspace}
+            onClear={entry.clearValue}
+            onMove={entry.moveFocus}
+            onMarkProductEmpty={() => void entry.markProductEmpty()}
+            onSave={() => void entry.saveReading()}
           />
         </>
       ) : null}
