@@ -18,6 +18,8 @@ import {
   type RevertScope,
   type RewrapApi,
 } from './rewrap-client';
+import { HistoryGraph } from './HistoryGraph';
+import { isSessionPayload } from './history-graph';
 
 type EncryptedSessionRecord = {
   id: string; accountId: string; deviceId: string; hourSlot: string;
@@ -25,15 +27,6 @@ type EncryptedSessionRecord = {
   envelope: EncryptedSession; uploadedAt: string; updatedAt: string;
   voids?: VoidAnnotation[];
 };
-
-function isSessionPayload(value: unknown): value is SessionPayload {
-  if (!value || typeof value !== 'object') return false;
-  const payload = value as Partial<SessionPayload>;
-  return payload.version === 1 && typeof payload.hourSlot === 'string' && Array.isArray(payload.rows) &&
-    payload.rows.length === 50 && payload.rows.every((row, index) =>
-      row && row.number === index + 1 && row.temp && row.product &&
-      Array.isArray(row.temp.history) && Array.isArray(row.product.history));
-}
 
 function formatAverage(average: number | null): string {
   return average === null ? 'no counted readings' : average.toFixed(1) + ' °C';
@@ -240,6 +233,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
       <h2 id="admin-readings-title">Admin sessions</h2>
       <p>Complete hourly sessions are fetched as encrypted blobs and decrypted in this browser using your unlocked admin key. The server cannot inspect values or reading history. Void annotations (row and field only, no values) are the one exception: they are stored unencrypted server-side so every manager shares the same void state after finalization.</p>
       <button type="button" disabled={loading} onClick={() => void loadSessions()}>{loading ? 'Loading...' : 'Load sessions'}</button>
+      <HistoryGraph privateKeyPem={privateKeyPem} managerIdentityId={managerIdentityId} />
       {managerIdentityId && (
         <button type="button" disabled={rewrapping} onClick={() => void rewrapForAllManagers()}>
           {rewrapping ? 'Rewrapping…' : 'Rewrap retained sessions for all current managers (owner)'}
