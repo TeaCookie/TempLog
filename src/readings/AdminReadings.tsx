@@ -18,6 +18,12 @@ import {
   type RevertScope,
   type RewrapApi,
 } from './rewrap-client';
+import {
+  buildHourlySeries,
+  formatHourlyPoint,
+  type HourlyPoint,
+  type HourlySessionInput,
+} from './hourly-view';
 
 type EncryptedSessionRecord = {
   id: string; accountId: string; deviceId: string; hourSlot: string;
@@ -48,6 +54,8 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
   const [loading, setLoading] = React.useState(false);
   const [rewrapping, setRewrapping] = React.useState(false);
   const [reverting, setReverting] = React.useState('');
+  const [view, setView] = React.useState<'exact' | 'hourly'>('exact');
+  const [hourlyRow, setHourlyRow] = React.useState(1);
 
   async function loadSessions() {
     setLoading(true); setStatus(''); setSessions([]); setVoidsBySession({}); setAuditByCell({});
@@ -235,6 +243,16 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
     } finally { setRewrapping(false); }
   }
 
+  const hourlyInputs: HourlySessionInput[] = sessions.map(({ record, payload }) => ({
+    sessionId: record.id,
+    hourSlot: record.hourSlot,
+    payload,
+    voids: voidKeySet(voidsBySession[record.id] ?? record.voids),
+  }));
+  const hourlySeries = buildHourlySeries(hourlyInputs, hourlyRow);
+  const hourlyPointStyle = (point: HourlyPoint) =>
+    point.kind !== 'gap' && point.voided ? { opacity: 0.45 } : undefined;
+
   return (
     <section className="admin-readings" aria-labelledby="admin-readings-title">
       <h2 id="admin-readings-title">Admin sessions</h2>
@@ -245,8 +263,18 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
           {rewrapping ? 'Rewrapping…' : 'Rewrap retained sessions for all current managers (owner)'}
         </button>
       )}
+      <p>
+        <button type="button" aria-pressed={view === 'exact'} onClick={() => setView('exact')}>Exact view</button>{' '}
+        <button type="button" aria-pressed={view === 'hourly'} onClick={() => setView('hourly')}>Hourly view</button>{' '}
+        <label htmlFor="hourly-row">Row</label>{' '}
+        <select id="hourly-row" value={hourlyRow} onChange={event => setHourlyRow(Number(event.target.value))}>
+          {Array.from({ length: 50 }, (_, index) => index + 1).map(rowNumber => (
+            <option key={rowNumber} value={rowNumber}>{rowNumber}</option>
+          ))}
+        </select>
+      </p>
       <p role="status">{status}</p>
-      {sessions.map(({ record, payload }) => {
+      {view === 'exact' && sessions.map(({ record, payload }) => {
         const voids = voidKeySet(voidsBySession[record.id] ?? record.voids);
         const summary = summarizeSession(payload, voids);
         const finalized = record.recordingStatus === 'finalized';
@@ -332,6 +360,25 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
           </section>
         );
       })}
+      {view === 'hourly' && (
+        <section aria-label="Hourly view">
+          <h3>Hourly view — row {hourlyRow}</h3>
+          <p>Latest reading per hour. Empty means the cooler was marked empty; Gap (missed) means no reading was recorded for that hour.</p>
+          {hourlySeries.length === 0 ? (
+            <p>No sessions loaded yet. Load sessions to see the hourly view.</p>
+          ) : (
+            <ol>
+              {hourlySeries.map(row => (
+                <li key={row.hourSlot} data-hour-slot={row.hourSlot}>
+                  {new Date(row.hourSlot).toLocaleString()}
+                  {' · '}Temp: <span data-kind={row.temp.kind} className={row.temp.kind === 'gap' ? 'hourly-gap' : undefined} style={hourlyPointStyle(row.temp)}>{formatHourlyPoint(row.temp)}</span>
+                  {' · '}Product: <span data-kind={row.product.kind} className={row.product.kind === 'gap' ? 'hourly-gap' : undefined} style={hourlyPointStyle(row.product)}>{formatHourlyPoint(row.product)}</span>
+                </li>
+              ))}
+            </ol>
+          )}
+        </section>
+      )}
     </section>
   );
 }
