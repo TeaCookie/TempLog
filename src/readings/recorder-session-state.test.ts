@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { entryBlockMessage, needsSync, recorderPhase } from './recorder-session-state.js';
+import { entryBlockMessage, needsSync, recorderPhase, recorderTitle } from './recorder-session-state.js';
 import type { LocalSessionState } from './local-session-store.js';
 
 function sampleState(overrides: Partial<LocalSessionState> = {}): LocalSessionState {
@@ -38,6 +38,14 @@ test('recorderPhase mirrors the old JSX chain: loading, storage, start, finish-p
   assert.equal(recorderPhase({ loaded: true, storageAvailable: true, state: null }), 'start');
   assert.equal(recorderPhase({ loaded: true, storageAvailable: true, state: sampleState({ finishRequested: true }) }), 'finish-pending');
   assert.equal(recorderPhase({ loaded: true, storageAvailable: true, state: sampleState() }), 'recording');
+});
+
+test('recorderTitle prefers finish-queued, then resume, then record', () => {
+  assert.equal(recorderTitle({ finishRequested: true, resumedAtLoad: true, state: sampleState() }), 'Finish queued');
+  assert.equal(recorderTitle({ finishRequested: false, resumedAtLoad: true, state: sampleState() }), 'Resume session');
+  assert.equal(recorderTitle({ finishRequested: false, resumedAtLoad: true, state: null }), 'Record a session');
+  assert.equal(recorderTitle({ finishRequested: false, resumedAtLoad: false, state: sampleState() }), 'Record a session');
+  assert.equal(recorderTitle({ finishRequested: false, resumedAtLoad: false, state: null }), 'Record a session');
 });
 
 test('entryBlockMessage gates finished and past-deadline sessions only', () => {

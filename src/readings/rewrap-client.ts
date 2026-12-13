@@ -33,6 +33,7 @@ export type RewrapOperationSummary = {
   targetManagerIdentityIds: string[];
   sessionIds: string[];
   retireManagerIdentityId?: string | null;
+  successorOwnerIdentityId?: string | null;
   sessionKeyHashes: Record<string, string>;
   createdAt?: string;
   committedAt?: string | null;
@@ -101,6 +102,7 @@ export async function runRewrapOperation(
     targetManagers: SessionKeyRecipient[];
     sessions: RetainedSessionRecord[];
     retireManagerIdentityId?: string;
+    successorOwnerIdentityId?: string;
     resumeOperationId?: string;
     batchSize?: number;
   },
@@ -130,6 +132,7 @@ export async function runRewrapOperation(
           targetManagerIdentityIds: options.targetManagers.map(manager => manager.managerIdentityId),
           sessionIds: options.sessions.map(session => session.id),
           retireManagerIdentityId: options.retireManagerIdentityId,
+          successorOwnerIdentityId: options.successorOwnerIdentityId,
           expectedKeyHashes,
         }),
       });
@@ -162,4 +165,87 @@ export async function runRewrapOperation(
   if (afterVerify.state === 'committed') return afterVerify;
   if (afterVerify.missingVerifications > 0) return afterVerify;
   return api.request<RewrapOperationSummary>(`/api/readings/rewrap/operations/${operation.id}/commit`, { method: 'POST' });
+}
+
+export type MasterRecoveryWrapBuild = {
+  expectedKeyHashes: Record<string, string>;
+  wraps: StagedWrap[];
+};
+
+/**
+ * Offline operator step for exceptional owner recovery (issue #70, spec 7.2).
+ * The operator uses the company's offline master key — physically held, never
+ * sent to the server — to obtain a key that unwraps the source wrap of each
+ * retained session, then builds replacement wraps for the successor owner
+ * identity and the remaining managers. How the master key yields that
+ * unwrapping capability is an offline provisioning detail; this helper only
+ * needs the resulting private key and the source wrap's identity ID. Payload
+ * ciphertext is untouched. The server sees recipient IDs, key IDs, wrapped
+ * keys, and raw-key hashes only — never the master key or any raw key.
+ */
+export async function buildMasterRecoveryWraps(options: {
+  operatorPrivateKeyPem: string;
+  sourceManagerIdentityId: string;
+  targetManagers: SessionKeyRecipient[];
+  sessions: RetainedSessionRecord[];
+}): Promise<MasterRecoveryWrapBuild> {
+  if (!options.targetManagers.length) throw new Error('At least one target manager is required.');
+  if (!options.sessions.length) throw new Error('There are no retained sessions to rewrap.');
+  if (options.targetManagers.some(manager => manager.managerIdentityId === options.sourceManagerIdentityId)) {
+    throw new Error('The source identity being retired must not be a recovery target.');
+  }
+  const wraps: StagedWrap[] = [];
+  const expectedKeyHashes: Record<string, string> = {};
+  for (const session of options.sessions) {
+    const { rawKeyHash, wraps: sessionWraps } = await rewrapEnvelopeSessionKey(
+      session.envelope, options.operatorPrivateKeyPem, options.targetManagers,
+      { managerIdentityId: options.sourceManagerIdentityId },
+    );
+    expectedKeyHashes[session.id] = rawKeyHash;
+    for (const wrap of sessionWraps) wraps.push({ sessionId: session.id, ...wrap });
+  }
+  return { expectedKeyHashes, wraps };
+}
+
+/**
+ * Run (or resume) exceptional owner recovery from the operator/owner session:
+ * unwraps retained sessions with the offline master-key capability, uploads
+ * replacement wraps for the successor owner identity and remaining managers,
+ * and commits only once every target has verified their own wraps (the
+ * successor and each remaining manager verify via `verifyOwnRewrapWraps`
+ * with their new/existing private keys, then this is resumed to commit).
+ * The old owner identity is retired by the server only at that verified
+ * commit. Sessions passed here must be exactly the retained (in-window)
+ * sessions; expired sessions are never restored by this procedure.
+ */
+export async function runExceptionalOwnerRecovery(
+  api: RewrapApi,
+  options: {
+    masterPrivateKeyPem: string;
+    sourceManagerIdentityId: string;
+    successorManagerIdentityId: string;
+    targetManagers: SessionKeyRecipient[];
+    sessions: RetainedSessionRecord[];
+    retireManagerIdentityId: string;
+    resumeOperationId?: string;
+    batchSize?: number;
+  },
+): Promise<RewrapOperationSummary> {
+  if (!options.targetManagers.some(manager => manager.managerIdentityId === options.successorManagerIdentityId)) {
+    throw new Error('The successor owner identity must be among the recovery targets.');
+  }
+  if (options.successorManagerIdentityId === options.retireManagerIdentityId) {
+    throw new Error('The successor owner identity must differ from the retiring identity.');
+  }
+  return runRewrapOperation(api, {
+    kind: 'recovery',
+    privateKeyPem: options.masterPrivateKeyPem,
+    ownManagerIdentityId: options.sourceManagerIdentityId,
+    targetManagers: options.targetManagers,
+    sessions: options.sessions,
+    retireManagerIdentityId: options.retireManagerIdentityId,
+    successorOwnerIdentityId: options.successorManagerIdentityId,
+    resumeOperationId: options.resumeOperationId,
+    batchSize: options.batchSize,
+  });
 }

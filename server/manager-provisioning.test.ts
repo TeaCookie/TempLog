@@ -1,12 +1,21 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { provisionManager, revokeManager } from './manager-provisioning.js';
+import { MASTER_RECOVERY_DISCLOSURE, MASTER_RECOVERY_DISCLOSURE_VERSION, provisionManager, revokeManager } from './manager-provisioning.js';
 
 function fakeDatabase() {
-  const assignments = new Map<string, { email: string; role: string; active: boolean; isOwner: boolean }>();
+  const assignments = new Map<string, { email: string; role: string; active: boolean; isOwner: boolean; masterRecoveryAgreedAt: string | null; masterRecoveryDisclosureVersion: string | null }>();
   return {
     assignments,
     async query(sql: string, values: unknown[] = []) {
+      if (sql.startsWith('UPDATE') && sql.includes('master_recovery_agreed_at')) {
+        const uid = String(values[0]);
+        const current = assignments.get(uid);
+        if (current) {
+          current.masterRecoveryAgreedAt ??= new Date().toISOString();
+          current.masterRecoveryDisclosureVersion = String(values[1]);
+        }
+        return { rows: [], rowCount: current ? 1 : 0 };
+      }
       if (sql.includes("is_owner = TRUE AND active = TRUE AND firebase_uid <>")) {
         const excluded = String(values[0]);
         const rows = [...assignments.entries()]
@@ -22,6 +31,8 @@ function fakeDatabase() {
           role: 'manager',
           active: true,
           isOwner: (current?.isOwner ?? false) || values[2] === true,
+          masterRecoveryAgreedAt: current?.masterRecoveryAgreedAt ?? null,
+          masterRecoveryDisclosureVersion: current?.masterRecoveryDisclosureVersion ?? null,
         });
         return { rows: [], rowCount: 1 };
       }
@@ -101,6 +112,40 @@ test('provisioning and revocation record significant manager security events whe
     { actorUid: null, actorEmail: null, action: 'manager.onboarded', targetUid: 'manager-1', outcome: 'success' },
     { actorUid: null, actorEmail: null, action: 'manager.removed', targetUid: 'manager-1', outcome: 'success' },
   ]);
+});
+
+test('owner provisioning records the advance master-recovery agreement and disclosure', async () => {
+  const database = fakeDatabase();
+  const auth = fakeAuth(new Map([
+    ['owner-1', { uid: 'owner-1', email: 'owner@example.test' }],
+    ['manager-2', { uid: 'manager-2', email: 'two@example.test' }],
+  ]));
+  // The disclosure accurately states the operator's technical capability.
+  assert.match(MASTER_RECOVERY_DISCLOSURE, /technically gives the operator the capability to access historical company data/);
+  assert.match(MASTER_RECOVERY_DISCLOSURE, /never in the database or server configuration/);
+  assert.match(MASTER_RECOVERY_DISCLOSURE, /not used for routine manager recovery/);
+
+  const owner = await provisionManager(auth, database, 'owner-1', { isOwner: true, masterRecoveryAcknowledged: true });
+  assert.equal(owner.masterRecoveryDisclosureVersion, MASTER_RECOVERY_DISCLOSURE_VERSION);
+  const recorded = database.assignments.get('owner-1');
+  assert.ok(recorded?.masterRecoveryAgreedAt);
+  assert.equal(recorded?.masterRecoveryDisclosureVersion, MASTER_RECOVERY_DISCLOSURE_VERSION);
+
+  // Re-provisioning without acknowledgement never clears the recorded agreement.
+  await provisionManager(auth, database, 'owner-1');
+  assert.equal(database.assignments.get('owner-1')?.masterRecoveryDisclosureVersion, MASTER_RECOVERY_DISCLOSURE_VERSION);
+  assert.ok(database.assignments.get('owner-1')?.masterRecoveryAgreedAt);
+
+  // A plain manager has no agreement recorded.
+  const manager = await provisionManager(auth, database, 'manager-2');
+  assert.equal(manager.masterRecoveryDisclosureVersion, null);
+  assert.equal(database.assignments.get('manager-2')?.masterRecoveryAgreedAt, null);
+
+  // Acknowledgement for a non-owner is rejected rather than silently dropped.
+  await assert.rejects(
+    provisionManager(auth, database, 'manager-2', { masterRecoveryAcknowledged: true }),
+    /only be recorded for the designated owner/,
+  );
 });
 
 test('provider revocation deactivates only manager assignments and rejects missing assignments', async () => {

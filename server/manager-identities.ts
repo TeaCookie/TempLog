@@ -29,6 +29,17 @@ import { createHash, createPublicKey, randomUUID } from 'node:crypto';
  * `manager.*`, `recovery.key-rotated`, `owner.master-recovery`) are kept
  * indefinitely. Throttling cannot stop offline guessing against a stolen
  * envelope and is never claimed to; PBKDF2 stays at 600,000 iterations.
+ *
+ * Issue #70 (exceptional owner recovery, spec Section 7.2) stacks on the
+ * `recovery` rewrap kind: a pending successor owner identity
+ * (`createSuccessorOwnerIdentity`) is rewrap target while the old owner
+ * identity stays current, every target verifies their staged wraps, and only
+ * the verified commit retires the old identity material and promotes the
+ * successor in the same transaction. Preparation of a `recovery` operation
+ * additionally requires the advance master-recovery agreement recorded at
+ * provisioning (`master_recovery_agreed_at` on `app_users`); see
+ * `server/owner-recovery.ts` for the retained-session scope, the offline
+ * master-key procedure, and company deletion (spec Section 7.3).
  */
 
 export const KEY_KDF_ITERATIONS = 600_000;
@@ -47,7 +58,7 @@ export type ManagerIdentityRecord = {
   /** Compact uppercase SHA-256 fingerprint of the public key (the envelope v2 keyId). */
   keyId: string;
   isOwner: boolean;
-  status: 'current' | 'retired';
+  status: 'current' | 'retired' | 'pending';
   passphraseEnvelope: KeyEnvelope;
   recoveryEnvelope: KeyEnvelope | null;
   createdAt: string;
@@ -65,6 +76,8 @@ export type RewrapOperation = {
   targetManagerIdentityIds: string[];
   sessionIds: string[];
   retireManagerIdentityId: string | null;
+  /** Exceptional recovery (#70): pending successor promoted to current at commit. */
+  successorOwnerIdentityId: string | null;
   sessionKeyHashes: Record<string, string>;
   createdAt: string;
   committedAt: string | null;
@@ -97,7 +110,7 @@ export class IdentityServiceError extends Error {
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const KEY_ID_PATTERN = /^[A-F0-9]{64}$/;
 const IDENTITY_COLUMNS = 'id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations,created_at,retired_at';
-const OPERATION_COLUMNS = 'id,kind,state,initiated_by,target_manager_identity_ids,session_ids,retire_manager_identity_id,session_key_hashes,created_at,committed_at';
+const OPERATION_COLUMNS = 'id,kind,state,initiated_by,target_manager_identity_ids,session_ids,retire_manager_identity_id,session_key_hashes,created_at,committed_at,successor_owner_identity_id';
 
 /** DDL owned by this module; the readings router runs it during schema setup. */
 export const MANAGER_IDENTITY_SCHEMA_SQL = [
@@ -107,7 +120,7 @@ export const MANAGER_IDENTITY_SCHEMA_SQL = [
     public_key_pem TEXT NOT NULL,
     key_id TEXT NOT NULL,
     is_owner BOOLEAN NOT NULL DEFAULT FALSE,
-    status TEXT NOT NULL DEFAULT 'current' CHECK (status IN ('current', 'retired')),
+    status TEXT NOT NULL DEFAULT 'current' CHECK (status IN ('current', 'retired', 'pending')),
     encrypted_private_key TEXT NOT NULL,
     salt TEXT NOT NULL,
     iv TEXT NOT NULL,
@@ -121,6 +134,10 @@ export const MANAGER_IDENTITY_SCHEMA_SQL = [
     retired_at TIMESTAMPTZ
   )`,
   'CREATE UNIQUE INDEX IF NOT EXISTS manager_identities_current_uidx ON manager_identities (firebase_uid) WHERE status = \'current\'',
+  'CREATE UNIQUE INDEX IF NOT EXISTS manager_identities_pending_uidx ON manager_identities (firebase_uid) WHERE status = \'pending\'',
+  // Converge databases created before the #70 successor identity existed.
+  'ALTER TABLE manager_identities DROP CONSTRAINT IF EXISTS manager_identities_status_check',
+  "ALTER TABLE manager_identities ADD CONSTRAINT manager_identities_status_check CHECK (status IN ('current', 'retired', 'pending'))",
   'CREATE UNIQUE INDEX IF NOT EXISTS manager_identities_key_id_uidx ON manager_identities (key_id) WHERE status = \'current\'',
   `CREATE TABLE IF NOT EXISTS rewrap_operations (
     id UUID PRIMARY KEY,
@@ -133,8 +150,10 @@ export const MANAGER_IDENTITY_SCHEMA_SQL = [
     session_key_hashes JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    committed_at TIMESTAMPTZ
+    committed_at TIMESTAMPTZ,
+    successor_owner_identity_id TEXT
   )`,
+  'ALTER TABLE rewrap_operations ADD COLUMN IF NOT EXISTS successor_owner_identity_id TEXT',
   `CREATE TABLE IF NOT EXISTS rewrap_staged_wraps (
     operation_id UUID NOT NULL REFERENCES rewrap_operations(id) ON DELETE CASCADE,
     session_id UUID NOT NULL,
@@ -225,7 +244,7 @@ function identityRecordFromRow(row: Record<string, unknown>): ManagerIdentityRec
     publicKeyPem: String(row.public_key_pem),
     keyId: String(row.key_id),
     isOwner: row.is_owner === true,
-    status: row.status === 'retired' ? 'retired' : 'current',
+    status: row.status === 'retired' ? 'retired' : row.status === 'pending' ? 'pending' : 'current',
     passphraseEnvelope: {
       encryptedPrivateKey: String(row.encrypted_private_key ?? ''),
       salt: String(row.salt ?? ''),
@@ -252,6 +271,7 @@ function operationFromRow(row: Record<string, unknown>): RewrapOperation {
     targetManagerIdentityIds: parseJsonField<string[]>(row.target_manager_identity_ids, []),
     sessionIds: parseJsonField<string[]>(row.session_ids, []),
     retireManagerIdentityId: row.retire_manager_identity_id ? String(row.retire_manager_identity_id) : null,
+    successorOwnerIdentityId: row.successor_owner_identity_id ? String(row.successor_owner_identity_id) : null,
     sessionKeyHashes: parseJsonField<Record<string, string>>(row.session_key_hashes, {}),
     createdAt: row.created_at ? new Date(String(row.created_at)).toISOString() : '',
     committedAt: row.committed_at ? new Date(String(row.committed_at)).toISOString() : null,
@@ -296,9 +316,42 @@ export async function isDesignatedOwner(database: IdentityDatabase, uid: string)
   return result.rows[0]?.is_owner === true;
 }
 
+/**
+ * Advance master-recovery agreement recorded at provisioning (#70, spec 7.2):
+ * when the designated owner agreed that the operator's offline per-company
+ * master key technically gives the operator access to historical data during
+ * exceptional owner recovery, and under which disclosure version. Null when
+ * the account is not an active designated owner; `agreedAt` is null when no
+ * agreement was recorded.
+ */
+export async function getMasterRecoveryAgreement(
+  database: IdentityDatabase,
+  uid: string,
+): Promise<{ agreedAt: string | null; disclosureVersion: string | null } | null> {
+  const result = await database.query(
+    "SELECT master_recovery_agreed_at, master_recovery_disclosure_version FROM app_users WHERE firebase_uid = $1 AND role = 'manager' AND active = TRUE AND is_owner = TRUE",
+    [uid],
+  );
+  const row = result.rows[0];
+  if (!row) return null;
+  return {
+    agreedAt: row.master_recovery_agreed_at ? new Date(String(row.master_recovery_agreed_at)).toISOString() : null,
+    disclosureVersion: typeof row.master_recovery_disclosure_version === 'string' ? row.master_recovery_disclosure_version : null,
+  };
+}
+
 export async function getCurrentIdentityForUser(database: IdentityDatabase, uid: string): Promise<ManagerIdentityRecord | null> {
   const result = await database.query(
     `SELECT ${IDENTITY_COLUMNS} FROM manager_identities WHERE firebase_uid = $1 AND status = 'current' ORDER BY created_at DESC LIMIT 1`,
+    [uid],
+  );
+  return result.rows[0] ? identityRecordFromRow(result.rows[0]) : null;
+}
+
+/** The pending successor owner identity for exceptional recovery (#70), if one exists. */
+export async function getPendingSuccessorIdentity(database: IdentityDatabase, uid: string): Promise<ManagerIdentityRecord | null> {
+  const result = await database.query(
+    `SELECT ${IDENTITY_COLUMNS} FROM manager_identities WHERE firebase_uid = $1 AND status = 'pending' ORDER BY created_at DESC LIMIT 1`,
     [uid],
   );
   return result.rows[0] ? identityRecordFromRow(result.rows[0]) : null;
@@ -319,11 +372,7 @@ export async function listCurrentManagerIdentities(database: IdentityDatabase): 
   return result.rows.map(identityRecordFromRow);
 }
 
-export async function createManagerIdentity(
-  database: IdentityDatabase,
-  uid: string,
-  input: { publicKeyPem: unknown; passphraseEnvelope: unknown; recoveryEnvelope?: unknown },
-): Promise<ManagerIdentityRecord> {
+function assertValidIdentityInput(input: { publicKeyPem: unknown; passphraseEnvelope: unknown; recoveryEnvelope?: unknown }): void {
   if (typeof input.publicKeyPem !== 'string' ||
     !/^-----BEGIN PUBLIC KEY-----[\s\S]+-----END PUBLIC KEY-----\s*$/.test(input.publicKeyPem) ||
     input.publicKeyPem.length > 2048 ||
@@ -331,7 +380,17 @@ export async function createManagerIdentity(
     (input.recoveryEnvelope !== undefined && input.recoveryEnvelope !== null && !isValidKeyEnvelope(input.recoveryEnvelope))) {
     throw new IdentityServiceError('A valid public key, passphrase envelope, and recovery envelope are required', 400);
   }
-  const keyId = computeKeyId(input.publicKeyPem);
+}
+
+export async function createManagerIdentity(
+  database: IdentityDatabase,
+  uid: string,
+  input: { publicKeyPem: unknown; passphraseEnvelope: unknown; recoveryEnvelope?: unknown },
+): Promise<ManagerIdentityRecord> {
+  assertValidIdentityInput(input);
+  const publicKeyPem = input.publicKeyPem as string;
+  const passphraseEnvelope = input.passphraseEnvelope as KeyEnvelope;
+  const keyId = computeKeyId(publicKeyPem);
   const existing = await getCurrentIdentityForUser(database, uid);
   if (existing) throw new IdentityServiceError('This manager already has a cryptographic identity', 409);
   const isOwner = await isDesignatedOwner(database, uid);
@@ -340,12 +399,51 @@ export async function createManagerIdentity(
     `INSERT INTO manager_identities (id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations)
      VALUES ($1,$2,$3,$4,$5,'current',$6,$7,$8,$9,$10,$11,$12,$13) RETURNING ${IDENTITY_COLUMNS}`,
     [
-      randomUUID(), uid, input.publicKeyPem, keyId, isOwner,
-      input.passphraseEnvelope.encryptedPrivateKey, input.passphraseEnvelope.salt, input.passphraseEnvelope.iv, input.passphraseEnvelope.kdfIterations,
+      randomUUID(), uid, publicKeyPem, keyId, isOwner,
+      passphraseEnvelope.encryptedPrivateKey, passphraseEnvelope.salt, passphraseEnvelope.iv, passphraseEnvelope.kdfIterations,
       recovery?.encryptedPrivateKey ?? null, recovery?.salt ?? null, recovery?.iv ?? null, recovery?.kdfIterations ?? null,
     ],
   );
   if (!result.rows[0]) throw new IdentityServiceError('Could not create the manager identity', 503);
+  return identityRecordFromRow(result.rows[0]);
+}
+
+/**
+ * Create the pending successor owner identity for exceptional recovery (#70).
+ * The successor belongs to the same owner account as the current identity,
+ * which stays current (and authoritative) until a verified recovery rewrap
+ * commits: the commit retires the old identity material and promotes this
+ * successor in the same transaction. One pending successor per owner.
+ */
+export async function createSuccessorOwnerIdentity(
+  database: IdentityDatabase,
+  uid: string,
+  input: { publicKeyPem: unknown; passphraseEnvelope: unknown; recoveryEnvelope?: unknown },
+): Promise<ManagerIdentityRecord> {
+  assertValidIdentityInput(input);
+  if (!(await isDesignatedOwner(database, uid))) {
+    throw new IdentityServiceError('Only the designated owner may create a successor owner identity', 403);
+  }
+  if (!(await getCurrentIdentityForUser(database, uid))) {
+    throw new IdentityServiceError('Create the initial owner identity before a successor', 409);
+  }
+  if (await getPendingSuccessorIdentity(database, uid)) {
+    throw new IdentityServiceError('A successor owner identity is already pending for this owner', 409);
+  }
+  const publicKeyPem = input.publicKeyPem as string;
+  const passphraseEnvelope = input.passphraseEnvelope as KeyEnvelope;
+  const keyId = computeKeyId(publicKeyPem);
+  const recovery = isValidKeyEnvelope(input.recoveryEnvelope) ? input.recoveryEnvelope : null;
+  const result = await database.query(
+    `INSERT INTO manager_identities (id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations)
+     VALUES ($1,$2,$3,$4,TRUE,'pending',$5,$6,$7,$8,$9,$10,$11,$12) RETURNING ${IDENTITY_COLUMNS}`,
+    [
+      randomUUID(), uid, publicKeyPem, keyId,
+      passphraseEnvelope.encryptedPrivateKey, passphraseEnvelope.salt, passphraseEnvelope.iv, passphraseEnvelope.kdfIterations,
+      recovery?.encryptedPrivateKey ?? null, recovery?.salt ?? null, recovery?.iv ?? null, recovery?.kdfIterations ?? null,
+    ],
+  );
+  if (!result.rows[0]) throw new IdentityServiceError('Could not create the successor owner identity', 503);
   return identityRecordFromRow(result.rows[0]);
 }
 
@@ -519,6 +617,13 @@ function validateExpectedKeyHashes(value: unknown, sessionIds: string[]): Record
  * Prepare a rewrap operation. Owner-only on the server. For manager removal the
  * account is disabled immediately here, while the crypto identity stays current
  * (and old wraps stay authoritative) until verification and commit retire it.
+ *
+ * Exceptional owner recovery (`kind: 'recovery'`, #70) additionally requires:
+ * the retiring identity is the designated owner's current identity, the
+ * target set contains that owner's pending successor identity, and the
+ * advance master-recovery agreement was recorded at provisioning. The old
+ * identity is not retired here; only the verified commit retires it and
+ * promotes the successor.
  */
 export async function prepareRewrapOperation(
   database: IdentityDatabase,
@@ -528,6 +633,7 @@ export async function prepareRewrapOperation(
     targetManagerIdentityIds: unknown;
     sessionIds: unknown;
     retireManagerIdentityId?: unknown;
+    successorOwnerIdentityId?: unknown;
     expectedKeyHashes?: unknown;
   },
 ): Promise<RewrapOperationSummary> {
@@ -555,21 +661,56 @@ export async function prepareRewrapOperation(
   if (retireManagerIdentityId !== null && (typeof retireManagerIdentityId !== 'string' || targetManagerIdentityIds.includes(retireManagerIdentityId))) {
     throw new IdentityServiceError('The retiring identity must not be in the target set', 400);
   }
-  const expectedKeyHashes = validateExpectedKeyHashes(input.expectedKeyHashes, sessionIds);
-  for (const targetId of targetManagerIdentityIds) {
-    const target = await getIdentityById(database, targetId);
-    if (!target || target.status !== 'current') throw new IdentityServiceError(`Target manager identity is not current: ${targetId}`, 400);
+  const successorOwnerIdentityId = input.successorOwnerIdentityId === undefined || input.successorOwnerIdentityId === null
+    ? null : input.successorOwnerIdentityId;
+  if (successorOwnerIdentityId !== null &&
+    (typeof successorOwnerIdentityId !== 'string' || !targetManagerIdentityIds.includes(successorOwnerIdentityId))) {
+    throw new IdentityServiceError('The successor owner identity must be in the target set', 400);
   }
+  const expectedKeyHashes = validateExpectedKeyHashes(input.expectedKeyHashes, sessionIds);
   let retireRecord: ManagerIdentityRecord | null = null;
   if (retireManagerIdentityId) {
     retireRecord = await getIdentityById(database, retireManagerIdentityId as string);
     if (!retireRecord || retireRecord.status !== 'current') throw new IdentityServiceError('Retiring manager identity is not current', 400);
   }
+  if (input.kind === 'recovery') {
+    if (!retireRecord) {
+      throw new IdentityServiceError('Exceptional owner recovery must retire the old owner identity', 400);
+    }
+    if (!retireRecord.isOwner) {
+      throw new IdentityServiceError('Exceptional owner recovery must retire the designated owner identity', 400);
+    }
+    if (!successorOwnerIdentityId) {
+      throw new IdentityServiceError('Exceptional owner recovery requires a successor owner identity', 400);
+    }
+    const successor = await getIdentityById(database, successorOwnerIdentityId as string);
+    if (!successor || successor.status !== 'pending' || successor.firebaseUid !== retireRecord.firebaseUid) {
+      throw new IdentityServiceError('Successor owner identity is not the pending successor for this owner', 400);
+    }
+    const agreement = await getMasterRecoveryAgreement(database, retireRecord.firebaseUid);
+    if (!agreement?.agreedAt) {
+      throw new IdentityServiceError('Exceptional owner recovery requires the advance master-recovery agreement recorded during provisioning', 403);
+    }
+  } else if (successorOwnerIdentityId !== null) {
+    throw new IdentityServiceError('A successor owner identity is only valid for exceptional owner recovery', 400);
+  }
+  for (const targetId of targetManagerIdentityIds) {
+    const target = await getIdentityById(database, targetId);
+    if (!target) throw new IdentityServiceError(`Target manager identity is not current: ${targetId}`, 400);
+    const isSuccessor = input.kind === 'recovery' && targetId === successorOwnerIdentityId;
+    if (target.status === 'pending') {
+      if (!isSuccessor || !retireRecord || target.firebaseUid !== retireRecord.firebaseUid) {
+        throw new IdentityServiceError(`Target manager identity is not current: ${targetId}`, 400);
+      }
+    } else if (target.status !== 'current') {
+      throw new IdentityServiceError(`Target manager identity is not current: ${targetId}`, 400);
+    }
+  }
   const id = randomUUID();
   const result = await database.query(
-    `INSERT INTO rewrap_operations (id,kind,state,initiated_by,target_manager_identity_ids,session_ids,retire_manager_identity_id,session_key_hashes)
-     VALUES ($1,$2,'prepared',$3,$4,$5,$6,$7) RETURNING ${OPERATION_COLUMNS}`,
-    [id, input.kind, actorUid, JSON.stringify(targetManagerIdentityIds), JSON.stringify(sessionIds), retireManagerIdentityId, JSON.stringify(expectedKeyHashes)],
+    `INSERT INTO rewrap_operations (id,kind,state,initiated_by,target_manager_identity_ids,session_ids,retire_manager_identity_id,session_key_hashes,successor_owner_identity_id)
+     VALUES ($1,$2,'prepared',$3,$4,$5,$6,$7,$8) RETURNING ${OPERATION_COLUMNS}`,
+    [id, input.kind, actorUid, JSON.stringify(targetManagerIdentityIds), JSON.stringify(sessionIds), retireManagerIdentityId, JSON.stringify(expectedKeyHashes), successorOwnerIdentityId],
   );
   const operation = operationFromRow(result.rows[0]);
   if (input.kind === 'removal' && retireRecord) {
@@ -786,6 +927,22 @@ export async function commitRewrapOperation(
          WHERE id = $1 AND status = 'current'`,
         [operation.retireManagerIdentityId],
       );
+    }
+    if (operation.kind === 'recovery') {
+      // Only now, with every new wrap verified and durably swapped in above,
+      // the old identity material is gone (retired and blanked) and its
+      // authorization ends: envelope fetches and public-key lists serve only
+      // the promoted successor for this owner account.
+      if (!operation.successorOwnerIdentityId) {
+        throw new IdentityServiceError('Exceptional recovery operation has no successor owner identity', 409);
+      }
+      const promoted = await client.query(
+        "UPDATE manager_identities SET status = 'current', is_owner = TRUE, updated_at = NOW() WHERE id = $1 AND status = 'pending'",
+        [operation.successorOwnerIdentityId],
+      );
+      if (!promoted.rowCount) {
+        throw new IdentityServiceError('Successor owner identity is not pending', 409);
+      }
     }
     await client.query(
       "UPDATE rewrap_operations SET state = 'committed', committed_at = NOW(), updated_at = NOW() WHERE id = $1",

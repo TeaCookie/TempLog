@@ -34,6 +34,8 @@ function ensureRoleSchema(database: pg.Pool) {
       )
     `).then(async () => {
       await database.query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS is_owner BOOLEAN NOT NULL DEFAULT FALSE');
+      await database.query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS master_recovery_agreed_at TIMESTAMPTZ');
+      await database.query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS master_recovery_disclosure_version TEXT');
       await database.query('CREATE UNIQUE INDEX IF NOT EXISTS app_users_single_owner_uidx ON app_users (is_owner) WHERE is_owner');
     });
     try { await ready; next(); }

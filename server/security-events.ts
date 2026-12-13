@@ -35,6 +35,7 @@ export const SIGNIFICANT_SECURITY_ACTIONS = [
   'manager.removed',
   'compromise.reported',
   'owner.recovery',
+  'owner.master-recovery',
   'rewrap.started',
   'rewrap.committed',
   'key.rotation',

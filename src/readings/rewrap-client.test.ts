@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { decryptSession, encryptSession, getManagerKeyId, type EncryptedSession } from './session-crypto.js';
 import {
+  buildMasterRecoveryWraps,
+  runExceptionalOwnerRecovery,
   runRewrapOperation,
   verifyOwnRewrapWraps,
   type RewrapApi,
@@ -68,6 +70,7 @@ class FakeRewrapApi implements RewrapApi {
         targetManagerIdentityIds: body!.targetManagerIdentityIds as string[],
         sessionIds: body!.sessionIds as string[],
         retireManagerIdentityId: (body!.retireManagerIdentityId as string | undefined) ?? null,
+        successorOwnerIdentityId: (body!.successorOwnerIdentityId as string | undefined) ?? null,
         sessionKeyHashes: body!.expectedKeyHashes as Record<string, string>,
         createdAt: '',
         committedAt: null,
@@ -223,4 +226,102 @@ test('second manager verifies their own wrap before owner commit, without payloa
   const updated = api.sessions.get(sessionId)!;
   assert.equal(updated.ciphertext, retained.ciphertext);
   assert.deepEqual(await decryptSession(updated, second.privateKeyPem, { managerIdentityId: second.managerIdentityId }), payload);
+});
+
+test('master recovery wraps rewrap retained sessions for successor and remaining managers without touching payloads', async () => {
+  const oldOwner = await makeManager('manager-old-owner');
+  const master = await makeManager('master-recovery');
+  const successor = await makeManager('manager-successor-owner');
+  const remaining = await makeManager('manager-remaining');
+  // Retained session carries a wrap the operator can unwrap with the offline
+  // master-key capability, alongside the old owner's own wrap.
+  const retained = await encryptSession(payload, [
+    { managerIdentityId: oldOwner.managerIdentityId, publicKeyPem: oldOwner.publicKeyPem },
+    { managerIdentityId: master.managerIdentityId, publicKeyPem: master.publicKeyPem },
+  ]);
+  const records = [{ id: sessionId, envelope: retained }];
+  const built = await buildMasterRecoveryWraps({
+    operatorPrivateKeyPem: master.privateKeyPem,
+    sourceManagerIdentityId: master.managerIdentityId,
+    targetManagers: [
+      { managerIdentityId: successor.managerIdentityId, publicKeyPem: successor.publicKeyPem },
+      { managerIdentityId: remaining.managerIdentityId, publicKeyPem: remaining.publicKeyPem },
+    ],
+    sessions: records,
+  });
+  assert.equal(built.wraps.length, 2);
+  assert.ok(built.expectedKeyHashes[sessionId]);
+  assert.ok(built.wraps.every(wrap => wrap.sessionId === sessionId && wrap.wrappedKey.length > 0));
+  // The retired source identity is never a recovery target.
+  await assert.rejects(buildMasterRecoveryWraps({
+    operatorPrivateKeyPem: master.privateKeyPem,
+    sourceManagerIdentityId: master.managerIdentityId,
+    targetManagers: [{ managerIdentityId: master.managerIdentityId, publicKeyPem: master.publicKeyPem }],
+    sessions: records,
+  }), /must not be a recovery target/);
+
+  const rewrapped = { version: 2 as const, iv: retained.iv, ciphertext: retained.ciphertext, wraps: built.wraps };
+  assert.equal(rewrapped.ciphertext, retained.ciphertext);
+  assert.deepEqual(await decryptSession(rewrapped, successor.privateKeyPem, { managerIdentityId: successor.managerIdentityId }), payload);
+  assert.deepEqual(await decryptSession(rewrapped, remaining.privateKeyPem, { managerIdentityId: remaining.managerIdentityId }), payload);
+  // The old owner's key no longer opens the session.
+  await assert.rejects(decryptSession(rewrapped, oldOwner.privateKeyPem), /operation failed|could not|no session|decrypt/i);
+  await assert.rejects(decryptSession(rewrapped, oldOwner.privateKeyPem, { managerIdentityId: oldOwner.managerIdentityId }), /No session key wrap/);
+});
+
+test('exceptional owner recovery runs offline-unwrap, uploads wraps, verifies per target, then commits', async () => {
+  const oldOwner = await makeManager('manager-old-owner');
+  const successor = await makeManager('manager-successor-owner');
+  const second = await makeManager('manager-second');
+  const retained = await encryptSession(payload, [{ managerIdentityId: oldOwner.managerIdentityId, publicKeyPem: oldOwner.publicKeyPem }]);
+  const records = [{ id: sessionId, envelope: retained }];
+  const api = new FakeRewrapApi(records);
+  const targets = [
+    { managerIdentityId: successor.managerIdentityId, publicKeyPem: successor.publicKeyPem },
+    { managerIdentityId: second.managerIdentityId, publicKeyPem: second.publicKeyPem },
+  ];
+  // Stand-in for the operator's offline master-key capability: a key that
+  // unwraps the old owner's wraps without the old owner's passphrase.
+  const firstRun = await runExceptionalOwnerRecovery(api, {
+    masterPrivateKeyPem: oldOwner.privateKeyPem,
+    sourceManagerIdentityId: oldOwner.managerIdentityId,
+    successorManagerIdentityId: successor.managerIdentityId,
+    targetManagers: targets,
+    sessions: records,
+    retireManagerIdentityId: oldOwner.managerIdentityId,
+  });
+  assert.equal(firstRun.kind, 'recovery');
+  assert.equal(firstRun.successorOwnerIdentityId, successor.managerIdentityId);
+  assert.equal(firstRun.retireManagerIdentityId, oldOwner.managerIdentityId);
+  assert.equal(firstRun.state, 'wraps-uploaded');
+  assert.equal(firstRun.missingVerifications, 2);
+  assert.equal(api.sessions.get(sessionId), retained);
+
+  await verifyOwnRewrapWraps(api, {
+    operationId: firstRun.id,
+    privateKeyPem: successor.privateKeyPem,
+    ownManagerIdentityId: successor.managerIdentityId,
+    expectedKeyHashes: firstRun.sessionKeyHashes,
+  });
+  await verifyOwnRewrapWraps(api, {
+    operationId: firstRun.id,
+    privateKeyPem: second.privateKeyPem,
+    ownManagerIdentityId: second.managerIdentityId,
+    expectedKeyHashes: firstRun.sessionKeyHashes,
+  });
+
+  const committed = await runExceptionalOwnerRecovery(api, {
+    masterPrivateKeyPem: oldOwner.privateKeyPem,
+    sourceManagerIdentityId: oldOwner.managerIdentityId,
+    successorManagerIdentityId: successor.managerIdentityId,
+    targetManagers: targets,
+    sessions: records,
+    retireManagerIdentityId: oldOwner.managerIdentityId,
+    resumeOperationId: firstRun.id,
+  });
+  assert.equal(committed.state, 'committed');
+  const updated = api.sessions.get(sessionId)!;
+  assert.equal(updated.ciphertext, retained.ciphertext);
+  assert.deepEqual(await decryptSession(updated, successor.privateKeyPem, { managerIdentityId: successor.managerIdentityId }), payload);
+  await assert.rejects(decryptSession(updated, oldOwner.privateKeyPem, { managerIdentityId: oldOwner.managerIdentityId }), /No session key wrap/);
 });
