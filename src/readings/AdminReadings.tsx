@@ -18,6 +18,12 @@ import {
   type RevertScope,
   type RewrapApi,
 } from './rewrap-client';
+import {
+  buildCsvExport,
+  buildJsonExport,
+  downloadExport,
+  exportFilename,
+} from './data-export';
 
 type EncryptedSessionRecord = {
   id: string; accountId: string; deviceId: string; hourSlot: string;
@@ -186,6 +192,33 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
     finally { setReverting(''); }
   }
 
+  function exportDecrypted(format: 'csv' | 'json') {
+    if (sessions.length === 0) {
+      setStatus('No decrypted sessions to export. Load sessions first.');
+      return;
+    }
+    try {
+      const exportedAt = new Date().toISOString();
+      const inputs = sessions.map(({ record, payload }) => ({
+        sessionId: record.id,
+        hourSlot: record.hourSlot,
+        payload,
+        voids: voidsBySession[record.id] ?? record.voids,
+      }));
+      const content = format === 'csv'
+        ? buildCsvExport(inputs, { exportedAt })
+        : buildJsonExport(inputs, { exportedAt });
+      downloadExport(
+        content,
+        exportFilename(format, exportedAt),
+        format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8',
+      );
+      setStatus(`Exported ${sessions.length} decrypted session${sessions.length === 1 ? '' : 's'} as ${format.toUpperCase()} on this device. Values, times, rows and doors are included; voided readings are flagged. Nothing was sent to the server.`);
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not export the decrypted sessions.');
+    }
+  }
+
   function cellLabel(state: string, value: number | undefined, voided: boolean): string {
     const label = state === 'value' ? value + ' °C' : state === 'empty' ? 'Empty' : 'Not recorded';
     return voided ? label + ' (void, excluded)' : label;
@@ -238,8 +271,10 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
   return (
     <section className="admin-readings" aria-labelledby="admin-readings-title">
       <h2 id="admin-readings-title">Admin sessions</h2>
-      <p>Complete hourly sessions are fetched as encrypted blobs and decrypted in this browser using your unlocked admin key. The server cannot inspect values or reading history. Void annotations (row and field only, no values) are the one exception: they are stored unencrypted server-side so every manager shares the same void state after finalization.</p>
+      <p>Complete hourly sessions are fetched as encrypted blobs and decrypted in this browser using your unlocked admin key. The server cannot inspect values or reading history. Void annotations (row and field only, no values) are the one exception: they are stored unencrypted server-side so every manager shares the same void state after finalization. Exports are generated here, on this device, from the decrypted sessions in memory.</p>
       <button type="button" disabled={loading} onClick={() => void loadSessions()}>{loading ? 'Loading...' : 'Load sessions'}</button>
+      <button type="button" disabled={loading || sessions.length === 0} title={sessions.length === 0 ? 'Load and decrypt sessions first' : 'Download the decrypted sessions loaded on this device'} onClick={() => exportDecrypted('csv')}>Export CSV</button>
+      <button type="button" disabled={loading || sessions.length === 0} title={sessions.length === 0 ? 'Load and decrypt sessions first' : 'Download the decrypted sessions loaded on this device'} onClick={() => exportDecrypted('json')}>Export JSON</button>
       {managerIdentityId && (
         <button type="button" disabled={rewrapping} onClick={() => void rewrapForAllManagers()}>
           {rewrapping ? 'Rewrapping…' : 'Rewrap retained sessions for all current managers (owner)'}

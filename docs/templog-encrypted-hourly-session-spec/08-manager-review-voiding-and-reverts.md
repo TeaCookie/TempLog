@@ -85,5 +85,22 @@ deleted from it.
     cell that has been reverted remains attached to that cell, which
     now has no reading.
 
+### 8.6 Data export
+
+-   An authorized manager exports decrypted data from their own device.
+    The export is generated client-side from sessions already decrypted
+    in memory; there is no server export endpoint and the server never
+    reads plaintext readings to build one.
+-   Every exported reading includes its value, recorded time, row
+    number and door ID. Door IDs come from layout versions (issue #28);
+    until a layout maps a row, the door ID is the row
+    number itself.
+-   New exports use the current void state (Section 8.3): voided
+    readings remain in the file, flagged as voided and excluded from
+    counted values. Exports already generated are unchanged snapshots.
+-   An export is a snapshot of the decrypted data at generation time.
+    Revoking manager access later cannot claw back an export a manager
+    already downloaded (Section 1).
+
 ------------------------------------------------------------------------
 

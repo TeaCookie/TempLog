@@ -118,5 +118,14 @@
 -   [ ] Undoing a revert writes the prior payload back as a new
     snapshot version; bulk reverts use the same per-session mechanism.
 
+### Data export
+
+-   [ ] Admin export runs client-side on the manager device from
+    decrypted sessions; no server export endpoint reads plaintext.
+-   [ ] Export includes values, recorded times, row numbers and door
+    IDs for every reading.
+-   [ ] New exports use the current void state; existing exports remain
+    unchanged snapshots.
+
 ------------------------------------------------------------------------
 
