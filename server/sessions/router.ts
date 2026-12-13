@@ -179,7 +179,14 @@ function sessionJson(row: SessionRow) {
   };
 }
 
-export function createSessionsRouter(pool: Pool, requireManager: RequestHandler, requireRecorder: RequestHandler, now: () => Date = () => new Date()): Router {
+export type SessionsRouterOptions = {
+  // Fired once when a session's first encrypted snapshot is stored, so the
+  // push layer can send the #33 new-upload alert. Best effort: failures are
+  // logged and never fail the upload.
+  onSessionArrival?: (sessionId: string) => void | Promise<void>;
+};
+
+export function createSessionsRouter(pool: Pool, requireManager: RequestHandler, requireRecorder: RequestHandler, now: () => Date = () => new Date(), options: SessionsRouterOptions = {}): Router {
   const router = Router();
   let schemaReady: Promise<unknown> | undefined;
   const ensureSchema: RequestHandler = async (_request, response, next) => {
@@ -308,6 +315,15 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
   };
 
   router.use(ensureSchema);
+
+  async function notifySessionArrival(sessionId: string): Promise<void> {
+    if (!options.onSessionArrival) return;
+    try {
+      await options.onSessionArrival(sessionId);
+    } catch (error) {
+      console.error(`Failed to notify session arrival ${sessionId}: ${error instanceof Error ? error.message : 'unknown error'}`);
+    }
+  }
   const enforceRetention: RequestHandler = async (_request, response, next) => {
     try {
       await pool.query("DELETE FROM sessions WHERE hour_slot < NOW() - ($1::int * INTERVAL '1 day')", [SESSION_RETENTION_DAYS]);
@@ -583,6 +599,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
         response.set('Cache-Control', 'no-store').json(draftAckBody(loaded.row));
         return;
       }
+      const firstArrival = !loaded.row.ciphertext;
       const updated = await storeSnapshot(id, request.authUser!.uid, snapshot, nowDate);
       if (!updated) {
         const fresh = await loadSessionForWrite(id, request.authUser!.uid, device.deviceId, nowDate);
@@ -593,6 +610,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
         response.status(409).json({ error: 'This snapshot conflicts with the stored session', code: 'snapshot-version-conflict', currentVersion: 'error' in fresh ? undefined : fresh.row.snapshot_version });
         return;
       }
+      if (firstArrival) await notifySessionArrival(id);
       response.set('Cache-Control', 'no-store').json(draftAckBody(updated));
     } catch { response.status(503).json({ error: 'Could not save the encrypted session draft' }); }
   };
@@ -618,12 +636,14 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
         const conflict = versionConflict(row, snapshot.snapshotVersion, snapshot.ciphertext);
         if (conflict) { response.status(409).json(conflict); return; }
         if (snapshot.snapshotVersion > row.snapshot_version) {
+          const firstArrival = !row.ciphertext;
           const stored = await storeSnapshot(id, accountUid, snapshot, nowDate);
           if (!stored) {
             response.status(409).json({ error: 'This snapshot conflicts with the stored session', code: 'snapshot-version-conflict', currentVersion: row.snapshot_version });
             return;
           }
           row = stored;
+          if (firstArrival) await notifySessionArrival(id);
         }
       }
       if (row.recording_status === 'draft') {
