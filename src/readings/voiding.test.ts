@@ -78,6 +78,12 @@ test('voidKeySet honors restored annotations and summarize ignores empty and mis
   ]);
   assert.equal(voids.has(cellKey(2, 'temp')), false);
   assert.equal(voids.has(cellKey(1, 'temp')), true);
+  // Order matters both ways: a later voided entry re-voids the cell.
+  const reVoided = voidKeySet([
+    { row: 2, field: 'temp', voided: false },
+    { row: 2, field: 'temp', voided: true },
+  ]);
+  assert.equal(isVoided(reVoided, 2, 'temp'), true);
   const summary = summarizeSession(payload, voids);
   assert.equal(summary.temp.counted, 1);
   assert.equal(summary.temp.voidedValues, 0);
