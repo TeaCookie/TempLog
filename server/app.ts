@@ -1,7 +1,7 @@
 import express from 'express';
 import pg from 'pg';
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
-import { createPushRouter } from './push/router.js';
+import { createPushRouter, notifyManagerNewUpload, type PushSend } from './push/router.js';
 import { createReadingsRouter } from './readings/router.js';
 import { createSessionsRouter } from './sessions/router.js';
 import { createSecurityRouter } from './security/router.js';
@@ -115,6 +115,8 @@ export function requireManager(auth: AuthService, database: pg.Pool): RequestHan
 export type CreateAppOptions = {
   mailProvider?: MailProvider;
   now?: () => Date;
+  // Web Push sender override (tests); defaults to VAPID web-push delivery.
+  pushSend?: PushSend;
 };
 
 export function createApp(auth: AuthService, database: pg.Pool = pool, options: CreateAppOptions = {}) {
@@ -142,11 +144,14 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
   // routing. Handlers still enforce their exact field sizes.
   app.use(express.json({ limit: '16mb' }));
   app.use(ensureRoleSchema(database));
-  app.use('/api/push', createPushRouter(database));
+  const pushDeps = { requireUser: requireAuthenticatedUser, requireManager: requireManagerUser, now, sendPush: options.pushSend };
+  app.use('/api/push', createPushRouter(database, pushDeps));
   app.use('/api/readings', createReadingsRouter(database, requireManagerUser, requireAuthenticatedUser, async (actor, outcome) => {
     await recordEvent({ actorUid: actor.uid, actorEmail: actor.email, targetUid: actor.uid, action: 'envelope.fetch', outcome });
   }));
-  const sessionsRouter = createSessionsRouter(database, requireManagerUser, requireRole(auth, database, 'recorder'), () => clock.now());
+  const sessionsRouter = createSessionsRouter(database, requireManagerUser, requireRole(auth, database, 'recorder'), () => clock.now(), {
+    onSessionArrival: async (sessionId) => { await notifyManagerNewUpload(database, sessionId, pushDeps); },
+  });
   app.use('/api/sessions', sessionsRouter);
   // Frozen #76 contract mount used by the #67 client.
   app.use('/api/readings/sessions', sessionsRouter);
@@ -202,6 +207,14 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
       targetUid: user.uid, action: 'login.success', outcome: 'success',
     });
     response.status(204).end();
+  });
+  app.get('/api/recorders', requireManagerUser, async (_request, response) => {
+    try {
+      const result = await database.query<{ firebase_uid: string; email: string }>(
+        "SELECT firebase_uid, email FROM app_users WHERE role = 'recorder' AND active = TRUE ORDER BY email",
+      );
+      response.json({ recorders: result.rows.map(row => ({ uid: row.firebase_uid, email: row.email })) });
+    } catch { response.status(503).json({ error: 'Could not load recorder accounts' }); }
   });
   app.post('/api/recorders', requireManagerUser, async (request, response) => {
     if (!auth.createRecorder) { response.status(501).json({ error: 'Recorder account creation is not available' }); return; }
