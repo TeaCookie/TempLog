@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   buildSnapshotPayload,
+  commitLocalCells,
   createBrowserLocalSessionStore,
   createLocalSessionStore,
   filterCellToWindow,
   probeBrowserLocalSessionStorage,
   probeLocalSessionStorage,
+  queueLocalFinish,
   UnsupportedLocalSessionStorageError,
   type LocalSessionState,
   type LocalSessionStorageAdapter,
@@ -263,4 +265,85 @@ test('a server-blocked snapshot version survives reload in encrypted storage (#6
   const legacy = sampleState();
   await store.save(deviceId, legacy);
   assert.deepEqual(await store.load(deviceId), legacy);
+});
+
+const pending = { version: 1 as const, wrappedKey: 'W', iv: 'I', ciphertext: 'C' };
+
+function filledCells(row: number, value: number): LocalSessionState['cells'] {
+  const cells: LocalSessionState['cells'] = Array.from({ length: 50 }, () => ({}));
+  cells[row] = {
+    temp: {
+      state: 'value', value,
+      history: [{ state: 'value', value, recordedAt: '2026-12-07T12:05:00.000Z' }],
+    },
+  };
+  return cells;
+}
+
+test('offline commits bump the monotonic version and clear pending/blocked sync state (#21)', () => {
+  // Fully synced at v2, then the signal drops: each local commit queues.
+  const synced: LocalSessionState = {
+    ...sampleState(), snapshotVersion: 2, lastSyncedVersion: 2,
+    pendingEnvelope: pending, syncBlockedVersion: 2,
+  };
+  const once = commitLocalCells(synced, filledCells(1, -20.5));
+  assert.equal(once.snapshotVersion, 3);
+  assert.equal(once.lastSyncedVersion, 2);
+  assert.equal(once.pendingEnvelope, null);
+  assert.equal(once.syncBlockedVersion, undefined);
+  assert.equal(once.finishRequested, false);
+  assert.equal(once.sessionId, synced.sessionId);
+  // Versions keep climbing monotonically while offline; the synced
+  // watermark never moves without a server ack.
+  const twice = commitLocalCells(once, filledCells(2, -19.5));
+  const thrice = commitLocalCells(twice, filledCells(3, -18.5));
+  assert.deepEqual([twice.snapshotVersion, thrice.snapshotVersion, thrice.lastSyncedVersion], [4, 5, 2]);
+  // Re-applying the same transition yields the same version (retry-safe).
+  assert.equal(commitLocalCells(synced, filledCells(1, -20.5)).snapshotVersion, once.snapshotVersion);
+});
+
+test('queued Finish seals the session, is idempotent, and keeps the snapshot version (#21)', () => {
+  const recording = commitLocalCells(sampleState(), filledCells(0, -15.4));
+  const queued = queueLocalFinish(recording);
+  assert.equal(queued.finishRequested, true);
+  assert.equal(queued.snapshotVersion, recording.snapshotVersion);
+  assert.deepEqual(queued.cells, recording.cells);
+  // Retrying Finish (e.g. after reload) changes nothing further.
+  assert.deepEqual(queueLocalFinish(queued), queued);
+  // No further edits are accepted into a sealed session.
+  assert.throws(() => commitLocalCells(queued, filledCells(1, -1)), /finished on this phone/);
+});
+
+test('offline commit, offline Finish, then reload resumes the sealed encrypted queue (#21)', async () => {
+  const { adapter, snapshots } = memoryAdapter();
+  const store = createLocalSessionStore(adapter);
+  const created: LocalSessionState = {
+    ...sampleState(), snapshotVersion: 0, lastSyncedVersion: 0, pendingEnvelope: null, syncedEnvelope: null,
+  };
+  await store.save(deviceId, created);
+  let state = commitLocalCells(created, filledCells(0, -15.4));
+  await store.save(deviceId, state);
+  state = commitLocalCells(state, filledCells(1, -20.5));
+  await store.save(deviceId, state);
+  state = queueLocalFinish(state);
+  await store.save(deviceId, state);
+  assert.equal(snapshots.get(deviceId)!.snapshotVersion, 2);
+  // Reload/restart on the registered device: the sealed queue decrypts
+  // with the persisted device key, versions and Finish intact. (Compare
+  // against the JSON-normalized state: persistence drops undefined keys.)
+  const reloaded = await createLocalSessionStore(adapter).load(deviceId);
+  assert.deepEqual(reloaded, JSON.parse(JSON.stringify(state)) as LocalSessionState);
+  assert.equal(reloaded!.finishRequested, true);
+  assert.notEqual(reloaded!.snapshotVersion, reloaded!.lastSyncedVersion);
+  // Only the latest complete replacement uploads: 50 rows, latest cells.
+  const payload = buildSnapshotPayload(reloaded!);
+  assert.equal(payload.rows.length, 50);
+  assert.equal(payload.rows[0].temp.state, 'not-recorded');
+  assert.deepEqual(payload.rows[1].temp, {
+    state: 'value', value: -20.5,
+    history: [{ state: 'value', value: -20.5, recordedAt: '2026-12-07T12:05:00.000Z' }],
+  });
+  for (const secret of ['-20.5', '20.5', '-15.4', reloaded!.sessionId, reloaded!.hourSlot]) {
+    assert.equal(JSON.stringify([...snapshots.values()]).includes(secret), false, `plaintext leaked at rest: ${secret}`);
+  }
 });

@@ -11,6 +11,29 @@
  *   take-over device case where another device owns the slot.
  */
 
+/**
+ * Offline sync schedule (#21): a local commit syncs after a short debounce
+ * so rapid cell entries coalesce into one complete-replacement upload; a
+ * 60-second heartbeat retries whatever is still queued while the recorder
+ * stays online; reconnect (load, sign-in/trust ready, `online` event)
+ * syncs immediately. Lengthen the heartbeat rather than switching to
+ * incremental uploads if bandwidth becomes a concern (spec Section 4.2).
+ */
+export const SYNC_DEBOUNCE_MS = 2_000;
+export const SYNC_HEARTBEAT_MS = 60_000;
+
+export type SyncTrigger = 'save' | 'heartbeat' | 'reconnect';
+
+/**
+ * Whether `trigger` should start a sync attempt. A save always schedules
+ * one (the caller just committed, so work is pending by construction);
+ * heartbeat and reconnect attempts run only when the encrypted local
+ * queue still holds unsynchronized work.
+ */
+export function syncDue(trigger: SyncTrigger, hasPendingWork: boolean): boolean {
+  return trigger === 'save' || hasPendingWork;
+}
+
 export type SessionAckBody = {
   ack?: string;
   draftAck?: boolean;
