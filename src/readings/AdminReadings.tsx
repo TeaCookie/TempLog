@@ -12,6 +12,12 @@ import {
   type VoidAuditEntry,
 } from './voiding';
 import {
+  buildDayGraphReadings,
+  dayGraphBounds,
+  dayGraphFieldPoints,
+  utcDayKey,
+} from './day-graph';
+import {
   runRevertUndo,
   runSessionRevert,
   runRewrapOperation,
@@ -24,6 +30,27 @@ import {
   downloadExport,
   exportFilename,
 } from './data-export';
+import { HistoryGraph } from './HistoryGraph';
+import { isSessionPayload } from './history-graph';
+import { fetchDecryptedLayouts } from './layout-store';
+import {
+  annotateSessionRows,
+  groupByHousing,
+  resolveRowDoor,
+  type LayoutVersion,
+} from './layouts';
+import {
+  countOutOfRangeReadings,
+  highlightForRow,
+  type DoorIdResolver,
+  type UnitTypesConfig,
+} from './unit-types';
+import {
+  buildHourlySeries,
+  formatHourlyPoint,
+  type HourlyPoint,
+  type HourlySessionInput,
+} from './hourly-view';
 
 type EncryptedSessionRecord = {
   id: string; accountId: string; deviceId: string; hourSlot: string;
@@ -32,20 +59,17 @@ type EncryptedSessionRecord = {
   voids?: VoidAnnotation[];
 };
 
-function isSessionPayload(value: unknown): value is SessionPayload {
-  if (!value || typeof value !== 'object') return false;
-  const payload = value as Partial<SessionPayload>;
-  return payload.version === 1 && typeof payload.hourSlot === 'string' && Array.isArray(payload.rows) &&
-    payload.rows.length === 50 && payload.rows.every((row, index) =>
-      row && row.number === index + 1 && row.temp && row.product &&
-      Array.isArray(row.temp.history) && Array.isArray(row.product.history));
-}
-
 function formatAverage(average: number | null): string {
   return average === null ? 'no counted readings' : average.toFixed(1) + ' °C';
 }
 
-export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKeyPem: string; managerIdentityId?: string }) {
+export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfig, resolveDoorId }: {
+  privateKeyPem: string;
+  managerIdentityId?: string;
+  /** Decrypted private unit types + limits (#29); highlighting also needs the #28 door resolver. */
+  unitTypesConfig?: UnitTypesConfig | null;
+  resolveDoorId?: DoorIdResolver;
+}) {
   const [sessions, setSessions] = React.useState<Array<{ record: EncryptedSessionRecord; payload: SessionPayload }>>([]);
   const [voidsBySession, setVoidsBySession] = React.useState<Record<string, VoidAnnotation[]>>({});
   const [auditByCell, setAuditByCell] = React.useState<Record<string, VoidAuditEntry[]>>({});
@@ -54,9 +78,18 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
   const [loading, setLoading] = React.useState(false);
   const [rewrapping, setRewrapping] = React.useState(false);
   const [reverting, setReverting] = React.useState('');
+  const [graphDay, setGraphDay] = React.useState(() => new Date().toISOString().slice(0, 10));
+  const [graphRow, setGraphRow] = React.useState(1);
+  const [layouts, setLayouts] = React.useState<LayoutVersion[]>([]);
+  const [view, setView] = React.useState<'exact' | 'hourly'>('exact');
+  const [hourlyRow, setHourlyRow] = React.useState(1);
+  // #29 highlighting resolves doors through the #28 layouts loaded below
+  // unless the caller supplied its own resolver.
+  const effectiveResolveDoorId: DoorIdResolver = resolveDoorId
+    ?? ((rowNumber, hourSlot) => resolveRowDoor(layouts, hourSlot, rowNumber)?.doorId ?? undefined);
 
   async function loadSessions() {
-    setLoading(true); setStatus(''); setSessions([]); setVoidsBySession({}); setAuditByCell({});
+    setLoading(true); setStatus(''); setSessions([]); setVoidsBySession({}); setAuditByCell({}); setLayouts([]);
     try {
       const token = await getApiToken();
       if (!token) throw new Error('Your sign-in has expired.');
@@ -74,6 +107,13 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
       }));
       const valid = decrypted.filter((item): item is { record: EncryptedSessionRecord; payload: SessionPayload } => item !== null);
       setSessions(valid);
+      // Default the day graph to the UTC day of the newest loaded session.
+      const latestDay = valid
+        .map(({ record }) => utcDayKey(record.hourSlot))
+        .filter((day): day is string => day !== null)
+        .sort()
+        .pop();
+      if (latestDay) setGraphDay(latestDay);
       // Join current void annotations at presentation time. The list payload
       // carries them; fall back to the per-session endpoint for older servers.
       const initialVoids: Record<string, VoidAnnotation[]> = {};
@@ -86,10 +126,22 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
         } catch { initialVoids[record.id] = []; }
       }));
       setVoidsBySession(initialVoids);
+      // Layouts are fetched and decrypted here, on the manager device
+      // only; failure degrades to row numbers without hiding sessions.
+      let layoutNote = '';
+      try {
+        const loadedLayouts = await fetchDecryptedLayouts(makeApi(token), { privateKeyPem, managerIdentityId });
+        setLayouts(loadedLayouts.layouts);
+        if (loadedLayouts.failed > 0) {
+          layoutNote = ' ' + loadedLayouts.failed + ' layout version(s) could not be decrypted.';
+        }
+      } catch {
+        layoutNote = ' Layouts could not be loaded, so rows are shown by number only.';
+      }
       const failed = result.sessions.length - valid.length;
-      setStatus(result.sessions.length === 0 ? 'No sessions stored yet.' :
+      setStatus((result.sessions.length === 0 ? 'No sessions stored yet.' :
         failed === 0 ? valid.length + ' encrypted session' + (valid.length === 1 ? '' : 's') + ' decrypted.' :
-        valid.length + ' of ' + result.sessions.length + ' sessions decrypted. ' + failed + ' could not be decrypted; encrypted sessions remain stored.');
+        valid.length + ' of ' + result.sessions.length + ' sessions decrypted. ' + failed + ' could not be decrypted; encrypted sessions remain stored.') + layoutNote);
     } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not decrypt stored sessions.'); }
     finally { setLoading(false); }
   }
@@ -268,6 +320,54 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
     } finally { setRewrapping(false); }
   }
 
+  const graphPoints = React.useMemo(() => buildDayGraphReadings(
+    sessions.map(({ record, payload }) => ({
+      sessionId: record.id,
+      accountId: record.accountId,
+      hourSlot: record.hourSlot,
+      payload,
+      voids: voidsBySession[record.id] ?? record.voids,
+    })),
+    { day: graphDay, row: graphRow },
+  ), [sessions, voidsBySession, graphDay, graphRow]);
+  const graphBounds = dayGraphBounds(graphPoints);
+  const graphWidth = 640;
+  const graphHeight = 240;
+  const graphPad = { left: 48, right: 16, top: 16, bottom: 32 };
+  const paddedBounds = React.useMemo(() => {
+    if (!graphBounds) return null;
+    const timeSpan = graphBounds.maxTimeMs - graphBounds.minTimeMs;
+    const valueSpan = graphBounds.maxValue - graphBounds.minValue;
+    const timePad = timeSpan > 0 ? timeSpan * 0.02 : 30 * 60 * 1000;
+    const valuePad = valueSpan > 0 ? valueSpan * 0.1 : 1;
+    return {
+      minTimeMs: graphBounds.minTimeMs - timePad,
+      maxTimeMs: graphBounds.maxTimeMs + timePad,
+      minValue: graphBounds.minValue - valuePad,
+      maxValue: graphBounds.maxValue + valuePad,
+    };
+  }, [graphBounds]);
+  function projectGraphPoint(point: { timeMs: number; value: number | null }) {
+    if (!paddedBounds || point.value === null) return null;
+    const x = graphPad.left + (point.timeMs - paddedBounds.minTimeMs) / (paddedBounds.maxTimeMs - paddedBounds.minTimeMs) * (graphWidth - graphPad.left - graphPad.right);
+    const y = graphPad.top + (1 - (point.value - paddedBounds.minValue) / (paddedBounds.maxValue - paddedBounds.minValue)) * (graphHeight - graphPad.top - graphPad.bottom);
+    return { x, y };
+  }
+  const graphLine = (field: ReadingField) => dayGraphFieldPoints(graphPoints, field)
+    .filter(point => point.kind === 'value')
+    .map(point => { const projected = projectGraphPoint(point); return projected ? `${projected.x},${projected.y}` : ''; })
+    .filter(Boolean)
+    .join(' ');
+  const hourlyInputs: HourlySessionInput[] = sessions.map(({ record, payload }) => ({
+    sessionId: record.id,
+    hourSlot: record.hourSlot,
+    payload,
+    voids: voidKeySet(voidsBySession[record.id] ?? record.voids),
+  }));
+  const hourlySeries = buildHourlySeries(hourlyInputs, hourlyRow);
+  const hourlyPointStyle = (point: HourlyPoint) =>
+    point.kind !== 'gap' && point.voided ? { opacity: 0.45 } : undefined;
+
   return (
     <section className="admin-readings" aria-labelledby="admin-readings-title">
       <h2 id="admin-readings-title">Admin sessions</h2>
@@ -275,26 +375,136 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
       <button type="button" disabled={loading} onClick={() => void loadSessions()}>{loading ? 'Loading...' : 'Load sessions'}</button>
       <button type="button" disabled={loading || sessions.length === 0} title={sessions.length === 0 ? 'Load and decrypt sessions first' : 'Download the decrypted sessions loaded on this device'} onClick={() => exportDecrypted('csv')}>Export CSV</button>
       <button type="button" disabled={loading || sessions.length === 0} title={sessions.length === 0 ? 'Load and decrypt sessions first' : 'Download the decrypted sessions loaded on this device'} onClick={() => exportDecrypted('json')}>Export JSON</button>
+      <HistoryGraph privateKeyPem={privateKeyPem} managerIdentityId={managerIdentityId} />
       {managerIdentityId && (
         <button type="button" disabled={rewrapping} onClick={() => void rewrapForAllManagers()}>
           {rewrapping ? 'Rewrapping…' : 'Rewrap retained sessions for all current managers (owner)'}
         </button>
       )}
+      <p>
+        <button type="button" aria-pressed={view === 'exact'} onClick={() => setView('exact')}>Exact view</button>{' '}
+        <button type="button" aria-pressed={view === 'hourly'} onClick={() => setView('hourly')}>Hourly view</button>{' '}
+        <label htmlFor="hourly-row">Row</label>{' '}
+        <select id="hourly-row" value={hourlyRow} onChange={event => setHourlyRow(Number(event.target.value))}>
+          {Array.from({ length: 50 }, (_, index) => index + 1).map(rowNumber => (
+            <option key={rowNumber} value={rowNumber}>{rowNumber}</option>
+          ))}
+        </select>
+      </p>
       <p role="status">{status}</p>
-      {sessions.map(({ record, payload }) => {
+      <section className="day-graph" aria-label="Day graph for chosen row">
+        <h3>Day graph for chosen row (exact view)</h3>
+        <p>Temp and product lines for one row over one UTC day. Exact view shows every reading, including readings from two recorders in the same hour. Voided readings stay visible but faded and excluded; empty product is distinct from missed.</p>
+        <div className="day-graph-controls">
+          <label htmlFor="day-graph-day">Day</label>
+          <input
+            id="day-graph-day"
+            type="date"
+            value={graphDay}
+            onChange={event => setGraphDay(event.target.value)}
+          />
+          <label htmlFor="day-graph-row">Row</label>
+          <select
+            id="day-graph-row"
+            value={graphRow}
+            onChange={event => setGraphRow(Number(event.target.value))}
+          >
+            {Array.from({ length: 50 }, (_, index) => (
+              <option key={index + 1} value={index + 1}>{index + 1}</option>
+            ))}
+          </select>
+        </div>
+        {sessions.length === 0 ? (
+          <p>Load sessions to see the day graph.</p>
+        ) : graphPoints.length === 0 ? (
+          <p>No readings for row {graphRow} on {graphDay}.</p>
+        ) : (
+          <>
+            <p>
+              Temp ({dayGraphFieldPoints(graphPoints, 'temp').length} readings) · Product ({dayGraphFieldPoints(graphPoints, 'product').length} readings) · {new Set(graphPoints.map(point => point.accountId)).size} recorder(s)
+            </p>
+            {paddedBounds && (
+              <svg className="day-graph-svg" viewBox={`0 0 ${graphWidth} ${graphHeight}`} role="img" aria-label={`Day graph for row ${graphRow} on ${graphDay}`}>
+                {graphLine('temp') && <polyline points={graphLine('temp')} fill="none" stroke="#b91c1c" strokeWidth="2" />}
+                {graphLine('product') && <polyline points={graphLine('product')} fill="none" stroke="#1d4ed8" strokeWidth="2" strokeDasharray="6 3" />}
+                {graphPoints.map((point, index) => {
+                  const label = `${point.field === 'temp' ? 'Temp' : 'Product'} ${point.kind === 'value' ? `${point.value} °C` : 'Empty'} at ${new Date(point.recordedAt).toLocaleString()} from ${point.accountId}${point.voided ? ' (void, excluded)' : ''}`;
+                  if (point.kind === 'empty') {
+                    const x = graphPad.left + (point.timeMs - paddedBounds.minTimeMs) / (paddedBounds.maxTimeMs - paddedBounds.minTimeMs) * (graphWidth - graphPad.left - graphPad.right);
+                    return (
+                      <g key={`${point.sessionId}:${point.field}:${point.recordedAt}:${index}`} opacity={point.voided ? 0.45 : 1}>
+                        <title>{label}</title>
+                        <path d={`M ${x - 5} ${graphHeight - graphPad.bottom - 5} L ${x + 5} ${graphHeight - graphPad.bottom + 5} M ${x + 5} ${graphHeight - graphPad.bottom - 5} L ${x - 5} ${graphHeight - graphPad.bottom + 5}`} stroke={point.field === 'temp' ? '#b91c1c' : '#1d4ed8'} strokeWidth="2" />
+                      </g>
+                    );
+                  }
+                  const projected = projectGraphPoint(point);
+                  if (!projected) return null;
+                  return (
+                    <circle
+                      key={`${point.sessionId}:${point.field}:${point.recordedAt}:${index}`}
+                      cx={projected.x}
+                      cy={projected.y}
+                      r="4"
+                      fill={point.field === 'temp' ? '#b91c1c' : '#1d4ed8'}
+                      fillOpacity={point.voided ? 0.25 : 1}
+                      stroke={point.field === 'temp' ? '#b91c1c' : '#1d4ed8'}
+                      strokeWidth={point.voided ? 2 : 0}
+                      opacity={point.voided ? 0.45 : 1}
+                    >
+                      <title>{label}</title>
+                    </circle>
+                  );
+                })}
+              </svg>
+            )}
+            <ul aria-label="Exact readings for chosen row">
+              {graphPoints.map((point, index) => (
+                <li key={`${point.sessionId}:${point.field}:${point.recordedAt}:${index}`} style={point.voided ? { opacity: 0.45 } : undefined}>
+                  {new Date(point.recordedAt).toLocaleString()} · {point.field === 'temp' ? 'Temp' : 'Product'}: {point.kind === 'value' ? `${point.value} °C` : 'Empty'} · {point.accountId}{point.voided ? ' (void, excluded)' : ''}
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </section>
+      {view === 'exact' && sessions.map(({ record, payload }) => {
         const voids = voidKeySet(voidsBySession[record.id] ?? record.voids);
         const summary = summarizeSession(payload, voids);
         const finalized = record.recordingStatus === 'finalized';
+        // Join the layout version effective at this session's hour slot:
+        // row numbers become permanent doors/housings for display, so a
+        // renumbered door keeps its earlier readings.
+        const annotatedRows = annotateSessionRows(payload.rows, payload.hourSlot, layouts);
+        const annotationByRow = new Map(annotatedRows.map(row => [row.number, row]));
+        const housingGroups = groupByHousing(
+          annotatedRows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded'),
+        ).filter(group => group.housingId !== null);
+        // Highlighted limits (#29): pure presentation over decrypted values.
+        // Voided readings are excluded (see voiding.ts) and never counted.
+        const outOfRangeCount = unitTypesConfig
+          ? countOutOfRangeReadings(payload, unitTypesConfig, effectiveResolveDoorId, voids)
+          : null;
         return (
           <section key={record.id} aria-label={'Session ' + record.hourSlot}>
             <h3>{new Date(record.hourSlot).toLocaleString()} · {record.recordingStatus} · sync {record.syncStatus}</h3>
             <p>{payload.rows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded').length} rows with entries</p>
+            {layouts.length > 0 && housingGroups.length > 0 && (
+              <p>
+                Housing groups: {housingGroups.map(group =>
+                  `${group.housingLabel ?? group.housingId} (${group.items.length} door${group.items.length === 1 ? '' : 's'} with entries)`,
+                ).join(' · ')}
+              </p>
+            )}
             <p>
               Temp average: {formatAverage(summary.temp.average)} ({summary.temp.counted} counted
               {summary.temp.voidedValues > 0 ? `, ${summary.temp.voidedValues} voided excluded` : ''})
               {' · '}Product average: {formatAverage(summary.product.average)} ({summary.product.counted} counted
               {summary.product.voidedValues > 0 ? `, ${summary.product.voidedValues} voided excluded` : ''})
             </p>
+            {outOfRangeCount !== null && (
+              <p>{outOfRangeCount} reading{outOfRangeCount === 1 ? '' : 's'} out of range for their door's unit type limits.</p>
+            )}
             {!finalized && <p>Voiding and reverts are available after this session is finalized.</p>}
             {finalized && managerIdentityId && (
               <p>
@@ -306,13 +516,25 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
               {payload.rows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded' || isVoided(voids, row.number, 'temp') || isVoided(voids, row.number, 'product')).map(row => (
                 <li key={row.number}>
                   Row {row.number}
+                  {annotationByRow.get(row.number)?.doorId
+                    ? ` · ${annotationByRow.get(row.number)!.doorLabel} · ${annotationByRow.get(row.number)!.housingLabel}`
+                    : layouts.length > 0 ? ' · no door mapping for this date' : ''}
                   {( [['temp', 'Temp', row.temp], ['product', 'Product', row.product]] as Array<[ReadingField, string, SessionPayload['rows'][number]['temp']]> ).map(([field, label, cell]) => {
                     const voided = isVoided(voids, row.number, field);
                     const auditKey = `${record.id}:${cellKey(row.number, field)}`;
                     const audit = auditByCell[auditKey];
+                    const highlight = unitTypesConfig
+                      ? highlightForRow(unitTypesConfig, effectiveResolveDoorId, row.number, payload.hourSlot, field, cell, voided)
+                      : undefined;
+                    const outOfRange = highlight === 'out-of-range';
                     return (
-                      <span key={field} style={voided ? { opacity: 0.45 } : undefined}>
-                        {' · '}{label}: {cellLabel(cell.state, cell.value, voided)}{' '}
+                      <span
+                        key={field}
+                        className={outOfRange ? 'limit-out-of-range' : undefined}
+                        data-out-of-range={outOfRange ? true : undefined}
+                        style={voided ? { opacity: 0.45 } : undefined}
+                      >
+                        {' · '}{label}: {cellLabel(cell.state, cell.value, voided)}{outOfRange ? ' (out of range)' : ''}{' '}
                         <button
                           type="button"
                           disabled={!finalized || busyCell === auditKey}
@@ -367,6 +589,25 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
           </section>
         );
       })}
+      {view === 'hourly' && (
+        <section aria-label="Hourly view">
+          <h3>Hourly view — row {hourlyRow}</h3>
+          <p>Latest reading per hour. Empty means the cooler was marked empty; Gap (missed) means no reading was recorded for that hour.</p>
+          {hourlySeries.length === 0 ? (
+            <p>No sessions loaded yet. Load sessions to see the hourly view.</p>
+          ) : (
+            <ol>
+              {hourlySeries.map(row => (
+                <li key={row.hourSlot} data-hour-slot={row.hourSlot}>
+                  {new Date(row.hourSlot).toLocaleString()}
+                  {' · '}Temp: <span data-kind={row.temp.kind} className={row.temp.kind === 'gap' ? 'hourly-gap' : undefined} style={hourlyPointStyle(row.temp)}>{formatHourlyPoint(row.temp)}</span>
+                  {' · '}Product: <span data-kind={row.product.kind} className={row.product.kind === 'gap' ? 'hourly-gap' : undefined} style={hourlyPointStyle(row.product)}>{formatHourlyPoint(row.product)}</span>
+                </li>
+              ))}
+            </ol>
+          )}
+        </section>
+      )}
     </section>
   );
 }
