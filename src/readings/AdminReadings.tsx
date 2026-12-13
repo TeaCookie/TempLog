@@ -18,6 +18,12 @@ import {
   type RevertScope,
   type RewrapApi,
 } from './rewrap-client';
+import {
+  countOutOfRangeReadings,
+  highlightForRow,
+  type DoorIdResolver,
+  type UnitTypesConfig,
+} from './unit-types';
 
 type EncryptedSessionRecord = {
   id: string; accountId: string; deviceId: string; hourSlot: string;
@@ -39,7 +45,13 @@ function formatAverage(average: number | null): string {
   return average === null ? 'no counted readings' : average.toFixed(1) + ' °C';
 }
 
-export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKeyPem: string; managerIdentityId?: string }) {
+export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfig, resolveDoorId }: {
+  privateKeyPem: string;
+  managerIdentityId?: string;
+  /** Decrypted private unit types + limits (#29); highlighting also needs the #28 door resolver. */
+  unitTypesConfig?: UnitTypesConfig | null;
+  resolveDoorId?: DoorIdResolver;
+}) {
   const [sessions, setSessions] = React.useState<Array<{ record: EncryptedSessionRecord; payload: SessionPayload }>>([]);
   const [voidsBySession, setVoidsBySession] = React.useState<Record<string, VoidAnnotation[]>>({});
   const [auditByCell, setAuditByCell] = React.useState<Record<string, VoidAuditEntry[]>>({});
@@ -250,6 +262,11 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
         const voids = voidKeySet(voidsBySession[record.id] ?? record.voids);
         const summary = summarizeSession(payload, voids);
         const finalized = record.recordingStatus === 'finalized';
+        // Highlighted limits (#29): pure presentation over decrypted values.
+        // Voided readings are excluded (see voiding.ts) and never counted.
+        const outOfRangeCount = unitTypesConfig && resolveDoorId
+          ? countOutOfRangeReadings(payload, unitTypesConfig, resolveDoorId, voids)
+          : null;
         return (
           <section key={record.id} aria-label={'Session ' + record.hourSlot}>
             <h3>{new Date(record.hourSlot).toLocaleString()} · {record.recordingStatus} · sync {record.syncStatus}</h3>
@@ -260,6 +277,9 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
               {' · '}Product average: {formatAverage(summary.product.average)} ({summary.product.counted} counted
               {summary.product.voidedValues > 0 ? `, ${summary.product.voidedValues} voided excluded` : ''})
             </p>
+            {outOfRangeCount !== null && (
+              <p>{outOfRangeCount} reading{outOfRangeCount === 1 ? '' : 's'} out of range for their door's unit type limits.</p>
+            )}
             {!finalized && <p>Voiding and reverts are available after this session is finalized.</p>}
             {finalized && managerIdentityId && (
               <p>
@@ -275,9 +295,18 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
                     const voided = isVoided(voids, row.number, field);
                     const auditKey = `${record.id}:${cellKey(row.number, field)}`;
                     const audit = auditByCell[auditKey];
+                    const highlight = unitTypesConfig && resolveDoorId
+                      ? highlightForRow(unitTypesConfig, resolveDoorId, row.number, payload.hourSlot, field, cell, voided)
+                      : undefined;
+                    const outOfRange = highlight === 'out-of-range';
                     return (
-                      <span key={field} style={voided ? { opacity: 0.45 } : undefined}>
-                        {' · '}{label}: {cellLabel(cell.state, cell.value, voided)}{' '}
+                      <span
+                        key={field}
+                        className={outOfRange ? 'limit-out-of-range' : undefined}
+                        data-out-of-range={outOfRange ? true : undefined}
+                        style={voided ? { opacity: 0.45 } : undefined}
+                      >
+                        {' · '}{label}: {cellLabel(cell.state, cell.value, voided)}{outOfRange ? ' (out of range)' : ''}{' '}
                         <button
                           type="button"
                           disabled={!finalized || busyCell === auditKey}
