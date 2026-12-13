@@ -367,6 +367,37 @@ export function AdminKeySetup() {
     } finally { setBusy(false); }
   }
 
+  // Background out-of-range alerts (#33): enrollment copies the unlocked
+  // key into device-local encrypted storage while unlocked (see
+  // src/push/background-decryption.ts). Limits themselves are owned by
+  // unit types (#29), so enrollment stores the device's current limits
+  // (none configured yet means notices stay generic until limits exist).
+  async function enableBackgroundChecks() {
+    if (!privateKeyPem) return;
+    setBusy(true);
+    setStatus('Enrolling background out-of-range checks on this device…');
+    try {
+      const currentLimits = await backgroundDecryption.getLimits().catch(() => undefined);
+      await backgroundDecryption.enroll(privateKeyPem, currentLimits ?? {});
+      setBackgroundEnrolled(true);
+      setStatus('Background decryption is enrolled on this device. Turn on background out-of-range alerts in the notifications section below for counts; without opt-in, notices only say a session arrived.');
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Background checks could not be enrolled on this device.');
+    } finally { setBusy(false); }
+  }
+
+  async function disableBackgroundChecks() {
+    setBusy(true);
+    setStatus('Turning off background out-of-range checks on this device…');
+    try {
+      await backgroundDecryption.clear();
+      setBackgroundEnrolled(false);
+      setStatus('Background decryption is off on this device. New-upload notices will only say a session arrived.');
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Background checks could not be turned off on this device.');
+    } finally { setBusy(false); }
+  }
+
   async function recoverKey(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!storedKey?.recoveryEncryptedPrivateKey || !storedKey.recoverySalt ||
@@ -457,37 +488,6 @@ export function AdminKeySetup() {
     } finally { setBusy(false); }
   }
 
-  // Background out-of-range alerts (#33): enrollment copies the unlocked
-  // key into device-local encrypted storage while unlocked (see
-  // src/push/background-decryption.ts). Limits themselves are owned by
-  // unit types (#29), so enrollment stores the device's current limits
-  // (none configured yet means notices stay generic until limits exist).
-  async function enableBackgroundChecks() {
-    if (!privateKeyPem) return;
-    setBusy(true);
-    setStatus('Enrolling background out-of-range checks on this device…');
-    try {
-      const currentLimits = await backgroundDecryption.getLimits().catch(() => undefined);
-      await backgroundDecryption.enroll(privateKeyPem, currentLimits ?? {});
-      setBackgroundEnrolled(true);
-      setStatus('Background decryption is enrolled on this device. Turn on background out-of-range alerts in the notifications section for counts; without opt-in, notices only say a session arrived.');
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : 'Background checks could not be enrolled on this device.');
-    } finally { setBusy(false); }
-  }
-
-  async function disableBackgroundChecks() {
-    setBusy(true);
-    setStatus('Turning off background out-of-range checks on this device…');
-    try {
-      await backgroundDecryption.clear();
-      setBackgroundEnrolled(false);
-      setStatus('Background decryption is off on this device. New-upload notices will only say a session arrived.');
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : 'Background checks could not be turned off on this device.');
-    } finally { setBusy(false); }
-  }
-
   function lockKey() {
     // Clears key material in the unlock session; onLock clears React state,
     // which unmounts the dashboard and its decrypted readings. The account
@@ -557,7 +557,7 @@ export function AdminKeySetup() {
         <div className="background-checks">
           {backgroundEnrolled ? (
             <>
-              <p>Background decryption is enrolled on this device. With background out-of-range alerts also turned on in the notifications section, new-upload notices can report the out-of-range count while the app is closed.</p>
+              <p>Background decryption is enrolled on this device. With background out-of-range alerts also turned on below, new-upload notices can report the out-of-range count while the app is closed.</p>
               <button type="button" disabled={busy} onClick={() => void disableBackgroundChecks()}>
                 Turn off background decryption on this device
               </button>

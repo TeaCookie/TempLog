@@ -18,6 +18,7 @@ import {
   utcDayKey,
 } from './day-graph';
 import {
+  runBulkRevert,
   runRevertUndo,
   runSessionRevert,
   runRewrapOperation,
@@ -87,6 +88,9 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   // unless the caller supplied its own resolver.
   const effectiveResolveDoorId: DoorIdResolver = resolveDoorId
     ?? ((rowNumber, hourSlot) => resolveRowDoor(layouts, hourSlot, rowNumber)?.doorId ?? undefined);
+  const [bulkAccount, setBulkAccount] = React.useState('');
+  const [bulkSince, setBulkSince] = React.useState('');
+  const [bulkBusy, setBulkBusy] = React.useState(false);
 
   async function loadSessions() {
     setLoading(true); setStatus(''); setSessions([]); setVoidsBySession({}); setAuditByCell({}); setLayouts([]);
@@ -271,6 +275,34 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
     }
   }
 
+  async function bulkRevertUploads() {
+    if (!managerIdentityId || bulkBusy || reverting) return;
+    const accountIds = [...new Set(sessions.map(({ record }) => record.accountId))];
+    const accountUid = accountIds.includes(bulkAccount) ? bulkAccount : (accountIds[0] ?? '');
+    const since = new Date(bulkSince);
+    if (!accountUid || Number.isNaN(since.getTime())) return;
+    setBulkBusy(true); setStatus('');
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Your sign-in has expired.');
+      const api = makeApi(token);
+      const targetManagers = await fetchCurrentManagers(api);
+      const ack = await runBulkRevert(api, {
+        accountUid,
+        since,
+        sessions: sessions.map(({ record }) => record),
+        privateKeyPem,
+        ownManagerIdentityId: managerIdentityId,
+        targetManagers,
+      });
+      await loadSessions();
+      setStatus(`Bulk-reverted ${ack.revertedCount} upload(s) from ${accountUid} since ${since.toLocaleString()}`
+        + (ack.rejectedCount ? `; ${ack.rejectedCount} rejected.` : '.')
+        + ' Undo each session separately until it expires.');
+    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not bulk-revert the uploads.'); }
+    finally { setBulkBusy(false); }
+  }
+
   function cellLabel(state: string, value: number | undefined, voided: boolean): string {
     const label = state === 'value' ? value + ' °C' : state === 'empty' ? 'Empty' : 'Not recorded';
     return voided ? label + ' (void, excluded)' : label;
@@ -367,6 +399,8 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const hourlySeries = buildHourlySeries(hourlyInputs, hourlyRow);
   const hourlyPointStyle = (point: HourlyPoint) =>
     point.kind !== 'gap' && point.voided ? { opacity: 0.45 } : undefined;
+  const bulkAccounts = [...new Set(sessions.map(({ record }) => record.accountId))];
+  const bulkAccountValue = bulkAccounts.includes(bulkAccount) ? bulkAccount : (bulkAccounts[0] ?? '');
 
   return (
     <section className="admin-readings" aria-labelledby="admin-readings-title">
@@ -391,6 +425,23 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
           ))}
         </select>
       </p>
+      {managerIdentityId && bulkAccounts.length > 0 && (
+        <div>
+          <label>
+            Bulk-revert uploads from{' '}
+            <select value={bulkAccountValue} onChange={(event) => setBulkAccount(event.target.value)}>
+              {bulkAccounts.map(accountId => <option key={accountId} value={accountId}>{accountId}</option>)}
+            </select>
+          </label>{' '}
+          <label>
+            since{' '}
+            <input type="datetime-local" value={bulkSince} onChange={(event) => setBulkSince(event.target.value)} />
+          </label>{' '}
+          <button type="button" disabled={bulkBusy || !!reverting || !bulkSince} onClick={() => void bulkRevertUploads()}>
+            {bulkBusy ? 'Bulk-reverting…' : 'Bulk-revert uploads since chosen time'}
+          </button>
+        </div>
+      )}
       <p role="status">{status}</p>
       <section className="day-graph" aria-label="Day graph for chosen row">
         <h3>Day graph for chosen row (exact view)</h3>

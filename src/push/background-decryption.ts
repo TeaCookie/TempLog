@@ -18,8 +18,8 @@ import { isValidReadingLimits, type ReadingLimits } from './out-of-range';
  * the worker could use it. Enrollment therefore requires the already
  * unlocked admin key (passphrase or biometrics first), is per device, and
  * turning it off wipes both the key and the encrypted copy. The copy's
- * limits are refreshed by updateLimits; unit types and limits themselves
- * are owned by issue #29.
+ * limits are refreshed by updateBackgroundLimits; unit types and limits
+ * themselves are owned by issue #29.
  *
  * Storage layout is shared with public/service-worker.js: database
  * `templog-push-background`, store `keys` (keyPath `id`) holding

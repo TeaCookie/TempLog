@@ -140,9 +140,13 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
   const requireAuthenticatedUser = requireUser(auth, database);
   const requireSignInEventUser = requireUser(auth, database, { enforceActiveRecorderSession: false });
   const requireManagerUser = requireManager(auth, database);
-  app.use(express.json());
+  // Bulk-revert requests (/api/sessions/bulk-revert, #31) carry one
+  // fixed-size ~90 KB encrypted envelope per replacement; the default
+  // 100 KB JSON limit would reject every multi-session bulk revert before
+  // routing. Handlers still enforce their exact field sizes.
+  app.use(express.json({ limit: '16mb' }));
   app.use(ensureRoleSchema(database));
-  const pushDeps = { requireUser: requireAuthenticatedUser, now, sendPush: options.pushSend };
+  const pushDeps = { requireUser: requireAuthenticatedUser, requireManager: requireManagerUser, now, sendPush: options.pushSend };
   app.use('/api/push', createPushRouter(database, pushDeps));
   app.use('/api/readings', createReadingsRouter(database, requireManagerUser, requireAuthenticatedUser, async (actor, outcome) => {
     await recordEvent({ actorUid: actor.uid, actorEmail: actor.email, targetUid: actor.uid, action: 'envelope.fetch', outcome });
@@ -213,6 +217,14 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
     });
     response.status(204).end();
   });
+  app.get('/api/recorders', requireManagerUser, async (_request, response) => {
+    try {
+      const result = await database.query<{ firebase_uid: string; email: string }>(
+        "SELECT firebase_uid, email FROM app_users WHERE role = 'recorder' AND active = TRUE ORDER BY email",
+      );
+      response.json({ recorders: result.rows.map(row => ({ uid: row.firebase_uid, email: row.email })) });
+    } catch { response.status(503).json({ error: 'Could not load recorder accounts' }); }
+  });
   app.post('/api/recorders', requireManagerUser, async (request, response) => {
     if (!auth.createRecorder) { response.status(501).json({ error: 'Recorder account creation is not available' }); return; }
     const body = request.body as { email?: unknown; password?: unknown; phoneNumber?: unknown } | undefined;
@@ -238,7 +250,13 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
   app.post('/api/recorders/:uid/disable', requireManagerUser, async (request, response) => {
     const uid = Array.isArray(request.params.uid) ? request.params.uid[0] : request.params.uid;
     try {
-      const result = await database.query(`UPDATE app_users SET active=FALSE, updated_at=NOW()
+      // Disable and reset (issue #31): deactivating the row rejects every
+      // later request (including pending uploads) at requireUser, clearing
+      // active_recorder_auth_time ends the active recorder device session
+      // stamp, and the auth provider reset ends its sign-in sessions and
+      // replaces the password and phone credentials.
+      const result = await database.query(`UPDATE app_users /* disable-recorder */
+        SET active=FALSE, active_recorder_auth_time=NULL, updated_at=NOW()
         WHERE firebase_uid=$1 AND role='recorder' AND active=TRUE RETURNING firebase_uid`, [uid]);
       if (!result.rowCount) { response.status(404).json({ error: 'Active recorder account not found' }); return; }
       await auth.disableRecorder?.(uid);

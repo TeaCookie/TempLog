@@ -4,6 +4,7 @@ import type { Server } from 'node:http';
 import type { Pool } from 'pg';
 import { createApp } from './app.js';
 import { createFakeAuthService, createFirebaseAuthService, type FirebaseAdminAuth } from './auth.js';
+import { SESSION_RETENTION_MS } from './retention.js';
 
 process.env.NODE_ENV = 'test';
 
@@ -32,6 +33,7 @@ let securityInsertCount = 0;
 let fakeNowMs = Date.parse('2026-12-07T12:34:56.000Z');
 const roles = new Map<string, string>();
 const recorderStamps = new Map<string, number>();
+const activeUsers = new Map<string, boolean>();
 function deadlineMs(row: FakeRow): number {
   return new Date(row.hour_slot).getTime() + 2 * 60 * 60 * 1000;
 }
@@ -40,8 +42,8 @@ const database = {
     if (sql.trim() === 'BEGIN' || sql.trim() === 'COMMIT' || sql.trim() === 'ROLLBACK') {
       return { rows: [], rowCount: 0 };
     }
-    if (sql.includes("DELETE FROM sessions WHERE hour_slot < NOW()")) {
-      const cutoff = fakeNowMs - 90 * 24 * 60 * 60 * 1000;
+    if (sql.includes('DELETE FROM sessions WHERE hour_slot <')) {
+      const cutoff = values[0] !== undefined ? Date.parse(String(values[0])) : fakeNowMs - SESSION_RETENTION_MS;
       let removed = 0;
       for (const [id, row] of [...sessions.entries()]) {
         if (Date.parse(row.hour_slot) < cutoff) { sessions.delete(id); removed++; }
@@ -104,17 +106,41 @@ const database = {
       if (sql.includes('INSERT INTO security_events')) securityInsertCount++;
       return { rows: [], rowCount: 1 };
     }
+    if (sql.includes('/* bulk-revert-candidates */')) {
+      const sinceMs = Date.parse(String(values[1]));
+      const rows = [...sessions.values()]
+        .filter(row => row.account_uid === values[0] && row.recording_status === 'finalized' && row.ciphertext !== null && new Date(row.uploaded_at).getTime() >= sinceMs)
+        .sort((a, b) => new Date(a.uploaded_at).getTime() - new Date(b.uploaded_at).getTime() || a.id.localeCompare(b.id));
+      return { rows, rowCount: rows.length };
+    }
+    if (sql.includes('/* disable-recorder */')) {
+      const uid = String(values[0]);
+      recorderStamps.delete(uid);
+      if (roles.get(uid) === 'recorder') {
+        roles.delete(uid);
+        return { rows: [{ firebase_uid: uid }], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    }
     if (sql.includes('active_recorder_auth_time') && sql.includes('UPDATE app_users')) {
       recorderStamps.set(String(values[0]), Number(values[1]));
       return { rows: [], rowCount: 1 };
     }
+    if (sql.includes('UPDATE app_users') && sql.includes('SET active=FALSE')) {
+      const uid = String(values[0]);
+      const wasActive = activeUsers.get(uid) !== false && roles.has(uid);
+      activeUsers.set(uid, false);
+      return { rows: wasActive ? [{ firebase_uid: uid }] : [], rowCount: wasActive ? 1 : 0 };
+    }
     if (sql.includes('INSERT INTO app_users')) {
       roles.set(String(values[0]), String(values[2]));
+      activeUsers.set(String(values[0]), true);
       return { rows: [], rowCount: 1 };
     }
     if (sql.includes('SELECT role') && sql.includes('FROM app_users')) {
       const role = roles.get(String(values[0]));
-      return { rows: role ? [{ role, is_owner: false, active_recorder_auth_time: recorderStamps.get(String(values[0])) ?? null }] : [], rowCount: role ? 1 : 0 };
+      const active = activeUsers.get(String(values[0])) !== false;
+      return { rows: role && active ? [{ role, is_owner: false, active_recorder_auth_time: recorderStamps.get(String(values[0])) ?? null }] : [], rowCount: role && active ? 1 : 0 };
     }
     if (sql.includes('INSERT INTO sessions')) {
       const [id, accountUid, deviceId, hourSlot] = values as [string, string, string | null, string];
@@ -235,6 +261,7 @@ const auth = createFakeAuthService({ accounts: [
   { email: 'manager@example.test', password: 'manager-password', role: 'manager' },
   { email: 'recorder@example.test', password: 'recorder-password', role: 'recorder' },
   { email: 'recorder2@example.test', password: 'recorder2-password', role: 'recorder' },
+  { email: 'recorder3@example.test', password: 'recorder3-password', role: 'recorder' },
 ] });
 const app = createApp(auth, database as unknown as Pool);
 let server: Server;
@@ -1205,4 +1232,452 @@ test('prior ciphertext and revert audit are deleted with the expired session (#3
 
   const gone = await fetch(`${base}/reverts`, { headers: { Authorization: `Bearer ${manager}` } });
   assert.equal(gone.status, 404);
+});
+
+test('retention is measured from the hour slot, not upload time, and deletes ciphertext and wraps (#35)', async () => {
+  // Hour slot 2026-12-12T08:00:00Z. Its uploaded_at is then moved to the
+  // boundary instant to look brand new; expiry must still follow the slot,
+  // never uploaded_at (#65).
+  const { token, sessionId, base } = await finalizedSessionAt('2026-12-12T08:20:00.000Z', 'Z');
+  const row = sessions.get(sessionId)!;
+  assert.equal(row.hour_slot, '2026-12-12T08:00:00.000Z');
+  assert.equal(row.ciphertext, 'Z'.repeat(87_403));
+  const manager = await login('manager@example.test', 'manager-password');
+  const replaced = await managerReplacement(base, manager, {
+    snapshotVersion: 2, envelope: envelopeV2('Y'), scope: { kind: 'session' },
+  });
+  assert.equal(replaced.status, 200);
+  assert.ok(sessions.get(sessionId)!.key_wraps);
+  sessions.get(sessionId)!.uploaded_at = new Date('2027-03-12T08:00:00.000Z');
+
+  // Exactly 90 days after the slot start: still retained (strict < cutoff).
+  await setClock('2027-03-12T08:00:00.000Z');
+  const atBoundary = await fetch(`${baseUrl}/api/sessions`, { headers: { Authorization: `Bearer ${manager}` } });
+  assert.equal(atBoundary.status, 200);
+  assert.equal(sessions.has(sessionId), true);
+
+  // One millisecond past the boundary: the next authorized request purges
+  // the row with its ciphertext, wraps and prior-ciphertext revert undo
+  // material, even though uploaded_at claims the session is new. After
+  // that no path (state, late upload, manager recovery) can reach it.
+  await setClock('2027-03-12T08:00:00.001Z');
+  const purged = await fetch(`${baseUrl}/api/sessions/${sessionId}/state?deviceId=${deviceA}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(purged.status, 404);
+  assert.equal(sessions.has(sessionId), false);
+  assert.equal(reverts.some(entry => entry.session_id === sessionId), false);
+
+  const lateUpload = await fetch(`${base}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 3, ...frozenSnapshot('L') }),
+  });
+  assert.equal(lateUpload.status, 404);
+  const recovery = await fetch(`${base}/reverts`, { headers: { Authorization: `Bearer ${manager}` } });
+  assert.equal(recovery.status, 404);
+});
+
+async function finalizedSessionFor(email: string, password: string, clockIso: string, character: string, uploadedIso: string): Promise<{ sessionId: string; base: string; token?: string }> {
+  if (email === 'recorder@example.test') {
+    const { sessionId } = await finalizedSessionAt(clockIso, character);
+    sessions.get(sessionId)!.uploaded_at = new Date(uploadedIso);
+    return { sessionId, base: `${baseUrl}/api/readings/sessions/${sessionId}` };
+  }
+  await setClock(clockIso);
+  const token = await login(email, password);
+  const created = await frozenCreate(token, {});
+  assert.equal(created.status, 201);
+  const id = (await created.json() as { id: string }).id;
+  const base = `${baseUrl}/api/readings/sessions/${id}`;
+  assert.equal((await fetch(`${base}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 1, ...frozenSnapshot(character) }),
+  })).status, 200);
+  assert.equal((await fetch(`${base}/finalize`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}' })).status, 200);
+  assert.equal((await fetch(`${base}/sync-complete`, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}' })).status, 200);
+  sessions.get(id)!.uploaded_at = new Date(uploadedIso);
+  return { sessionId: id, base, token };
+}
+
+test('bulk revert applies the #30 replacement per finalized upload since the chosen time and undoes per session (#31)', async () => {
+  const before = await finalizedSessionFor('recorder@example.test', 'recorder-password', '2026-12-10T09:05:00.000Z', 'A', '2026-12-10T10:00:00.000Z');
+  const afterOne = await finalizedSessionFor('recorder@example.test', 'recorder-password', '2026-12-11T09:05:00.000Z', 'B', '2026-12-11T10:00:00.000Z');
+  const afterTwo = await finalizedSessionFor('recorder@example.test', 'recorder-password', '2026-12-11T11:05:00.000Z', 'C', '2026-12-11T12:00:00.000Z');
+  const otherAccount = await finalizedSessionFor('recorder2@example.test', 'recorder2-password', '2026-12-11T10:05:00.000Z', 'Z', '2026-12-11T11:00:00.000Z');
+
+  // A draft of the same account, uploaded after `since`, is never a candidate.
+  await setClock('2026-12-12T09:05:00.000Z');
+  const recorderToken = await login('recorder@example.test', 'recorder-password');
+  const draftCreated = await frozenCreate(recorderToken, {});
+  assert.equal(draftCreated.status, 201);
+  const draftId = (await draftCreated.json() as { id: string }).id;
+  const draftBase = `${baseUrl}/api/readings/sessions/${draftId}`;
+  assert.equal((await fetch(`${draftBase}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${recorderToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 1, ...frozenSnapshot('G') }),
+  })).status, 200);
+  sessions.get(draftId)!.uploaded_at = new Date('2026-12-12T10:00:00.000Z');
+
+  const manager = await login('manager@example.test', 'manager-password');
+  const since = '2026-12-11T00:00:00.000Z';
+  const candidatesUrl = `${baseUrl}/api/readings/sessions/bulk-revert?accountUid=${encodeURIComponent('recorder@example.test')}&since=${encodeURIComponent(since)}`;
+  assert.equal((await fetch(candidatesUrl, { headers: { Authorization: `Bearer ${recorderToken}` } })).status, 403);
+  const invalidCandidates = await fetch(`${baseUrl}/api/readings/sessions/bulk-revert?accountUid=recorder@example.test`, { headers: { Authorization: `Bearer ${manager}` } });
+  assert.equal(invalidCandidates.status, 400);
+  assert.equal((await invalidCandidates.json() as { code: string }).code, 'invalid-bulk-revert');
+  const candidates = await fetch(candidatesUrl, { headers: { Authorization: `Bearer ${manager}` } });
+  assert.equal(candidates.status, 200);
+  const candidatesBody = await candidates.json() as { sessions: Array<{ sessionId: string; snapshotVersion: number }> };
+  assert.deepEqual(candidatesBody.sessions.map(entry => entry.sessionId), [afterOne.sessionId, afterTwo.sessionId]);
+  assert.deepEqual(candidatesBody.sessions.map(entry => entry.snapshotVersion), [1, 1]);
+
+  const replacement = (sessionId: string, character: string) => ({
+    sessionId, snapshotVersion: 2, envelope: envelopeV2(character), scope: { kind: 'session' },
+  });
+  const bulkUrl = `${baseUrl}/api/readings/sessions/bulk-revert`;
+  const postBulk = (body: Record<string, unknown>, token: string) => fetch(bulkUrl, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  });
+  assert.equal((await postBulk({ accountUid: 'recorder@example.test', since, replacements: [replacement(afterOne.sessionId, 'D')] }, recorderToken)).status, 403);
+  const invalidBulk = await postBulk({ accountUid: 'recorder@example.test', since: 'not-a-date', replacements: [replacement(afterOne.sessionId, 'D')] }, manager);
+  assert.equal(invalidBulk.status, 400);
+  assert.equal((await invalidBulk.json() as { code: string }).code, 'invalid-bulk-revert');
+  const duplicateBulk = await postBulk({
+    accountUid: 'recorder@example.test', since,
+    replacements: [replacement(afterOne.sessionId, 'D'), replacement(afterOne.sessionId, 'D')],
+  }, manager);
+  assert.equal(duplicateBulk.status, 400);
+  const oversizedBulk = await postBulk({
+    accountUid: 'recorder@example.test', since,
+    replacements: Array.from({ length: 101 }, () => ({})),
+  }, manager);
+  assert.equal(oversizedBulk.status, 400);
+  assert.equal((await oversizedBulk.json() as { code: string }).code, 'invalid-bulk-revert');
+
+  const securityBefore = securityInsertCount;
+  const bulk = await postBulk({
+    accountUid: 'recorder@example.test',
+    since,
+    replacements: [
+      replacement(afterOne.sessionId, 'D'),
+      replacement(before.sessionId, 'F'),
+      replacement(afterTwo.sessionId, 'E'),
+      replacement(draftId, 'H'),
+      replacement(otherAccount.sessionId, 'I'),
+      replacement('123e4567-e89b-42d3-a456-426614174777', 'J'),
+    ],
+  }, manager);
+  assert.equal(bulk.status, 200);
+  const bulkBody = await bulk.json() as {
+    ack: string; revertedCount: number; rejectedCount: number;
+    results: Array<{ sessionId: string; outcome: string; code?: string; snapshotVersion?: number; revertId?: string }>;
+  };
+  assert.equal(bulkBody.ack, 'bulk-revert');
+  assert.equal(bulkBody.revertedCount, 2);
+  assert.equal(bulkBody.rejectedCount, 4);
+  const byId = new Map(bulkBody.results.map(result => [result.sessionId, result]));
+  assert.equal(byId.get(afterOne.sessionId)!.outcome, 'reverted');
+  assert.equal(byId.get(afterOne.sessionId)!.snapshotVersion, 2);
+  assert.equal(byId.get(afterTwo.sessionId)!.outcome, 'reverted');
+  assert.equal(byId.get(before.sessionId)!.code, 'session-before-since');
+  assert.equal(byId.get(draftId)!.code, 'session-not-finalized');
+  assert.equal(byId.get(otherAccount.sessionId)!.code, 'account-mismatch');
+  assert.equal(byId.get('123e4567-e89b-42d3-a456-426614174777')!.code, 'not-found');
+  assert.equal(securityInsertCount, securityBefore);
+
+  // Live blobs swapped per session under bumped versions; others untouched.
+  assert.equal(sessions.get(afterOne.sessionId)!.ciphertext, 'D'.repeat(87_403));
+  assert.equal(sessions.get(afterOne.sessionId)!.snapshot_version, 2);
+  assert.equal(sessions.get(afterOne.sessionId)!.envelope_version, 2);
+  assert.equal(sessions.get(afterTwo.sessionId)!.ciphertext, 'E'.repeat(87_403));
+  assert.equal(sessions.get(before.sessionId)!.ciphertext, 'A'.repeat(87_403));
+  assert.equal(sessions.get(draftId)!.ciphertext, 'G'.repeat(87_403));
+  assert.equal(sessions.get(otherAccount.sessionId)!.ciphertext, 'Z'.repeat(87_403));
+  // Prior ciphertexts kept only for undo, audited as reverted/rejected session scope.
+  assert.equal(reverts.find(row => row.session_id === afterOne.sessionId && row.outcome === 'reverted')!.prior_ciphertext, 'B'.repeat(87_403));
+  assert.equal(reverts.find(row => row.session_id === afterTwo.sessionId && row.outcome === 'reverted')!.prior_ciphertext, 'C'.repeat(87_403));
+  const auditOne = await listReverts(afterOne.base, manager);
+  assert.deepEqual(auditOne.reverts.map(entry => [entry.outcome, entry.scope]), [['reverted', { kind: 'session' }]]);
+  const auditBefore = await listReverts(before.base, manager);
+  assert.deepEqual(auditBefore.reverts.map(entry => entry.outcome), ['rejected']);
+
+  // Stale recorder uploads cannot resurrect a bulk-reverted session.
+  const freshRecorder = await login('recorder@example.test', 'recorder-password');
+  const stale = await fetch(`${afterOne.base}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${freshRecorder}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 1, ...frozenSnapshot('B') }),
+  });
+  assert.equal(stale.status, 409);
+
+  // Undo is per session: undoing one leaves the other bulk revert live.
+  const undone = await fetch(`${afterOne.base}/revert-undo`, {
+    method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(undone.status, 200);
+  assert.equal((await undone.json() as { snapshotVersion: number }).snapshotVersion, 3);
+  assert.equal(sessions.get(afterOne.sessionId)!.ciphertext, 'B'.repeat(87_403));
+  assert.equal(sessions.get(afterTwo.sessionId)!.ciphertext, 'E'.repeat(87_403));
+  assert.equal(sessions.get(afterTwo.sessionId)!.snapshot_version, 2);
+  const secondUndo = await fetch(`${afterOne.base}/revert-undo`, {
+    method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(secondUndo.status, 409);
+});
+
+test('disabling an account ends its sessions and rejects pending uploads, but its stored uploads remain manager-revertable (#31)', async () => {
+  const otherAccount = await finalizedSessionFor('recorder2@example.test', 'recorder2-password', '2026-12-12T11:05:00.000Z', 'K', '2026-12-12T12:00:00.000Z');
+  const manager = await login('manager@example.test', 'manager-password');
+  const recorderToken = otherAccount.token;
+  assert.ok(recorderToken);
+  const me = await fetch(`${baseUrl}/api/auth/me`, { headers: { Authorization: `Bearer ${recorderToken}` } });
+  assert.equal(me.status, 200);
+
+  const disabled = await fetch(`${baseUrl}/api/recorders/recorder2@example.test/disable`, {
+    method: 'POST', headers: { Authorization: `Bearer ${manager}` },
+  });
+  assert.equal(disabled.status, 204);
+
+  // The active recorder device session ended with the account.
+  assert.equal((await fetch(`${baseUrl}/api/auth/me`, { headers: { Authorization: `Bearer ${recorderToken}` } })).status, 401);
+  const pending = await fetch(`${otherAccount.base}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${recorderToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 2, ...frozenSnapshot('L') }),
+  });
+  assert.equal(pending.status, 401);
+  assert.equal(sessions.get(otherAccount.sessionId)!.ciphertext, 'K'.repeat(87_403));
+  const oldPassword = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'recorder2@example.test', password: 'recorder2-password' }),
+  });
+  assert.equal(oldPassword.status, 401);
+
+  // The manager can still bulk-revert the disabled account's stored uploads.
+  const candidates = await fetch(`${baseUrl}/api/readings/sessions/bulk-revert?accountUid=recorder2%40example.test&since=2026-12-12T00%3A00%3A00.000Z`, {
+    headers: { Authorization: `Bearer ${manager}` },
+  });
+  assert.equal(candidates.status, 200);
+  const candidateIds = (await candidates.json() as { sessions: Array<{ sessionId: string }> }).sessions.map(entry => entry.sessionId);
+  assert.ok(candidateIds.includes(otherAccount.sessionId));
+});
+
+test('delayed sync weeks after the deadline lands until the 90-day purge from the hour slot (#23)', async () => {
+  await setClock('2026-12-12T08:20:00.000Z');
+  const token = await login('recorder@example.test', 'recorder-password');
+  const created = await frozenCreate(token, {});
+  assert.equal(created.status, 201);
+  const sessionId = (await created.json() as { id: string }).id;
+  const base = `${baseUrl}/api/readings/sessions/${sessionId}`;
+  // Hour slot 2026-12-12T08:00:00Z, recording deadline 10:00:00Z.
+  const put = (version: number, character: string) => fetch(`${base}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: version, ...frozenSnapshot(character) }),
+  });
+  assert.equal((await put(1, 'a')).status, 200);
+
+  // Exactly at the deadline the window has closed (lazy-finalized on
+  // access), but the in-window snapshot still syncs as delayed sync.
+  await setClock('2026-12-12T10:00:00.000Z');
+  const atDeadline = await put(2, 'b');
+  assert.equal(atDeadline.status, 200);
+  const atDeadlineBody = await atDeadline.json() as Record<string, unknown>;
+  assert.equal(atDeadlineBody.recordingStatus, 'finalized');
+  assert.equal(atDeadlineBody.finalizationReason, 'deadline');
+  assert.equal(atDeadlineBody.syncStatus, 'pending');
+
+  // Weeks later, still inside retention: accepted. There is no fixed
+  // 48-hour upload limit (#23, spec Section 5.4).
+  await setClock('2027-01-09T08:20:00.000Z');
+  const weeksLater = await put(3, 'c');
+  assert.equal(weeksLater.status, 200);
+  assert.equal((await weeksLater.json() as Record<string, unknown>).syncStatus, 'pending');
+
+  // Exactly 90 days after the hour-slot start: still retained (strict <).
+  await setClock('2027-03-12T08:00:00.000Z');
+  assert.equal((await put(4, 'd')).status, 200);
+
+  // One millisecond past the boundary the next request purges the row and
+  // every recorder write is refused; the session is gone, not just locked.
+  await setClock('2027-03-12T08:00:00.001Z');
+  assert.equal((await put(5, 'e')).status, 404);
+  assert.equal(sessions.has(sessionId), false);
+  assert.equal((await fetch(`${base}/finalize`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
+  })).status, 404);
+  assert.equal((await fetch(`${base}/sync-complete`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
+  })).status, 404);
+});
+
+test('recorder permission cannot read session data; state exposes metadata only (#23)', async () => {
+  await setClock('2026-12-13T09:10:00.000Z');
+  const token = await login('recorder@example.test', 'recorder-password');
+  const created = await frozenCreate(token, {});
+  assert.equal(created.status, 201);
+  const sessionId = (await created.json() as { id: string }).id;
+  const put = await fetch(`${baseUrl}/api/readings/sessions/${sessionId}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: 1, ...frozenSnapshot('V') }),
+  });
+  assert.equal(put.status, 200);
+
+  // The manager list and void surfaces stay manager-only for recorders.
+  assert.equal((await fetch(`${baseUrl}/api/sessions`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })).status, 403);
+  assert.equal((await fetch(`${baseUrl}/api/readings/sessions/${sessionId}/cells/voids`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })).status, 403);
+
+  // State is a sync-status probe only: no ciphertext, iv or key material.
+  const stateResponse = await fetch(`${baseUrl}/api/readings/sessions/${sessionId}/state`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(stateResponse.status, 200);
+  const state = await stateResponse.json() as Record<string, unknown>;
+  assert.equal(state.recordingStatus, 'draft');
+  assert.equal(state.syncStatus, 'pending');
+  for (const field of ['ciphertext', 'iv', 'wrappedKey', 'envelope', 'wraps', 'keyWraps']) {
+    assert.equal(field in state, false, field);
+    assert.equal(field in (state.session as Record<string, unknown>), false, `session.${field}`);
+  }
+});
+
+test('accounts disabled during the retention window are rejected on every recorder endpoint (#23)', async () => {
+  await setClock('2026-12-14T09:10:00.000Z');
+  const token = await login('recorder3@example.test', 'recorder3-password');
+  const created = await frozenCreate(token, {});
+  assert.equal(created.status, 201);
+  const sessionId = (await created.json() as { id: string }).id;
+  const base = `${baseUrl}/api/readings/sessions/${sessionId}`;
+  const put = (version: number, character: string) => fetch(`${base}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: version, ...frozenSnapshot(character) }),
+  });
+  assert.equal((await put(1, 'a')).status, 200);
+  assert.equal((await fetch(`${base}/finalize`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
+  })).status, 200);
+
+  const manager = await login('manager@example.test', 'manager-password');
+  const disabled = await fetch(`${baseUrl}/api/recorders/${encodeURIComponent('recorder3@example.test')}/disable`, {
+    method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: '{}',
+  });
+  assert.equal(disabled.status, 204);
+
+  // Disabling ends the account's sessions (#31), so the old token no longer
+  // authorizes anything, including the delayed sync the retention window
+  // would otherwise allow.
+  assert.equal((await put(2, 'b')).status, 401);
+  assert.equal((await fetch(`${base}/finalize`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
+  })).status, 401);
+  assert.equal((await fetch(`${base}/sync-complete`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: '{}',
+  })).status, 401);
+  assert.equal((await fetch(`${base}/state`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })).status, 401);
+  assert.equal((await frozenCreate(token, {})).status, 401);
+  // The stored snapshot itself is retained for managers; the account is barred.
+  assert.equal(sessions.get(sessionId)!.ciphertext, 'a'.repeat(87_403));
+});
+
+test('confirmed snapshot is immutable after sync-complete except manager revert (#23)', async () => {
+  const { token, sessionId, base } = await finalizedSessionAt('2026-12-15T10:20:00.000Z', 'K');
+  const put = (version: number, character: string) => fetch(`${base}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ snapshotVersion: version, ...frozenSnapshot(character) }),
+  });
+
+  const late = await put(2, 'L');
+  assert.equal(late.status, 409);
+  assert.equal((await late.json() as { code: string }).code, 'session-complete');
+  // Identical replay of the confirmed snapshot stays idempotent.
+  assert.equal((await put(1, 'K')).status, 200);
+
+  const manager = await login('manager@example.test', 'manager-password');
+  const reverted = await managerReplacement(base, manager, {
+    snapshotVersion: 2, envelope: envelopeV2('M'), scope: { kind: 'session' },
+  });
+  assert.equal(reverted.status, 200);
+  // Recorder snapshots at the reverted version stay stale; a higher
+  // version resumes sync on the reopened (pending) session.
+  assert.equal((await put(2, 'L')).status, 409);
+  assert.equal((await put(3, 'N')).status, 200);
+  assert.equal(sessions.get(sessionId)!.ciphertext, 'N'.repeat(87_403));
+});
+
+test('delayed sync requires a fresh daily SMS sign-in; expired or non-phone sign-ins are rejected (#23)', async () => {
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const stamps: Record<string, number> = {
+    'fb23-fresh': nowSeconds,
+    'fb23-expired': nowSeconds - 24 * 60 * 60,
+    'fb23-nophone': nowSeconds,
+  };
+  const factors: Record<string, string> = {
+    'fb23-fresh': 'phone', 'fb23-expired': 'phone', 'fb23-nophone': 'password',
+  };
+  const adminAuth = {
+    async createUser() { throw new Error('Not used'); },
+    async deleteUser() { throw new Error('Not used'); },
+    async updateUser() {},
+    async verifyIdToken(token: string) {
+      if (stamps[token] === undefined) throw new Error('Unknown token');
+      return { uid: 'fb23-recorder', email: 'fb23-recorder@example.test', auth_time: stamps[token], firebase: { sign_in_second_factor: factors[token] } };
+    },
+  } as unknown as FirebaseAdminAuth;
+  roles.set('fb23-recorder', 'recorder');
+  recorderStamps.delete('fb23-recorder');
+  activeUsers.delete('fb23-recorder');
+  const fbApp = createApp(createFirebaseAuthService({ adminAuth }), database as unknown as Pool);
+  const fbServer = fbApp.listen(0);
+  await new Promise<void>(resolve => fbServer.once('listening', resolve));
+  const fbAddress = fbServer.address();
+  assert.ok(fbAddress && typeof fbAddress === 'object');
+  const fbBase = `http://127.0.0.1:${fbAddress.port}`;
+  const fbFetch = (path: string, token: string, init: RequestInit = {}) => fetch(`${fbBase}${path}`, {
+    ...init, headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+  });
+  const sessionId = '123e4567-e89b-42d3-a456-426614174023';
+  try {
+    // Align the shared app clock to real time so retention sees today's
+    // slot as retained; daily-SMS validity itself uses real auth times.
+    await setClock(new Date().toISOString());
+    const slot = new Date();
+    slot.setUTCMinutes(0, 0, 0);
+    sessions.set(sessionId, {
+      id: sessionId, account_uid: 'fb23-recorder', device_id: null,
+      hour_slot: slot.toISOString(), recording_status: 'finalized', sync_status: 'pending',
+      snapshot_version: 1, finalized_at: new Date(), finalization_reason: 'deadline',
+      sync_completed_at: null, wrapped_key: null, iv: 'I'.repeat(16),
+      ciphertext: 'A'.repeat(87_403), envelope_version: 1, key_wraps: null,
+      uploaded_at: new Date(), updated_at: new Date(),
+    });
+    const base = `/api/readings/sessions/${sessionId}`;
+    const putDraft = (token: string, version: number, character: string) => fbFetch(`${base}/draft`, token, {
+      method: 'PUT', body: JSON.stringify({ snapshotVersion: version, ...frozenSnapshot(character) }),
+    });
+
+    // Yesterday's SMS sign-in (also beyond 16 hours): rejected everywhere.
+    // There is no upload-only permission to fall back on (#23).
+    assert.equal((await putDraft('fb23-expired', 2, 'B')).status, 401);
+    assert.equal((await fbFetch(`${base}/finalize`, 'fb23-expired', { method: 'POST', body: '{}' })).status, 401);
+    assert.equal((await fbFetch(`${base}/sync-complete`, 'fb23-expired', { method: 'POST', body: '{}' })).status, 401);
+    // Today's sign-in without the phone factor is not a daily SMS session.
+    assert.equal((await putDraft('fb23-nophone', 2, 'B')).status, 401);
+    assert.equal(sessions.get(sessionId)!.snapshot_version, 1);
+
+    // Fresh daily SMS sign-in: delayed sync, finalize ack and
+    // sync-complete all land, completing the lifecycle.
+    const delayed = await putDraft('fb23-fresh', 2, 'B');
+    assert.equal(delayed.status, 200);
+    const delayedBody = await delayed.json() as Record<string, unknown>;
+    assert.equal(delayedBody.recordingStatus, 'finalized');
+    assert.equal(delayedBody.syncStatus, 'pending');
+    assert.equal((await fbFetch(`${base}/finalize`, 'fb23-fresh', { method: 'POST', body: '{}' })).status, 200);
+    assert.equal((await fbFetch(`${base}/sync-complete`, 'fb23-fresh', { method: 'POST', body: '{}' })).status, 200);
+  } finally {
+    sessions.delete(sessionId);
+    await new Promise<void>((resolve, reject) => fbServer.close(error => error ? reject(error) : resolve()));
+  }
 });

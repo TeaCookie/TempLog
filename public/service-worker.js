@@ -125,12 +125,7 @@ async function backgroundOutOfRangeCount(message) {
     deviceKeyRow.key,
     fromBase64Url(record.ciphertext),
   );
-  const keyBytes = new Uint8Array(managerKeyBytes);
-  let binary = '';
-  for (let i = 0; i < keyBytes.length; i += 0x8000) {
-    binary += String.fromCharCode(...keyBytes.subarray(i, i + 0x8000));
-  }
-  const managerPem = `-----BEGIN PRIVATE KEY-----\n${btoa(binary)}\n-----END PRIVATE KEY-----`;
+  const managerPem = `-----BEGIN PRIVATE KEY-----\n${btoa(String.fromCharCode(...new Uint8Array(managerKeyBytes)))}\n-----END PRIVATE KEY-----`;
 
   const response = await fetch('/api/push/background-bundle', {
     method: 'POST',
@@ -146,7 +141,7 @@ async function backgroundOutOfRangeCount(message) {
   return result ? result.count : null;
 }
 
-/** Legacy #5 closed-app proof path for pushes with no distinct event. */
+/** Legacy #5 closed-app proof path for `event: 'test'` pushes. */
 async function proofBody() {
   const subscription = await self.registration.pushManager.getSubscription();
   if (!subscription) return 'Background proof could not find this device subscription.';
@@ -188,7 +183,11 @@ self.addEventListener('push', (event) => {
     let body = serverBody;
     let tag = 'templog-push-test';
 
-    if (message.event === 'new-upload') {
+    if (message.event === 'recording-reminder') {
+      // #32: the server sends the reminder text only; never fetch or
+      // decrypt anything for a reminder.
+      tag = 'templog-recording-reminder';
+    } else if (message.event === 'new-upload') {
       // #33: generic unless this device opted in and the background
       // check decrypted the session locally.
       tag = 'templog-new-upload';

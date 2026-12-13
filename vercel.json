@@ -7,6 +7,11 @@
       "schedule": "*/15 * * * *",
       "path": "/api/readings/sessions/sweep",
       "requestMethod": "GET"
+    },
+    "recording-reminders": {
+      "schedule": "*/15 * * * *",
+      "path": "/api/push/reminders/sweep",
+      "requestMethod": "GET"
     }
   }
 }

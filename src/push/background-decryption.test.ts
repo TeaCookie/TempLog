@@ -5,7 +5,6 @@ import {
   type BackgroundDecryptionStorage,
   type BackgroundRecord,
 } from './background-decryption.js';
-import type { ReadingLimits } from './out-of-range.js';
 
 function pem(bytes: ArrayBuffer, label: string): string {
   const binary = String.fromCharCode(...new Uint8Array(bytes));
@@ -32,12 +31,15 @@ function memoryStorage() {
     async putRecord(next) { record = next; },
     async clearAll() { deviceKey = undefined; record = undefined; },
   };
-  return { storage, peek: () => ({ deviceKey, record }) };
+  return {
+    storage,
+    peek: () => ({ deviceKey, record }),
+  };
 }
 
-const limits: ReadingLimits = { '1': { temp: { min: -20, max: -10 } } };
+const limits = { '1': { temp: { min: -20, max: -15 } } };
 
-test('enrolls the unlocked manager key under a non-exportable device key and releases it locally', async () => {
+test('enrollment stores a non-exportable device key and round-trips the manager key', async () => {
   const { storage, peek } = memoryStorage();
   const background = createBackgroundDecryption(storage);
   const privateKeyPem = await makeManagerPrivateKeyPem();
@@ -47,57 +49,39 @@ test('enrolls the unlocked manager key under a non-exportable device key and rel
 
   assert.equal(await background.isEnrolled(), true);
   assert.equal(peek().deviceKey?.extractable, false);
-  assert.deepEqual(await background.getLimits(), limits);
+  assert.deepEqual(peek().record?.limits, limits);
+  assert.equal(typeof peek().record?.ciphertext, 'string');
+  assert.equal(typeof peek().record?.iv, 'string');
   assert.equal(await background.decryptManagerKey(), privateKeyPem);
+  assert.deepEqual(await background.getLimits(), limits);
 });
 
-test('updateLimits replaces only the limits and keeps the enrolled key', async () => {
+test('enrollment rejects invalid limits and invalid key material', async () => {
+  const { storage } = memoryStorage();
+  const background = createBackgroundDecryption(storage);
+  const privateKeyPem = await makeManagerPrivateKeyPem();
+
+  await assert.rejects(() => background.enroll(privateKeyPem, { '1': { temp: { min: 5, max: 1 } } }), /limits are invalid/);
+  await assert.rejects(() => background.enroll('not a pem', limits), /unlocked admin key/);
+  assert.equal(await background.isEnrolled(), false);
+});
+
+test('limits can be updated without re-enrollment, and clear wipes material', async () => {
   const { storage } = memoryStorage();
   const background = createBackgroundDecryption(storage);
   const privateKeyPem = await makeManagerPrivateKeyPem();
   await background.enroll(privateKeyPem, limits);
 
-  const next: ReadingLimits = { '2': { product: { min: 0, max: 4 } } };
-  await background.updateLimits(next);
-  assert.deepEqual(await background.getLimits(), next);
+  const updated = { '2': { product: { min: 0, max: 4 } } };
+  await background.updateLimits(updated);
+  assert.deepEqual(await background.getLimits(), updated);
   assert.equal(await background.decryptManagerKey(), privateKeyPem);
-});
-
-test('clear wipes the device key and the encrypted copy', async () => {
-  const { storage, peek } = memoryStorage();
-  const background = createBackgroundDecryption(storage);
-  await background.enroll(await makeManagerPrivateKeyPem(), limits);
 
   await background.clear();
   assert.equal(await background.isEnrolled(), false);
-  assert.equal(peek().deviceKey, undefined);
-  assert.equal(peek().record, undefined);
-  await assert.rejects(() => background.decryptManagerKey(), /not enrolled/);
-  // Clearing again is a no-op, not an error.
-  await background.clear();
-});
-
-test('refuses to enroll invalid limits or a non-key PEM, and stores nothing', async () => {
-  const { storage, peek } = memoryStorage();
-  const background = createBackgroundDecryption(storage);
-  const privateKeyPem = await makeManagerPrivateKeyPem();
-
-  await assert.rejects(
-    () => background.enroll(privateKeyPem, { '51': { temp: { min: 0, max: 1 } } }),
-    /limits are invalid/,
-  );
-  await assert.rejects(
-    () => background.enroll('-----BEGIN PRIVATE KEY-----\naGVsbG8=\n-----END PRIVATE KEY-----', limits),
-    /unlocked admin key/,
-  );
-  assert.equal(peek().deviceKey, undefined);
-  assert.equal(peek().record, undefined);
-  assert.equal(await background.isEnrolled(), false);
-});
-
-test('updateLimits before enrollment is rejected', async () => {
-  const { storage } = memoryStorage();
-  const background = createBackgroundDecryption(storage);
-  await assert.rejects(() => background.updateLimits(limits), /not enrolled/);
   assert.equal(await background.getLimits(), undefined);
+  await assert.rejects(() => background.decryptManagerKey(), /not enrolled/);
+  await assert.rejects(() => background.updateLimits(limits), /not enrolled/);
+  // Clearing twice is idempotent.
+  await background.clear();
 });

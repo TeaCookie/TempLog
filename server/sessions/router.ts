@@ -2,7 +2,12 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { Router } from 'express';
 import type { Pool } from 'pg';
 import type { RequestHandler } from 'express';
-import { SESSION_RETENTION_DAYS, sessionRetentionWindow } from '../retention.js';
+import { isSessionExpired, purgeExpiredSessions, SESSION_RETENTION_DAYS, SESSION_RETENTION_MS, sessionRetentionCutoff, sessionRetentionWindow } from '../retention.js';
+
+// The single retention window (#35, spec Section 9.1) lives in
+// server/retention.ts; late uploads (#23) import the same value (re-exported
+// here for sessions consumers). No literal window is repeated below.
+export { SESSION_RETENTION_DAYS, SESSION_RETENTION_MS, sessionRetentionCutoff };
 
 const CIPHERTEXT_LENGTH = 87_403; // base64url for 64 KiB padded plaintext plus the 16-byte GCM tag
 const WRAPPED_KEY_LENGTH = 342; // base64url for a 2048-bit RSA-OAEP wrapped AES-256 key
@@ -326,7 +331,11 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
   }
   const enforceRetention: RequestHandler = async (_request, response, next) => {
     try {
-      await pool.query("DELETE FROM sessions WHERE hour_slot < NOW() - ($1::int * INTERVAL '1 day')", [SESSION_RETENTION_DAYS]);
+      // Retention runs before every authorized session request (#23, #35):
+      // expired rows (hour slot beyond the retention window) are deleted
+      // with their ciphertext, metadata and wraps, so no later handler can
+      // read, sync or recover them. Uses the injected clock, never DB NOW().
+      await purgeExpiredSessions(pool, now());
       next();
     } catch {
       response.status(503).json({ error: 'Session retention cleanup is unavailable' });
@@ -353,10 +362,22 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     } catch { return row; }
   }
 
+  // Late uploads (#23, spec Sections 5.4-5.5): a finalized session still
+  // accepts in-window snapshots while sync is pending, until the retention
+  // purge measured from the hour slot (#35). An expired slot is refused
+  // here even if the purge DELETE has not run yet, and an unparsable slot
+  // fails closed. There is no fixed 48-hour limit and no upload-only
+  // permission: every write below still passes requireRecorder, which
+  // requires a currently valid daily-SMS sign-in on an active account.
+  function isExpiredSlot(hourSlot: Date | string, nowDate: Date): boolean {
+    try { return isSessionExpired(hourSlot, nowDate); } catch { return true; }
+  }
+
   async function loadSessionForWrite(id: string, accountUid: string, deviceId: string | null, nowDate: Date): Promise<{ row: SessionRow } | { error: string; status: 404 | 403 }> {
     const result = await pool.query<SessionRow>(`SELECT ${SESSION_COLUMNS},account_uid FROM sessions WHERE id = $1`, [id]);
     const loaded = result.rows[0];
     if (!loaded || loaded.account_uid !== accountUid) return { error: 'Session not found', status: 404 as const };
+    if (isExpiredSlot(loaded.hour_slot, nowDate)) return { error: 'Session not found', status: 404 as const };
     if (deviceId && loaded.device_id && loaded.device_id !== deviceId) return { error: 'This session belongs to another device', status: 403 as const };
     return { row: await lazyFinalize(loaded, nowDate) };
   }
@@ -423,7 +444,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     }
     const nowDate = now();
     try {
-      await pool.query("DELETE FROM sessions WHERE hour_slot < NOW() - ($1::int * INTERVAL '1 day')", [SESSION_RETENTION_DAYS]);
+      const expiredDeleted = await purgeExpiredSessions(pool, nowDate);
       const result = await pool.query<SessionRow>(`
         UPDATE sessions /* sweep */
         SET recording_status = 'finalized', finalization_reason = 'deadline', finalized_at = $1, updated_at = $1
@@ -431,7 +452,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
         RETURNING id
       `, [nowDate.toISOString()]);
       response.set('Cache-Control', 'no-store').json({
-        ok: true, ack: 'sweep', finalizedCount: result.rows.length, sweptAt: nowDate.toISOString(),
+        ok: true, ack: 'sweep', finalizedCount: result.rows.length, expiredDeletedCount: expiredDeleted, sweptAt: nowDate.toISOString(),
       });
     } catch { response.status(503).json({ error: 'Finalization sweep failed' }); }
   };
@@ -543,6 +564,10 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
         response.status(404).json({ error: 'Session not found' });
         return;
       }
+      if (isExpiredSlot(loaded.hour_slot, now())) {
+        response.status(404).json({ error: 'Session not found' });
+        return;
+      }
       const row = await lazyFinalize(loaded, now());
       if (typeof deviceParam === 'string' && deviceParam && row.device_id && row.device_id !== deviceParam) {
         response.status(403).json({ error: 'This session belongs to another device' });
@@ -580,6 +605,12 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     return result.rows[0];
   }
 
+  // Draft PUT doubles as post-finalization delayed sync (#23): while sync
+  // is pending it accepts higher-version snapshots on finalized sessions
+  // (versionConflict/storeSnapshot enforce pending-only), and after
+  // sync-complete only an identical replay is idempotent. The recording
+  // deadline itself never moves; readings are trusted as in-window here
+  // and suspicious content is handled by manager voiding (#72).
   const handleDraft: RequestHandler = async (request, response) => {
     const id = request.params.id;
     const body = request.body as { deviceId?: unknown; snapshotVersion?: unknown; ciphertext?: unknown; iv?: unknown; wrappedKey?: unknown; envelope?: SessionEnvelope } | undefined;
@@ -1014,6 +1045,182 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
   };
   router.get('/:id/reverts', requireManager, enforceRetention, handleListReverts);
 
+  // Bulk revert (#31, spec Section 8.5): revert every finalized upload of
+  // one account since a chosen time, reusing the #30 per-session mechanism
+  // exactly. The manager browser decrypts each affected session, deletes
+  // the account's cells (whole-session scope: a session belongs to one
+  // account), re-encrypts for all current managers, and uploads the
+  // replacement. `since` compares against uploaded_at, the time the
+  // session first reached the server. GET /bulk-revert lists the
+  // candidates (finalized, with a live blob, uploaded at or after `since`);
+  // POST /bulk-revert applies each replacement in its own transaction —
+  // the same lock, prior-ciphertext-for-undo storage, audit row, and
+  // bumped-version swap as PUT /:id/manager-replacement — after checking
+  // the locked row still belongs to the account, was uploaded at or after
+  // `since`, is finalized, and has a live snapshot below the replacement
+  // version. A failure on one session rejects only that result; the rest
+  // still apply, and every applied revert stays undoable per session via
+  // POST /:id/revert-undo until the session expires. Drafts are never
+  // bulk-reverted, matching #30.
+  type BulkRevertResult = {
+    sessionId: string; outcome: 'reverted' | 'rejected';
+    code?: string; snapshotVersion?: number; revertId?: string;
+    scope: RevertScope; currentVersion?: number;
+  };
+
+  function parseBulkSince(value: unknown): string | null {
+    if (typeof value !== 'string' || !value.trim()) return null;
+    const parsed = new Date(value);
+    return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+  }
+
+  const handleListBulkRevertCandidates: RequestHandler = async (request, response) => {
+    const accountUid = Array.isArray(request.query.accountUid) ? request.query.accountUid[0] : request.query.accountUid;
+    const since = parseBulkSince(Array.isArray(request.query.since) ? request.query.since[0] : request.query.since);
+    if (typeof accountUid !== 'string' || !accountUid || !since) {
+      response.status(400).json({ error: 'An accountUid and a valid since time are required', code: 'invalid-bulk-revert' });
+      return;
+    }
+    try {
+      const result = await pool.query<SessionRow>(`
+        SELECT ${SESSION_COLUMNS},account_uid FROM sessions /* bulk-revert-candidates */
+        WHERE account_uid = $1 AND recording_status = 'finalized' AND ciphertext IS NOT NULL AND uploaded_at >= $2
+        ORDER BY uploaded_at ASC, id ASC
+      `, [accountUid, since]);
+      response.set('Cache-Control', 'no-store').json({
+        accountUid,
+        since,
+        sessions: result.rows.map(row => ({
+          sessionId: row.id,
+          id: row.id,
+          accountUid: row.account_uid,
+          hourSlot: isoOrNull(row.hour_slot),
+          recordingStatus: row.recording_status,
+          snapshotVersion: row.snapshot_version,
+          finalizedAt: isoOrNull(row.finalized_at),
+          uploadedAt: isoOrNull(row.uploaded_at),
+          updatedAt: isoOrNull(row.updated_at),
+        })),
+      });
+    } catch { response.status(503).json({ error: 'Could not load the bulk-revert candidates' }); }
+  };
+  router.get('/bulk-revert', requireManager, enforceRetention, handleListBulkRevertCandidates);
+
+  const handleBulkRevert: RequestHandler = async (request, response) => {
+    const body = request.body as { accountUid?: unknown; since?: unknown; replacements?: unknown } | undefined;
+    const accountUid = typeof body?.accountUid === 'string' && body.accountUid ? body.accountUid : null;
+    const since = parseBulkSince(body?.since);
+    const rawReplacements = body?.replacements;
+    if (!accountUid || !since || !Array.isArray(rawReplacements) || !rawReplacements.length || rawReplacements.length > 100) {
+      response.status(400).json({ error: 'An accountUid, a valid since time, and between 1 and 100 replacements are required', code: 'invalid-bulk-revert' });
+      return;
+    }
+    type PreparedReplacement =
+      | { sessionId: string; scope: RevertScope; snapshot: NormalizedSnapshot }
+      | { sessionId: string; scope: RevertScope; rejectedCode: string };
+    const prepared: PreparedReplacement[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawReplacements) {
+      const item = (raw && typeof raw === 'object' ? raw : {}) as { sessionId?: unknown; scope?: unknown; snapshotVersion?: unknown; ciphertext?: unknown; iv?: unknown; wrappedKey?: unknown; envelope?: SessionEnvelope };
+      const sessionId = typeof item.sessionId === 'string' ? item.sessionId : '';
+      if (!UUID_PATTERN.test(sessionId) || seen.has(sessionId)) {
+        response.status(400).json({ error: 'Each replacement needs a unique valid sessionId', code: 'invalid-bulk-revert' });
+        return;
+      }
+      seen.add(sessionId);
+      const scope = item.scope === undefined ? { kind: 'session' } as RevertScope : parseRevertScope(item.scope);
+      if (!scope || scope.kind !== 'session') {
+        prepared.push({ sessionId, scope: { kind: 'session' }, rejectedCode: 'invalid-bulk-scope' });
+        continue;
+      }
+      const snapshot = parseSnapshot(item as { snapshotVersion?: unknown; ciphertext?: unknown; iv?: unknown; wrappedKey?: unknown; envelope?: SessionEnvelope });
+      if (!snapshot) {
+        prepared.push({ sessionId, scope, rejectedCode: 'invalid-bulk-snapshot' });
+        continue;
+      }
+      prepared.push({ sessionId, scope, snapshot });
+    }
+    const nowDate = now();
+    const managerUid = request.authUser!.uid;
+    const managerEmail = request.authUser!.email;
+    const sinceMs = Date.parse(since);
+    const results: BulkRevertResult[] = [];
+    try {
+      for (const item of prepared) {
+        if ('rejectedCode' in item) {
+          results.push({ sessionId: item.sessionId, outcome: 'rejected', code: item.rejectedCode, scope: item.scope });
+          continue;
+        }
+        const { sessionId, scope, snapshot } = item;
+        const loaded = await loadSessionForManager(sessionId, nowDate);
+        if ('error' in loaded) {
+          results.push({ sessionId, outcome: 'rejected', code: 'not-found', scope });
+          continue;
+        }
+        const revertId = randomUUID();
+        const outcome = await withSessionTransaction(async query => {
+          const lockedResult = await query(
+            `SELECT ${SESSION_COLUMNS},account_uid FROM sessions /* revert-lock-session */ WHERE id = $1 FOR UPDATE`,
+            [sessionId],
+          ) as unknown as { rows: SessionRow[] };
+          const locked = lockedResult.rows[0];
+          if (!locked) return { code: 'not-found' as const, currentVersion: undefined };
+          const reject = async (code: string) => {
+            await insertRevertAudit(query, {
+              sessionId, managerUid, managerEmail, scope, outcome: 'rejected',
+              prior: null, priorSnapshotVersion: null, newSnapshotVersion: null, undoneRevertId: null, changedAt: nowDate,
+            });
+            return { code, currentVersion: locked.snapshot_version };
+          };
+          if (locked.account_uid !== accountUid) return reject('account-mismatch');
+          if (new Date(locked.uploaded_at).getTime() < sinceMs) return reject('session-before-since');
+          if (locked.recording_status !== 'finalized') return reject('session-not-finalized');
+          if (!locked.ciphertext) return reject('no-live-snapshot');
+          if (snapshot.snapshotVersion <= locked.snapshot_version) return reject('snapshot-version-conflict');
+          const priorEnvelope: SessionRow = { ...locked };
+          const updated = await query(`
+            UPDATE sessions /* manager-replacement */
+            SET wrapped_key = CASE WHEN $7::int = 2 THEN NULL WHEN $2::text IS NOT NULL THEN $2::text ELSE wrapped_key END,
+              envelope_version = CASE WHEN $7::int IS NOT NULL THEN $7::int ELSE envelope_version END,
+              key_wraps = CASE WHEN $7::int = 2 THEN $8::jsonb WHEN $2::text IS NOT NULL THEN NULL ELSE key_wraps END,
+              iv = $3, ciphertext = $4, snapshot_version = $5,
+              sync_status = 'pending', sync_completed_at = NULL, updated_at = $6
+            WHERE id = $1 AND snapshot_version < $5
+            RETURNING ${SESSION_COLUMNS}
+          `, [sessionId, snapshot.wrappedKey, snapshot.iv, snapshot.ciphertext, snapshot.snapshotVersion, nowDate.toISOString(), snapshot.envelopeVersion, snapshot.wraps ? JSON.stringify(snapshot.wraps) : null]) as unknown as { rows: SessionRow[] };
+          if (!updated.rows[0]) return { code: 'snapshot-version-conflict' as const, currentVersion: locked.snapshot_version };
+          await insertRevertAudit(query, {
+            id: revertId, sessionId, managerUid, managerEmail, scope, outcome: 'reverted',
+            prior: priorEnvelope, priorSnapshotVersion: locked.snapshot_version,
+            newSnapshotVersion: snapshot.snapshotVersion, undoneRevertId: null, changedAt: nowDate,
+          });
+          return { stored: updated.rows[0] };
+        });
+        if ('stored' in outcome && outcome.stored) {
+          results.push({
+            sessionId, outcome: 'reverted', scope, revertId,
+            snapshotVersion: outcome.stored.snapshot_version,
+          });
+        } else {
+          const code = 'code' in outcome ? outcome.code : 'snapshot-version-conflict';
+          results.push({
+            sessionId, outcome: 'rejected', code, scope,
+            currentVersion: 'currentVersion' in outcome ? outcome.currentVersion : undefined,
+          });
+        }
+      }
+      response.set('Cache-Control', 'no-store').json({
+        ack: 'bulk-revert' as const,
+        accountUid,
+        since,
+        results,
+        revertedCount: results.filter(result => result.outcome === 'reverted').length,
+        rejectedCount: results.filter(result => result.outcome === 'rejected').length,
+      });
+    } catch { response.status(503).json({ error: 'Could not bulk-revert the uploads' }); }
+  };
+  router.post('/bulk-revert', requireManager, enforceRetention, handleBulkRevert);
+
   // Manager voiding (#72, spec Sections 8.1-8.4): reversible review
   // annotations stored unencrypted against (session, row, field), separate
   // from the encrypted blob. Managers cannot void while the session is a
@@ -1049,6 +1256,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     const result = await pool.query<SessionRow>(`SELECT ${SESSION_COLUMNS},account_uid FROM sessions WHERE id = $1`, [id]);
     const loaded = result.rows[0];
     if (!loaded) return { error: 'Session not found', status: 404 as const };
+    if (isExpiredSlot(loaded.hour_slot, nowDate)) return { error: 'Session not found', status: 404 as const };
     return { row: await lazyFinalize(loaded, nowDate) };
   }
 

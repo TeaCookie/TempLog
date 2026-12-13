@@ -57,7 +57,14 @@ function encodeBase64Url(bytes: ArrayBuffer): string {
   return window.btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-export function PushProof() {
+export function PushProof(props: {
+  heading?: string;
+  showTestPush?: boolean;
+  showBackgroundOptIn?: boolean;
+} = {}) {
+  const heading = props.heading ?? 'Install and test push';
+  const showTestPush = props.showTestPush ?? true;
+  const showBackgroundOptIn = props.showBackgroundOptIn ?? true;
   const [serviceWorkerReady, setServiceWorkerReady] = React.useState(false);
   const [subscription, setSubscription] = React.useState<PushSubscription | null>(null);
   const [backgroundOptIn, setBackgroundOptIn] = React.useState<boolean | null>(null);
@@ -88,7 +95,7 @@ export function PushProof() {
         setServiceWorkerReady(true);
         const current = await registration.pushManager.getSubscription();
         setSubscription(current);
-        if (current) void loadBackgroundOptIn(current.endpoint);
+        if (current && showBackgroundOptIn) void loadBackgroundOptIn(current.endpoint);
         setStatus('App ready. Install it, then enable notifications on this device.');
       })
       .catch(() => setStatus('Could not register the service worker. Check the HTTPS deployment.'));
@@ -131,7 +138,7 @@ export function PushProof() {
       if (!response.ok) throw new Error(result.error ?? 'Could not save the background opt-in.');
       setBackgroundOptIn(next);
       setStatus(next
-        ? 'Background out-of-range alerts are on for this device. Keep the background decryption enrolled in the admin key section while unlocked.'
+        ? 'Background out-of-range alerts are on for this device. Keep the background decryption enrolment active in the admin key section while unlocked.'
         : 'Background out-of-range alerts are off for this device. New-upload notices will only say a session arrived.');
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not save the background opt-in.');
@@ -179,8 +186,10 @@ export function PushProof() {
       if (!saveResponse.ok) throw new Error(saveResult.error ?? 'Could not save this device subscription.');
 
       setSubscription(next);
-      void loadBackgroundOptIn(next.endpoint);
-      setStatus('This device is subscribed. Send a test push, then close the app to check delivery.');
+      if (showBackgroundOptIn) void loadBackgroundOptIn(next.endpoint);
+      setStatus(showTestPush
+        ? 'This device is subscribed. Send a test push, then close the app to check delivery.'
+        : 'This device is subscribed for recording reminders.');
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not enable push notifications.');
     } finally {
@@ -212,7 +221,7 @@ export function PushProof() {
 
   return (
     <section className="push-proof" aria-labelledby="push-proof-title">
-      <h2 id="push-proof-title">Install and test push</h2>
+      <h2 id="push-proof-title">{heading}</h2>
       {installPrompt ? (
         <button type="button" onClick={installApp}>Install TempLog</button>
       ) : (
@@ -221,27 +230,34 @@ export function PushProof() {
       <button type="button" onClick={enablePush} disabled={busy || !serviceWorkerReady}>
         {subscription ? 'Refresh this device subscription' : 'Enable notifications'}
       </button>
-      {subscription && (
+      {!showTestPush && (
+        <p className="push-help">On the day you are the assigned recorder, this device gets a reminder each hour and one follow-up 15 minutes later, until you sign out.</p>
+      )}
+      {showBackgroundOptIn && subscription && (
         <>
           <button type="button" onClick={toggleBackgroundOptIn} disabled={busy}>
             {backgroundOptIn ? 'Turn off background out-of-range alerts' : 'Turn on background out-of-range alerts'}
           </button>
-          <p className="push-help">Trusted manager devices only. New-upload notices say how many readings are out of range only when this is on and background decryption is enrolled below while the admin key is unlocked. Otherwise a new-upload notice only says a session arrived.</p>
+          <p className="push-help">Trusted devices only. Notices say how many readings are out of range only when this is on and background decryption is enrolled below while the admin key is unlocked. Otherwise a new-upload notice only says a session arrived.</p>
         </>
       )}
-      <label>
-        Push test token
-        <input
-          type="password"
-          autoComplete="off"
-          value={testToken}
-          onChange={(event) => setTestToken(event.target.value)}
-          placeholder="Set PUSH_TEST_TOKEN on the API"
-        />
-      </label>
-      <button type="button" onClick={sendTestPush} disabled={busy || !subscription || !testToken}>
-        Send test notification
-      </button>
+      {showTestPush && (
+        <>
+          <label>
+            Push test token
+            <input
+              type="password"
+              autoComplete="off"
+              value={testToken}
+              onChange={(event) => setTestToken(event.target.value)}
+              placeholder="Set PUSH_TEST_TOKEN on the API"
+            />
+          </label>
+          <button type="button" onClick={sendTestPush} disabled={busy || !subscription || !testToken}>
+            Send test notification
+          </button>
+        </>
+      )}
       <p className="push-status" aria-live="polite">{status}</p>
     </section>
   );
