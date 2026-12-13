@@ -24,6 +24,7 @@ export type SecurityEventOutcome = 'success' | 'failure';
 export const ROUTINE_SECURITY_ACTIONS = [
   'login.success',
   'login.failure',
+  'logout.success',
   'session.refresh',
   'device.registered',
   'device.expired',

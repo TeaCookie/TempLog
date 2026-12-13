@@ -58,7 +58,7 @@ recovery keys, or plaintext readings.
 Taxonomy:
 
 - Routine (retained 90 days, then purged): `login.success`, `login.failure`,
-  `session.refresh`, `device.registered`, `device.expired`,
+  `logout.success`, `session.refresh`, `device.registered`, `device.expired`,
   `device.registration_email_failed`, `envelope.fetch`.
 - Significant (retained indefinitely): `manager.onboarded`, `manager.removed`,
   `compromise.reported`, `owner.recovery`, `rewrap.started`,
@@ -97,7 +97,9 @@ fail the user request should catch errors and log them server-side (see
 Currently wired: fake-provider login success/failure on `POST /api/auth/login`;
 Firebase client sign-ins report one verified `login.success` via the
 authenticated `POST /api/auth/login-event` endpoint (actor derived from the
-token, never the body); manager key-envelope fetch (`envelope.fetch`); device
+token, never the body), and client sign-outs report one `logout.success` via
+`POST /api/auth/logout-event`, which also ends the active recorder sign-in
+session so hourly reminders (#32) stop; manager key-envelope fetch (`envelope.fetch`); device
 registration/expiry/revocation; and manager provisioning/revocation via the
 optional recorder in `server/manager-provisioning.ts` (used by
 `server/provision-manager.ts`). `session.refresh` is recorded when a same-day

@@ -27,6 +27,8 @@ const subscriptions = new Map<string, FakeSubscription>();
 const sessions = new Map<string, FakeSession>();
 const assignments = new Map<string, string>();
 const reminderSends = new Set<string>();
+const reminderInsertSql: string[] = [];
+const reminderSchemaSql: string[] = [];
 let fakeNowMs = Date.parse('2026-12-07T12:34:56.000Z');
 
 const database = {
@@ -34,6 +36,10 @@ const database = {
     if (sql.trim() === 'BEGIN' || sql.trim() === 'COMMIT' || sql.trim() === 'ROLLBACK') {
       return { rows: [], rowCount: 0 };
     }
+    if (sql.includes('CREATE TABLE IF NOT EXISTS reminder_sends') || sql.includes('reminder_sends_pkey')) {
+      reminderSchemaSql.push(sql);
+    }
+    if (sql.includes('INSERT INTO reminder_sends')) reminderInsertSql.push(sql);
     if (sql.includes("DELETE FROM sessions WHERE hour_slot < NOW()")) {
       const cutoff = fakeNowMs - 90 * 24 * 60 * 60 * 1000;
       let removed = 0;
@@ -195,8 +201,8 @@ const database = {
       row.updated_at = new Date();
       return { rows: [row], rowCount: 1 };
     }
-    if (sql.includes('FROM sessions WHERE account_uid = $1 AND hour_slot = $2 AND ciphertext IS NOT NULL')) {
-      const row = [...sessions.values()].find(item => item.account_uid === values[0] && item.hour_slot === values[1] && item.ciphertext !== null);
+    if (sql.includes('FROM sessions WHERE hour_slot = $1 AND ciphertext IS NOT NULL')) {
+      const row = [...sessions.values()].find(item => item.hour_slot === values[0] && item.ciphertext !== null);
       return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
     }
     if (sql.includes('hour_slot = $2')) {
@@ -502,4 +508,93 @@ test('reminder sweep sends hourly plus one follow-up, suppressing uploaded and s
 
   // Cron gate: wrong token is refused.
   assert.equal((await sweep('wrong-token')).status, 401);
+});
+
+const recorder2Endpoint = 'https://push.example/recorder-2';
+const putAssignment = (date: string, recorderUid: string | null) => fetch(`${baseUrl}/api/push/assignments`, {
+  method: 'PUT', headers: { Authorization: `Bearer ${managerToken}`, 'Content-Type': 'application/json' },
+  body: JSON.stringify({ date, recorderUid }),
+});
+
+test('reminder sweep suppresses an hour uploaded by another recorder', async () => {
+  assert.equal((await putAssignment('2026-12-08', 'recorder@example.test')).status, 200);
+  users.get('recorder@example.test')!.stamp = Math.floor(Date.parse('2026-12-08T08:00:00.000Z') / 1000);
+  // Another recorder already uploaded the 09:00 hour.
+  sessions.set('22222222-2222-4222-8222-222222222222', {
+    id: '22222222-2222-4222-8222-222222222222', account_uid: 'recorder2@example.test', device_id: deviceId,
+    hour_slot: '2026-12-08T09:00:00.000Z', recording_status: 'finalized', sync_status: 'pending',
+    snapshot_version: 1, finalized_at: new Date(), finalization_reason: 'finish', sync_completed_at: null,
+    wrapped_key: 'W'.repeat(342), iv: 'I'.repeat(16), ciphertext: 'C'.repeat(87_403),
+    envelope_version: 1, key_wraps: null, uploaded_at: new Date(), updated_at: new Date(),
+  });
+
+  await setClock('2026-12-08T09:00:05.000Z');
+  const beforeSends = sentPushes.length;
+  const suppressedBody = await (await sweep()).json() as { sent: number; suppressed: number; assignments: number };
+  assert.equal(suppressedBody.assignments, 1);
+  assert.equal(suppressedBody.suppressed, 1);
+  assert.equal(suppressedBody.sent, 0);
+  assert.equal(sentPushes.length, beforeSends);
+
+  // Control: the next hour has no upload, so the assigned recorder is reminded.
+  await setClock('2026-12-08T10:00:05.000Z');
+  const hourlyBody = await (await sweep()).json() as { sent: number; hourly: number };
+  assert.equal(hourlyBody.hourly, 1);
+  assert.equal(hourlyBody.sent, 1);
+  assert.equal(sentPushes.at(-1)!.endpoint, recorderEndpoint);
+});
+
+test('reminder sweep still reminds a recorder assigned mid-hour', async () => {
+  const subscribed = await fetch(`${baseUrl}/api/push/subscriptions`, {
+    method: 'POST', headers: { Authorization: `Bearer ${recorder2Token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(subscriptionBody(recorder2Endpoint)),
+  });
+  assert.equal(subscribed.status, 201);
+  users.get('recorder2@example.test')!.stamp = Math.floor(Date.parse('2026-12-08T08:00:00.000Z') / 1000);
+
+  await setClock('2026-12-08T11:00:05.000Z');
+  const firstBody = await (await sweep()).json() as { hourly: number };
+  assert.equal(firstBody.hourly, 1);
+  assert.equal(sentPushes.at(-1)!.endpoint, recorderEndpoint);
+
+  // Reassigning within the same hour sends this hour's reminder to the new
+  // recorder too: dedup is per recorder, not per hour slot alone.
+  assert.equal((await putAssignment('2026-12-08', 'recorder2@example.test')).status, 200);
+  const secondBody = await (await sweep()).json() as { sent: number; hourly: number };
+  assert.equal(secondBody.hourly, 1);
+  assert.equal(secondBody.sent, 1);
+  assert.equal(sentPushes.at(-1)!.endpoint, recorder2Endpoint);
+  assert.match(reminderInsertSql.at(-1)!, /ON CONFLICT \(date_utc, recorder_uid, hour_slot, kind\)/);
+  assert.equal(
+    reminderSchemaSql.some(sql => sql.includes('PRIMARY KEY (date_utc, recorder_uid, hour_slot, kind)')),
+    true,
+  );
+});
+
+test('manual sign-out ends the recorder session so reminders stop until re-sign-in', async () => {
+  assert.equal((await putAssignment('2026-12-08', 'recorder@example.test')).status, 200);
+  await setClock('2026-12-08T12:00:05.000Z');
+  const controlBody = await (await sweep()).json() as { hourly: number };
+  assert.equal(controlBody.hourly, 1);
+  assert.equal(sentPushes.at(-1)!.endpoint, recorderEndpoint);
+
+  const signedOut = await fetch(`${baseUrl}/api/auth/logout-event`, {
+    method: 'POST', headers: { Authorization: `Bearer ${recorderToken}` },
+  });
+  assert.equal(signedOut.status, 204);
+  assert.equal((await fetch(`${baseUrl}/api/auth/me`, { headers: { Authorization: `Bearer ${recorderToken}` } })).status, 401);
+  assert.equal((await fetch(`${baseUrl}/api/auth/logout-event`, { method: 'POST' })).status, 401);
+
+  await setClock('2026-12-08T13:00:05.000Z');
+  const beforeSends = sentPushes.length;
+  const suppressedBody = await (await sweep()).json() as { sent: number; suppressed: number };
+  assert.equal(suppressedBody.sent, 0);
+  assert.equal(suppressedBody.suppressed, 1);
+  assert.equal(sentPushes.length, beforeSends);
+
+  // Signing in again restores that hour's reminder.
+  recorderToken = await login('recorder@example.test', 'recorder-password');
+  const restoredBody = await (await sweep()).json() as { sent: number; hourly: number };
+  assert.equal(restoredBody.hourly, 1);
+  assert.equal(sentPushes.at(-1)!.endpoint, recorderEndpoint);
 });
