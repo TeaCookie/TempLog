@@ -36,7 +36,7 @@ older issues and decisions this specification supersedes.
 | [05-finalization-and-late-upload.md](05-finalization-and-late-upload.md) | 5, 5.1–5.6 | Finish online/offline, server auto-finalization, delayed sync within retention, recorder UI after finalization |
 | [06-manager-identities-and-access.md](06-manager-identities-and-access.md) | 6, 6.1–6.6 | Account vs crypto unlock, SMS and device registration, recorder single sign-in, unlock timeout, multiple managers, removal, owner vs operator |
 | [07-manager-key-recovery.md](07-manager-key-recovery.md) | 7, 7.1–7.3 | Personal recovery key and rotation, PBKDF2 passphrase protection, exceptional owner master recovery, company deletion |
-| [08-manager-review-voiding-and-reverts.md](08-manager-review-voiding-and-reverts.md) | 8, 8.1–8.5 | Void annotations, shared void state and audit, reverts that replace the session blob |
+| [08-manager-review-voiding-and-reverts.md](08-manager-review-voiding-and-reverts.md) | 8, 8.1–8.5 | Void annotations, shared void state and audit, reverts that replace the session blob, client-side data export |
 | [09-retention-backups-and-security-events.md](09-retention-backups-and-security-events.md) | 9, 9.1–9.3 | 90-day rolling retention, provider-managed backups and restore, routine vs significant security events |
 | [10-lifecycle-states-and-acknowledgements.md](10-lifecycle-states-and-acknowledgements.md) | 10 | Draft, finalized, sync pending, fully synchronized, and acknowledgement meanings |
 | [11-implementation-requirements-and-acceptance.md](11-implementation-requirements-and-acceptance.md) | 11 | Acceptance checklist by area |
