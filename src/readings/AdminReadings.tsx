@@ -18,6 +18,13 @@ import {
   type RevertScope,
   type RewrapApi,
 } from './rewrap-client';
+import { fetchDecryptedLayouts } from './layout-store';
+import {
+  annotateSessionRows,
+  groupByHousing,
+  resolveRowDoor,
+  type LayoutVersion,
+} from './layouts';
 import {
   countOutOfRangeReadings,
   highlightForRow,
@@ -66,11 +73,16 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const [loading, setLoading] = React.useState(false);
   const [rewrapping, setRewrapping] = React.useState(false);
   const [reverting, setReverting] = React.useState('');
+  const [layouts, setLayouts] = React.useState<LayoutVersion[]>([]);
   const [view, setView] = React.useState<'exact' | 'hourly'>('exact');
   const [hourlyRow, setHourlyRow] = React.useState(1);
+  // #29 highlighting resolves doors through the #28 layouts loaded below
+  // unless the caller supplied its own resolver.
+  const effectiveResolveDoorId: DoorIdResolver = resolveDoorId
+    ?? ((rowNumber, hourSlot) => resolveRowDoor(layouts, hourSlot, rowNumber)?.doorId ?? undefined);
 
   async function loadSessions() {
-    setLoading(true); setStatus(''); setSessions([]); setVoidsBySession({}); setAuditByCell({});
+    setLoading(true); setStatus(''); setSessions([]); setVoidsBySession({}); setAuditByCell({}); setLayouts([]);
     try {
       const token = await getApiToken();
       if (!token) throw new Error('Your sign-in has expired.');
@@ -100,10 +112,22 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
         } catch { initialVoids[record.id] = []; }
       }));
       setVoidsBySession(initialVoids);
+      // Layouts are fetched and decrypted here, on the manager device
+      // only; failure degrades to row numbers without hiding sessions.
+      let layoutNote = '';
+      try {
+        const loadedLayouts = await fetchDecryptedLayouts(makeApi(token), { privateKeyPem, managerIdentityId });
+        setLayouts(loadedLayouts.layouts);
+        if (loadedLayouts.failed > 0) {
+          layoutNote = ' ' + loadedLayouts.failed + ' layout version(s) could not be decrypted.';
+        }
+      } catch {
+        layoutNote = ' Layouts could not be loaded, so rows are shown by number only.';
+      }
       const failed = result.sessions.length - valid.length;
-      setStatus(result.sessions.length === 0 ? 'No sessions stored yet.' :
+      setStatus((result.sessions.length === 0 ? 'No sessions stored yet.' :
         failed === 0 ? valid.length + ' encrypted session' + (valid.length === 1 ? '' : 's') + ' decrypted.' :
-        valid.length + ' of ' + result.sessions.length + ' sessions decrypted. ' + failed + ' could not be decrypted; encrypted sessions remain stored.');
+        valid.length + ' of ' + result.sessions.length + ' sessions decrypted. ' + failed + ' could not be decrypted; encrypted sessions remain stored.') + layoutNote);
     } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not decrypt stored sessions.'); }
     finally { setLoading(false); }
   }
@@ -290,15 +314,30 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
         const voids = voidKeySet(voidsBySession[record.id] ?? record.voids);
         const summary = summarizeSession(payload, voids);
         const finalized = record.recordingStatus === 'finalized';
+        // Join the layout version effective at this session's hour slot:
+        // row numbers become permanent doors/housings for display, so a
+        // renumbered door keeps its earlier readings.
+        const annotatedRows = annotateSessionRows(payload.rows, payload.hourSlot, layouts);
+        const annotationByRow = new Map(annotatedRows.map(row => [row.number, row]));
+        const housingGroups = groupByHousing(
+          annotatedRows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded'),
+        ).filter(group => group.housingId !== null);
         // Highlighted limits (#29): pure presentation over decrypted values.
         // Voided readings are excluded (see voiding.ts) and never counted.
-        const outOfRangeCount = unitTypesConfig && resolveDoorId
-          ? countOutOfRangeReadings(payload, unitTypesConfig, resolveDoorId, voids)
+        const outOfRangeCount = unitTypesConfig
+          ? countOutOfRangeReadings(payload, unitTypesConfig, effectiveResolveDoorId, voids)
           : null;
         return (
           <section key={record.id} aria-label={'Session ' + record.hourSlot}>
             <h3>{new Date(record.hourSlot).toLocaleString()} · {record.recordingStatus} · sync {record.syncStatus}</h3>
             <p>{payload.rows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded').length} rows with entries</p>
+            {layouts.length > 0 && housingGroups.length > 0 && (
+              <p>
+                Housing groups: {housingGroups.map(group =>
+                  `${group.housingLabel ?? group.housingId} (${group.items.length} door${group.items.length === 1 ? '' : 's'} with entries)`,
+                ).join(' · ')}
+              </p>
+            )}
             <p>
               Temp average: {formatAverage(summary.temp.average)} ({summary.temp.counted} counted
               {summary.temp.voidedValues > 0 ? `, ${summary.temp.voidedValues} voided excluded` : ''})
@@ -319,12 +358,15 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
               {payload.rows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded' || isVoided(voids, row.number, 'temp') || isVoided(voids, row.number, 'product')).map(row => (
                 <li key={row.number}>
                   Row {row.number}
+                  {annotationByRow.get(row.number)?.doorId
+                    ? ` · ${annotationByRow.get(row.number)!.doorLabel} · ${annotationByRow.get(row.number)!.housingLabel}`
+                    : layouts.length > 0 ? ' · no door mapping for this date' : ''}
                   {( [['temp', 'Temp', row.temp], ['product', 'Product', row.product]] as Array<[ReadingField, string, SessionPayload['rows'][number]['temp']]> ).map(([field, label, cell]) => {
                     const voided = isVoided(voids, row.number, field);
                     const auditKey = `${record.id}:${cellKey(row.number, field)}`;
                     const audit = auditByCell[auditKey];
-                    const highlight = unitTypesConfig && resolveDoorId
-                      ? highlightForRow(unitTypesConfig, resolveDoorId, row.number, payload.hourSlot, field, cell, voided)
+                    const highlight = unitTypesConfig
+                      ? highlightForRow(unitTypesConfig, effectiveResolveDoorId, row.number, payload.hourSlot, field, cell, voided)
                       : undefined;
                     const outOfRange = highlight === 'out-of-range';
                     return (

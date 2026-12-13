@@ -1,6 +1,7 @@
 import React from 'react';
 import { getApiToken } from '../auth';
 import { AdminReadings } from './AdminReadings';
+import { AdminLayouts } from './AdminLayouts';
 import { UnitTypesAdmin } from './UnitTypesAdmin';
 import type { UnitTypesConfig } from './unit-types';
 import {
@@ -552,6 +553,7 @@ export function AdminKeySetup() {
             <p>Checking biometric unlock support on this device…</p>
           )}
         </div>
+        <AdminLayouts privateKeyPem={privateKeyPem} managerIdentityId={storedKey?.managerIdentityId} />
         <div className="background-checks">
           {backgroundEnrolled ? (
             <>
