@@ -22,8 +22,21 @@ import { fetchDecryptedLayouts } from './layout-store';
 import {
   annotateSessionRows,
   groupByHousing,
+  resolveRowDoor,
   type LayoutVersion,
 } from './layouts';
+import {
+  countOutOfRangeReadings,
+  highlightForRow,
+  type DoorIdResolver,
+  type UnitTypesConfig,
+} from './unit-types';
+import {
+  buildHourlySeries,
+  formatHourlyPoint,
+  type HourlyPoint,
+  type HourlySessionInput,
+} from './hourly-view';
 
 type EncryptedSessionRecord = {
   id: string; accountId: string; deviceId: string; hourSlot: string;
@@ -45,7 +58,13 @@ function formatAverage(average: number | null): string {
   return average === null ? 'no counted readings' : average.toFixed(1) + ' °C';
 }
 
-export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKeyPem: string; managerIdentityId?: string }) {
+export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfig, resolveDoorId }: {
+  privateKeyPem: string;
+  managerIdentityId?: string;
+  /** Decrypted private unit types + limits (#29); highlighting also needs the #28 door resolver. */
+  unitTypesConfig?: UnitTypesConfig | null;
+  resolveDoorId?: DoorIdResolver;
+}) {
   const [sessions, setSessions] = React.useState<Array<{ record: EncryptedSessionRecord; payload: SessionPayload }>>([]);
   const [voidsBySession, setVoidsBySession] = React.useState<Record<string, VoidAnnotation[]>>({});
   const [auditByCell, setAuditByCell] = React.useState<Record<string, VoidAuditEntry[]>>({});
@@ -55,6 +74,12 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
   const [rewrapping, setRewrapping] = React.useState(false);
   const [reverting, setReverting] = React.useState('');
   const [layouts, setLayouts] = React.useState<LayoutVersion[]>([]);
+  const [view, setView] = React.useState<'exact' | 'hourly'>('exact');
+  const [hourlyRow, setHourlyRow] = React.useState(1);
+  // #29 highlighting resolves doors through the #28 layouts loaded below
+  // unless the caller supplied its own resolver.
+  const effectiveResolveDoorId: DoorIdResolver = resolveDoorId
+    ?? ((rowNumber, hourSlot) => resolveRowDoor(layouts, hourSlot, rowNumber)?.doorId ?? undefined);
 
   async function loadSessions() {
     setLoading(true); setStatus(''); setSessions([]); setVoidsBySession({}); setAuditByCell({}); setLayouts([]);
@@ -254,6 +279,16 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
     } finally { setRewrapping(false); }
   }
 
+  const hourlyInputs: HourlySessionInput[] = sessions.map(({ record, payload }) => ({
+    sessionId: record.id,
+    hourSlot: record.hourSlot,
+    payload,
+    voids: voidKeySet(voidsBySession[record.id] ?? record.voids),
+  }));
+  const hourlySeries = buildHourlySeries(hourlyInputs, hourlyRow);
+  const hourlyPointStyle = (point: HourlyPoint) =>
+    point.kind !== 'gap' && point.voided ? { opacity: 0.45 } : undefined;
+
   return (
     <section className="admin-readings" aria-labelledby="admin-readings-title">
       <h2 id="admin-readings-title">Admin sessions</h2>
@@ -264,8 +299,18 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
           {rewrapping ? 'Rewrapping…' : 'Rewrap retained sessions for all current managers (owner)'}
         </button>
       )}
+      <p>
+        <button type="button" aria-pressed={view === 'exact'} onClick={() => setView('exact')}>Exact view</button>{' '}
+        <button type="button" aria-pressed={view === 'hourly'} onClick={() => setView('hourly')}>Hourly view</button>{' '}
+        <label htmlFor="hourly-row">Row</label>{' '}
+        <select id="hourly-row" value={hourlyRow} onChange={event => setHourlyRow(Number(event.target.value))}>
+          {Array.from({ length: 50 }, (_, index) => index + 1).map(rowNumber => (
+            <option key={rowNumber} value={rowNumber}>{rowNumber}</option>
+          ))}
+        </select>
+      </p>
       <p role="status">{status}</p>
-      {sessions.map(({ record, payload }) => {
+      {view === 'exact' && sessions.map(({ record, payload }) => {
         const voids = voidKeySet(voidsBySession[record.id] ?? record.voids);
         const summary = summarizeSession(payload, voids);
         const finalized = record.recordingStatus === 'finalized';
@@ -277,6 +322,11 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
         const housingGroups = groupByHousing(
           annotatedRows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded'),
         ).filter(group => group.housingId !== null);
+        // Highlighted limits (#29): pure presentation over decrypted values.
+        // Voided readings are excluded (see voiding.ts) and never counted.
+        const outOfRangeCount = unitTypesConfig
+          ? countOutOfRangeReadings(payload, unitTypesConfig, effectiveResolveDoorId, voids)
+          : null;
         return (
           <section key={record.id} aria-label={'Session ' + record.hourSlot}>
             <h3>{new Date(record.hourSlot).toLocaleString()} · {record.recordingStatus} · sync {record.syncStatus}</h3>
@@ -294,6 +344,9 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
               {' · '}Product average: {formatAverage(summary.product.average)} ({summary.product.counted} counted
               {summary.product.voidedValues > 0 ? `, ${summary.product.voidedValues} voided excluded` : ''})
             </p>
+            {outOfRangeCount !== null && (
+              <p>{outOfRangeCount} reading{outOfRangeCount === 1 ? '' : 's'} out of range for their door's unit type limits.</p>
+            )}
             {!finalized && <p>Voiding and reverts are available after this session is finalized.</p>}
             {finalized && managerIdentityId && (
               <p>
@@ -312,9 +365,18 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
                     const voided = isVoided(voids, row.number, field);
                     const auditKey = `${record.id}:${cellKey(row.number, field)}`;
                     const audit = auditByCell[auditKey];
+                    const highlight = unitTypesConfig
+                      ? highlightForRow(unitTypesConfig, effectiveResolveDoorId, row.number, payload.hourSlot, field, cell, voided)
+                      : undefined;
+                    const outOfRange = highlight === 'out-of-range';
                     return (
-                      <span key={field} style={voided ? { opacity: 0.45 } : undefined}>
-                        {' · '}{label}: {cellLabel(cell.state, cell.value, voided)}{' '}
+                      <span
+                        key={field}
+                        className={outOfRange ? 'limit-out-of-range' : undefined}
+                        data-out-of-range={outOfRange ? true : undefined}
+                        style={voided ? { opacity: 0.45 } : undefined}
+                      >
+                        {' · '}{label}: {cellLabel(cell.state, cell.value, voided)}{outOfRange ? ' (out of range)' : ''}{' '}
                         <button
                           type="button"
                           disabled={!finalized || busyCell === auditKey}
@@ -369,6 +431,25 @@ export function AdminReadings({ privateKeyPem, managerIdentityId }: { privateKey
           </section>
         );
       })}
+      {view === 'hourly' && (
+        <section aria-label="Hourly view">
+          <h3>Hourly view — row {hourlyRow}</h3>
+          <p>Latest reading per hour. Empty means the cooler was marked empty; Gap (missed) means no reading was recorded for that hour.</p>
+          {hourlySeries.length === 0 ? (
+            <p>No sessions loaded yet. Load sessions to see the hourly view.</p>
+          ) : (
+            <ol>
+              {hourlySeries.map(row => (
+                <li key={row.hourSlot} data-hour-slot={row.hourSlot}>
+                  {new Date(row.hourSlot).toLocaleString()}
+                  {' · '}Temp: <span data-kind={row.temp.kind} className={row.temp.kind === 'gap' ? 'hourly-gap' : undefined} style={hourlyPointStyle(row.temp)}>{formatHourlyPoint(row.temp)}</span>
+                  {' · '}Product: <span data-kind={row.product.kind} className={row.product.kind === 'gap' ? 'hourly-gap' : undefined} style={hourlyPointStyle(row.product)}>{formatHourlyPoint(row.product)}</span>
+                </li>
+              ))}
+            </ol>
+          )}
+        </section>
+      )}
     </section>
   );
 }
