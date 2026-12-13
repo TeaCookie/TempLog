@@ -9,6 +9,7 @@ import {
   commitRewrapOperation,
   computeKeyId,
   createManagerIdentity,
+  createSuccessorOwnerIdentity,
   getCurrentIdentityForUser,
   getRewrapOperation,
   isValidKeyEnvelope,
@@ -23,6 +24,7 @@ import {
   uploadRewrapWraps,
   type ManagerIdentityRecord,
 } from '../manager-identities.js';
+import { OWNER_RECOVERY_SCHEMA_SQL } from '../owner-recovery.js';
 
 /**
  * Canonical identity-record APIs (issue #69; issue #74 stacks unlock timeout
@@ -47,6 +49,12 @@ import {
  * class for issue #71) via `authorizeEnvelopeFetch`; over-limit fetches get
  * 429 with `Retry-After`. This throttles online fetching as an anomaly
  * signal only; it cannot stop offline guessing against a stolen envelope.
+ *
+ * Issue #70: PUT /manager-identity/successor creates the pending successor
+ * owner identity for exceptional recovery, and POST /rewrap/operations with
+ * kind `recovery` + successorOwnerIdentityId prepares that rewrap (the
+ * retained-session scope and agreement gate live in owner-recovery.ts; the
+ * operator's offline master key never reaches this server).
  */
 
 function identityJson(identity: ManagerIdentityRecord) {
@@ -101,6 +109,7 @@ export function createReadingsRouter(
   const ensureSchema: RequestHandler = async (_request, response, next) => {
     schemaReady ??= (async () => {
       for (const sql of MANAGER_IDENTITY_SCHEMA_SQL) await pool.query(sql);
+      for (const sql of OWNER_RECOVERY_SCHEMA_SQL) await pool.query(sql);
       await pool.query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS is_owner BOOLEAN NOT NULL DEFAULT FALSE');
       // One-time migration of the retired singleton vault into the designated
       // owner's identity record. The vault table itself is left in place but is
@@ -190,29 +199,40 @@ export function createReadingsRouter(
   router.get('/manager-identity', requireManager, ensureSchema, getOwnIdentity);
   router.get('/admin-key', requireManager, ensureSchema, getOwnIdentity);
 
+  type IdentityBody = {
+    publicKeyPem?: unknown; encryptedPrivateKey?: unknown; salt?: unknown; iv?: unknown;
+    kdfIterations?: unknown; recoveryEncryptedPrivateKey?: unknown; recoverySalt?: unknown;
+    recoveryIv?: unknown; recoveryKdfIterations?: unknown;
+  } | undefined;
+  const identityInputFromBody = (body: IdentityBody) => ({
+    publicKeyPem: body?.publicKeyPem,
+    passphraseEnvelope: {
+      encryptedPrivateKey: body?.encryptedPrivateKey, salt: body?.salt,
+      iv: body?.iv, kdfIterations: body?.kdfIterations,
+    },
+    recoveryEnvelope: {
+      encryptedPrivateKey: body?.recoveryEncryptedPrivateKey, salt: body?.recoverySalt,
+      iv: body?.recoveryIv, kdfIterations: body?.recoveryKdfIterations,
+    },
+  });
   const createOwnIdentity: RequestHandler = async (request, response) => {
-    const body = request.body as {
-      publicKeyPem?: unknown; encryptedPrivateKey?: unknown; salt?: unknown; iv?: unknown;
-      kdfIterations?: unknown; recoveryEncryptedPrivateKey?: unknown; recoverySalt?: unknown;
-      recoveryIv?: unknown; recoveryKdfIterations?: unknown;
-    } | undefined;
+    const body = request.body as IdentityBody;
     try {
-      const identity = await createManagerIdentity(pool, request.authUser!.uid, {
-        publicKeyPem: body?.publicKeyPem,
-        passphraseEnvelope: {
-          encryptedPrivateKey: body?.encryptedPrivateKey, salt: body?.salt,
-          iv: body?.iv, kdfIterations: body?.kdfIterations,
-        },
-        recoveryEnvelope: {
-          encryptedPrivateKey: body?.recoveryEncryptedPrivateKey, salt: body?.recoverySalt,
-          iv: body?.recoveryIv, kdfIterations: body?.recoveryKdfIterations,
-        },
-      });
+      const identity = await createManagerIdentity(pool, request.authUser!.uid, identityInputFromBody(body));
       response.status(201).set('Cache-Control', 'no-store').json({ identity: identityJson(identity) });
     } catch (error) { handleServiceError(error, response, 'Could not save the manager identity'); }
   };
   router.put('/manager-identity', requireManager, ensureSchema, createOwnIdentity);
   router.put('/admin-key', requireManager, ensureSchema, createOwnIdentity);
+
+  const createOwnSuccessor: RequestHandler = async (request, response) => {
+    const body = request.body as IdentityBody;
+    try {
+      const identity = await createSuccessorOwnerIdentity(pool, request.authUser!.uid, identityInputFromBody(body));
+      response.status(201).set('Cache-Control', 'no-store').json({ identity: identityJson(identity) });
+    } catch (error) { handleServiceError(error, response, 'Could not save the successor owner identity'); }
+  };
+  router.put('/manager-identity/successor', requireManager, ensureSchema, createOwnSuccessor);
 
   const updatePassphrase: RequestHandler = async (request, response) => {
     try {
@@ -249,13 +269,14 @@ export function createReadingsRouter(
     try {
       const body = request.body as {
         kind?: unknown; targetManagerIdentityIds?: unknown; sessionIds?: unknown;
-        retireManagerIdentityId?: unknown; expectedKeyHashes?: unknown;
+        retireManagerIdentityId?: unknown; successorOwnerIdentityId?: unknown; expectedKeyHashes?: unknown;
       } | undefined;
       const operation = await prepareRewrapOperation(pool, request.authUser!.uid, {
         kind: body?.kind,
         targetManagerIdentityIds: body?.targetManagerIdentityIds,
         sessionIds: body?.sessionIds,
         retireManagerIdentityId: body?.retireManagerIdentityId,
+        successorOwnerIdentityId: body?.successorOwnerIdentityId,
         expectedKeyHashes: body?.expectedKeyHashes,
       });
       response.status(201).set('Cache-Control', 'no-store').json({ operation });

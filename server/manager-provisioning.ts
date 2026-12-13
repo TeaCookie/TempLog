@@ -17,6 +17,20 @@ export type ManagerEventRecorder = (event: {
 
 const noopRecorder: ManagerEventRecorder = async () => undefined;
 
+/** Disclosure version recorded when the designated owner accepts exceptional master recovery (issue #70). */
+export const MASTER_RECOVERY_DISCLOSURE_VERSION = 'master-recovery-v1';
+
+/**
+ * The advance disclosure the designated owner accepts at provisioning (spec
+ * Section 7.2): the operator holds the company's offline master recovery key
+ * and, in the sole exceptional case where the owner has lost both the
+ * cryptographic passphrase and the personal recovery key, can technically
+ * use it to access historical company data to restore the owner's access.
+ * The key is never stored in the database or server configuration, and the
+ * procedure is not used for routine recovery or administration.
+ */
+export const MASTER_RECOVERY_DISCLOSURE = 'The platform operator holds this company\'s offline master recovery key, kept physically offline and never in the database or server configuration. In the sole exceptional case where the designated owner has lost both the cryptographic passphrase and the personal recovery key, the operator may use that key under this advance agreement to create a new owner identity and rewrap retained historical session keys. The owner accepts that this technically gives the operator the capability to access historical company data during that exceptional recovery, and that the operator may be able to view it. The key is not used for routine manager recovery, onboarding, or ordinary administration.';
+
 export type ProvisionManagerOptions = {
   /**
    * Flag this manager as the single designated company owner (spec Sections 6.4/6.6).
@@ -24,6 +38,14 @@ export type ProvisionManagerOptions = {
    * The server authorizes onboarding/rewrap initiation to the owner only.
    */
   isOwner?: boolean;
+  /**
+   * Record the owner's advance master-recovery agreement (spec Section 7.2)
+   * at provisioning. Owner-only: exceptional recovery refuses to run until
+   * this is recorded. Defaults the disclosure version to
+   * `MASTER_RECOVERY_DISCLOSURE_VERSION` when recording.
+   */
+  masterRecoveryAcknowledged?: boolean;
+  masterRecoveryDisclosureVersion?: string;
 };
 
 /**
@@ -37,12 +59,21 @@ export async function provisionManager(
   uid: string,
   optionsOrRecorder: ProvisionManagerOptions | ManagerEventRecorder = {},
   maybeRecorder?: ManagerEventRecorder,
-): Promise<{ uid: string; email: string; isOwner: boolean }> {
+): Promise<{ uid: string; email: string; isOwner: boolean; masterRecoveryDisclosureVersion: string | null }> {
   const options = typeof optionsOrRecorder === 'function' ? {} : optionsOrRecorder;
   const recordEvent = typeof optionsOrRecorder === 'function' ? optionsOrRecorder : (maybeRecorder ?? noopRecorder);
   const identity = await auth.getUser(uid);
   if (!identity.email || identity.disabled) throw new Error('Firebase identity must have an email and be enabled');
   const isOwner = options.isOwner === true;
+  const recordAgreement = options.masterRecoveryAcknowledged === true;
+  if (recordAgreement && !isOwner) {
+    throw new Error('The master-recovery agreement can only be recorded for the designated owner');
+  }
+  const disclosureVersion = recordAgreement
+    ? (typeof options.masterRecoveryDisclosureVersion === 'string' && options.masterRecoveryDisclosureVersion.trim()
+      ? options.masterRecoveryDisclosureVersion.trim().slice(0, 64)
+      : MASTER_RECOVERY_DISCLOSURE_VERSION)
+    : null;
   if (isOwner) {
     const existing = await database.query(
       "SELECT firebase_uid FROM app_users WHERE is_owner = TRUE AND active = TRUE AND firebase_uid <> $1",
@@ -54,11 +85,18 @@ export async function provisionManager(
     ON CONFLICT (firebase_uid) DO UPDATE SET email=EXCLUDED.email, role='manager', active=TRUE,
       is_owner = app_users.is_owner OR EXCLUDED.is_owner, updated_at=NOW()`,
     [identity.uid, identity.email, isOwner]);
+  if (recordAgreement && disclosureVersion) {
+    // Advance agreement (spec 7.2): recorded once at provisioning and never
+    // cleared by later re-provisioning, so exceptional recovery can require it.
+    await database.query(`UPDATE app_users SET master_recovery_agreed_at = COALESCE(master_recovery_agreed_at, NOW()),
+      master_recovery_disclosure_version = $2, updated_at = NOW() WHERE firebase_uid = $1 AND role = 'manager'`,
+      [identity.uid, disclosureVersion]);
+  }
   await recordEvent({
     actorUid: null, actorEmail: null, targetUid: identity.uid,
     action: 'manager.onboarded', outcome: 'success',
   });
-  return { uid: identity.uid, email: identity.email, isOwner };
+  return { uid: identity.uid, email: identity.email, isOwner, masterRecoveryDisclosureVersion: disclosureVersion };
 }
 
 export async function revokeManager(
