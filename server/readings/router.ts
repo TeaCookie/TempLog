@@ -23,6 +23,7 @@ import {
   uploadRewrapWraps,
   type ManagerIdentityRecord,
 } from '../manager-identities.js';
+import { OWNER_RECOVERY_SCHEMA_SQL } from '../owner-recovery.js';
 
 /**
  * Canonical identity-record APIs (issue #69; issue #74 stacks unlock timeout
@@ -101,6 +102,7 @@ export function createReadingsRouter(
   const ensureSchema: RequestHandler = async (_request, response, next) => {
     schemaReady ??= (async () => {
       for (const sql of MANAGER_IDENTITY_SCHEMA_SQL) await pool.query(sql);
+      for (const sql of OWNER_RECOVERY_SCHEMA_SQL) await pool.query(sql);
       await pool.query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS is_owner BOOLEAN NOT NULL DEFAULT FALSE');
       // One-time migration of the retired singleton vault into the designated
       // owner's identity record. The vault table itself is left in place but is

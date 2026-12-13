@@ -65,10 +65,21 @@ Access-control notes:
 
      Run only if the `sessions` table exists. This is the same statement the
      app runs in `enforceRetention` (`server/sessions/router.ts`).
-   - Deleted companies: PENDING. No companies or tombstone model exists in
-     the code or the production database as of 2026-12-12. When company
-     deletion ships, add its tombstone purge step here and re-test before
-     relying on a restore. Until then this step is a recorded gap.
+   - Deleted companies (issue #70): if the `company_tombstones` table exists
+     and contains the single-company tombstone (`templog-single-company`),
+     the restored backup predates company deletion. Purge before serving
+     traffic by running `purgeTombstonedCompanyData` from
+     `server/owner-recovery.ts`, or equivalently:
+
+     ```sql
+     DELETE FROM sessions WHERE EXISTS (
+       SELECT 1 FROM company_tombstones WHERE company_id = 'templog-single-company'
+     );
+     ```
+
+     Company deletion also clears and retires identity recovery material;
+     the purge reapplies that too. Recovery material destroyed offline by
+     the operator cannot be restored from the database backup.
 5. Verify: expired-session count is 0, remaining counts match expectations,
    and fresh sessions remain.
 6. Cut over: point Vercel Production `DATABASE_URL` at the restored
