@@ -1,6 +1,7 @@
 import React from 'react';
 import { getApiToken } from '../auth';
 import { AdminReadings } from './AdminReadings';
+import { AdminLayouts } from './AdminLayouts';
 import {
   createPassphraseEnvelope,
   createRecoveryEnvelope,
@@ -502,6 +503,7 @@ export function AdminKeySetup() {
             <p>Checking biometric unlock support on this device…</p>
           )}
         </div>
+        <AdminLayouts privateKeyPem={privateKeyPem} managerIdentityId={storedKey?.managerIdentityId} />
         <AdminReadings privateKeyPem={privateKeyPem} managerIdentityId={storedKey?.managerIdentityId} />
       </section>
     );

@@ -3,6 +3,7 @@ import pg from 'pg';
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { createPushRouter } from './push/router.js';
 import { createReadingsRouter } from './readings/router.js';
+import { createLayoutsRouter } from './layouts/router.js';
 import { createSessionsRouter } from './sessions/router.js';
 import { createSecurityRouter } from './security/router.js';
 import { createAuthService, type AuthService, type AuthUser, type UserRole } from './auth.js';
@@ -144,6 +145,11 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
   }));
   const sessionsRouter = createSessionsRouter(database, requireManagerUser, requireRole(auth, database, 'recorder'), () => clock.now());
   app.use('/api/sessions', sessionsRouter);
+  // Encrypted layout versions (#28): manager-only at both mounts; recorder
+  // tokens are rejected and layout plaintext never leaves manager browsers.
+  const layoutsRouter = createLayoutsRouter(database, requireManagerUser);
+  app.use('/api/layouts', layoutsRouter);
+  app.use('/api/readings/layouts', layoutsRouter);
   // Frozen #76 contract mount used by the #67 client.
   app.use('/api/readings/sessions', sessionsRouter);
   app.use('/api', createSecurityRouter(database, requireManagerUser, { mail: mailProvider, now }));
