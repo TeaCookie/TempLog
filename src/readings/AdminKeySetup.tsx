@@ -1,6 +1,9 @@
 import React from 'react';
 import { getApiToken } from '../auth';
 import { AdminReadings } from './AdminReadings';
+import { AdminLayouts } from './AdminLayouts';
+import { UnitTypesAdmin } from './UnitTypesAdmin';
+import type { UnitTypesConfig } from './unit-types';
 import {
   createPassphraseEnvelope,
   createRecoveryEnvelope,
@@ -20,6 +23,7 @@ import {
   type BiometricDeviceState,
 } from './biometric-unlock';
 import { UnlockSession } from './unlock-session';
+import { createBrowserBackgroundDecryption } from '../push/background-decryption';
 import {
   MIN_PASSPHRASE_LENGTH,
   assessPassphrase,
@@ -83,6 +87,10 @@ async function requireSuccess(response: Response, fallback: string): Promise<voi
 
 export function AdminKeySetup() {
   const [storedKey, setStoredKey] = React.useState<StoredAdminKey | null>(null);
+  // Decrypted unit types + limits (#29), shared by the editor and the
+  // session view's highlighting. Door resolution by row comes from the
+  // #28 layouts once they land; until then AdminReadings shows no marks.
+  const [unitTypesConfig, setUnitTypesConfig] = React.useState<UnitTypesConfig | null>(null);
   const [privateKeyPem, setPrivateKeyPem] = React.useState('');
   const [passphrase, setPassphrase] = React.useState('');
   const [confirmation, setConfirmation] = React.useState('');
@@ -96,6 +104,17 @@ export function AdminKeySetup() {
   const [checkingKey, setCheckingKey] = React.useState(true);
   const [keyLoadFailed, setKeyLoadFailed] = React.useState(false);
   const [biometricState, setBiometricState] = React.useState<BiometricDeviceState | null>(null);
+  const [backgroundEnrolled, setBackgroundEnrolled] = React.useState<boolean | null>(null);
+
+  const backgroundDecryption = React.useMemo(() => createBrowserBackgroundDecryption(), []);
+
+  React.useEffect(() => {
+    let active = true;
+    void backgroundDecryption.isEnrolled()
+      .then((enrolled) => { if (active) setBackgroundEnrolled(enrolled); })
+      .catch(() => { if (active) setBackgroundEnrolled(false); });
+    return () => { active = false; };
+  }, [backgroundDecryption]);
 
   // Per-device biometric unlock (#11). The browser authenticator/storage are
   // created once; enrollment lives only in this browser profile on this device.
@@ -127,6 +146,7 @@ export function AdminKeySetup() {
     unlockSessionRef.current = new UnlockSession({
       onLock: (reason) => {
         setPrivateKeyPem('');
+        setUnitTypesConfig(null);
         setStatus(reason === 'manual'
           ? 'Admin key locked.'
           : 'Admin key locked after inactivity. Enter your passphrase to unlock again.');
@@ -437,6 +457,37 @@ export function AdminKeySetup() {
     } finally { setBusy(false); }
   }
 
+  // Background out-of-range alerts (#33): enrollment copies the unlocked
+  // key into device-local encrypted storage while unlocked (see
+  // src/push/background-decryption.ts). Limits themselves are owned by
+  // unit types (#29), so enrollment stores the device's current limits
+  // (none configured yet means notices stay generic until limits exist).
+  async function enableBackgroundChecks() {
+    if (!privateKeyPem) return;
+    setBusy(true);
+    setStatus('Enrolling background out-of-range checks on this device…');
+    try {
+      const currentLimits = await backgroundDecryption.getLimits().catch(() => undefined);
+      await backgroundDecryption.enroll(privateKeyPem, currentLimits ?? {});
+      setBackgroundEnrolled(true);
+      setStatus('Background decryption is enrolled on this device. Turn on background out-of-range alerts in the notifications section for counts; without opt-in, notices only say a session arrived.');
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Background checks could not be enrolled on this device.');
+    } finally { setBusy(false); }
+  }
+
+  async function disableBackgroundChecks() {
+    setBusy(true);
+    setStatus('Turning off background out-of-range checks on this device…');
+    try {
+      await backgroundDecryption.clear();
+      setBackgroundEnrolled(false);
+      setStatus('Background decryption is off on this device. New-upload notices will only say a session arrived.');
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Background checks could not be turned off on this device.');
+    } finally { setBusy(false); }
+  }
+
   function lockKey() {
     // Clears key material in the unlock session; onLock clears React state,
     // which unmounts the dashboard and its decrypted readings. The account
@@ -502,7 +553,36 @@ export function AdminKeySetup() {
             <p>Checking biometric unlock support on this device…</p>
           )}
         </div>
-        <AdminReadings privateKeyPem={privateKeyPem} managerIdentityId={storedKey?.managerIdentityId} />
+        <AdminLayouts privateKeyPem={privateKeyPem} managerIdentityId={storedKey?.managerIdentityId} />
+        <div className="background-checks">
+          {backgroundEnrolled ? (
+            <>
+              <p>Background decryption is enrolled on this device. With background out-of-range alerts also turned on in the notifications section, new-upload notices can report the out-of-range count while the app is closed.</p>
+              <button type="button" disabled={busy} onClick={() => void disableBackgroundChecks()}>
+                Turn off background decryption on this device
+              </button>
+            </>
+          ) : backgroundEnrolled === false ? (
+            <>
+              <p>Optionally let this trusted device decrypt new sessions in the background and report out-of-range counts in the new-upload notice. The unlocked admin key is copied into device-local encrypted storage; turning this off wipes it.</p>
+              <button type="button" disabled={busy} onClick={() => void enableBackgroundChecks()}>
+                Enable background decryption on this device
+              </button>
+            </>
+          ) : (
+            <p>Checking background decryption on this device…</p>
+          )}
+        </div>
+        <UnitTypesAdmin
+          privateKeyPem={privateKeyPem}
+          managerIdentityId={storedKey?.managerIdentityId}
+          onConfigChange={setUnitTypesConfig}
+        />
+        <AdminReadings
+          privateKeyPem={privateKeyPem}
+          managerIdentityId={storedKey?.managerIdentityId}
+          unitTypesConfig={unitTypesConfig}
+        />
       </section>
     );
   }
