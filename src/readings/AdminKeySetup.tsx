@@ -1,6 +1,8 @@
 import React from 'react';
 import { getApiToken } from '../auth';
 import { AdminReadings } from './AdminReadings';
+import { UnitTypesAdmin } from './UnitTypesAdmin';
+import type { UnitTypesConfig } from './unit-types';
 import {
   createPassphraseEnvelope,
   createRecoveryEnvelope,
@@ -84,6 +86,10 @@ async function requireSuccess(response: Response, fallback: string): Promise<voi
 
 export function AdminKeySetup() {
   const [storedKey, setStoredKey] = React.useState<StoredAdminKey | null>(null);
+  // Decrypted unit types + limits (#29), shared by the editor and the
+  // session view's highlighting. Door resolution by row comes from the
+  // #28 layouts once they land; until then AdminReadings shows no marks.
+  const [unitTypesConfig, setUnitTypesConfig] = React.useState<UnitTypesConfig | null>(null);
   const [privateKeyPem, setPrivateKeyPem] = React.useState('');
   const [passphrase, setPassphrase] = React.useState('');
   const [confirmation, setConfirmation] = React.useState('');
@@ -139,6 +145,7 @@ export function AdminKeySetup() {
     unlockSessionRef.current = new UnlockSession({
       onLock: (reason) => {
         setPrivateKeyPem('');
+        setUnitTypesConfig(null);
         setStatus(reason === 'manual'
           ? 'Admin key locked.'
           : 'Admin key locked after inactivity. Enter your passphrase to unlock again.');
@@ -564,7 +571,16 @@ export function AdminKeySetup() {
             <p>Checking background decryption on this device…</p>
           )}
         </div>
-        <AdminReadings privateKeyPem={privateKeyPem} managerIdentityId={storedKey?.managerIdentityId} />
+        <UnitTypesAdmin
+          privateKeyPem={privateKeyPem}
+          managerIdentityId={storedKey?.managerIdentityId}
+          onConfigChange={setUnitTypesConfig}
+        />
+        <AdminReadings
+          privateKeyPem={privateKeyPem}
+          managerIdentityId={storedKey?.managerIdentityId}
+          unitTypesConfig={unitTypesConfig}
+        />
       </section>
     );
   }
