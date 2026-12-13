@@ -34,13 +34,30 @@ function ensureRoleSchema(database: pg.Pool) {
       )
     `).then(async () => {
       await database.query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS is_owner BOOLEAN NOT NULL DEFAULT FALSE');
+      await database.query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS active_recorder_auth_time BIGINT');
       await database.query('CREATE UNIQUE INDEX IF NOT EXISTS app_users_single_owner_uidx ON app_users (is_owner) WHERE is_owner');
     });
     try { await ready; next(); }
     catch { ready = undefined; response.status(503).json({ error: 'Authorization storage is unavailable' }); }
   };
 }
-export function requireUser(auth: AuthService, database: pg.Pool): RequestHandler {
+export type RequireUserOptions = {
+  // The login-event endpoint itself must accept a takeover sign-in before it
+  // records the new active stamp, so it opts out of the stamp check.
+  enforceActiveRecorderSession?: boolean;
+};
+
+/**
+ * Single active recorder device session (#67): the stamp recorded at the
+ * latest recorder sign-in is the SMS `auth_time` of that sign-in (stable
+ * across Firebase ID-token refreshes, unlike the token string). Every
+ * recorder request re-checks it server-side, so a new recorder sign-in on
+ * another device revokes the prior device session (401). Managers are
+ * exempt. A NULL stamp (signed in before this column existed) is allowed
+ * until the next sign-in records one.
+ */
+export function requireUser(auth: AuthService, database: pg.Pool, options: RequireUserOptions = {}): RequestHandler {
+  const enforceActiveRecorderSession = options.enforceActiveRecorderSession ?? true;
   const schema = ensureRoleSchema(database);
   return async (request, response, next) => {
     await schema(request, response, async error => {
@@ -50,16 +67,30 @@ export function requireUser(auth: AuthService, database: pg.Pool): RequestHandle
       const identity = await auth.verify(token);
       if (!identity) { response.status(401).json({ error: 'Your sign-in has expired or is invalid' }); return; }
       try {
-        const result = await database.query<{ role: UserRole; is_owner?: boolean }>(
-          'SELECT role, is_owner FROM app_users WHERE firebase_uid = $1 AND active = TRUE', [identity.uid],
+        const result = await database.query<{ role: UserRole; is_owner?: boolean; active_recorder_auth_time?: number | string | null }>(
+          'SELECT role, is_owner, active_recorder_auth_time FROM app_users WHERE firebase_uid = $1 AND active = TRUE', [identity.uid],
         );
         const role = result.rows[0]?.role;
         if (!role) { response.status(403).json({ error: 'This account has no active TempLog role' }); return; }
+        if (enforceActiveRecorderSession && role === 'recorder' && typeof identity.smsAuthTime === 'number') {
+          const stamp = result.rows[0]?.active_recorder_auth_time;
+          if (stamp !== undefined && stamp !== null && Number(stamp) !== identity.smsAuthTime) {
+            response.status(401).json({ error: 'Your sign-in has expired or is invalid' });
+            return;
+          }
+        }
         request.authUser = { ...identity, role, isOwner: result.rows[0]?.is_owner === true };
         next();
       } catch { response.status(503).json({ error: 'Authorization storage is unavailable' }); }
     });
   };
+}
+
+async function recordActiveRecorderSignIn(database: pg.Pool, uid: string, smsAuthTime: number): Promise<void> {
+  await database.query(
+    'UPDATE app_users SET active_recorder_auth_time = $2 WHERE firebase_uid = $1 AND role = \'recorder\'',
+    [uid, smsAuthTime],
+  );
 }
 export function requireRole(auth: AuthService, database: pg.Pool, role: UserRole): RequestHandler {
   const authenticated = requireUser(auth, database);
@@ -103,6 +134,7 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
     catch { console.error(`Failed to record security event ${event.action}`); }
   };
   const requireAuthenticatedUser = requireUser(auth, database);
+  const requireSignInEventUser = requireUser(auth, database, { enforceActiveRecorderSession: false });
   const requireManagerUser = requireManager(auth, database);
   app.use(express.json());
   app.use(ensureRoleSchema(database));
@@ -134,6 +166,10 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
       await database.query(`INSERT INTO app_users (firebase_uid, email, role, active) VALUES ($1,$2,$3,TRUE)
         ON CONFLICT (firebase_uid) DO UPDATE SET email=EXCLUDED.email, role=EXCLUDED.role, active=TRUE, updated_at=NOW()`,
         [result.user.uid, result.user.email, result.user.role]);
+      // A new recorder sign-in becomes the single active recorder session.
+      if (result.user.role === 'recorder' && typeof result.user.smsAuthTime === 'number') {
+        await recordActiveRecorderSignIn(database, result.user.uid, result.user.smsAuthTime);
+      }
     }
     await recordEventBestEffort({
       actorUid: result.user.uid, actorEmail: result.user.email,
@@ -144,10 +180,22 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
   app.get('/api/auth/me', requireAuthenticatedUser, (request, response) => response.set('Cache-Control', 'no-store').json({ user: request.authUser }));
   // Firebase sign-in completes client-side, so the client reports a verified
   // login here; the server derives the actor from the token, never the body.
-  app.post('/api/auth/login-event', requireAuthenticatedUser, async (request, response) => {
+  app.post('/api/auth/login-event', requireSignInEventUser, async (request, response) => {
+    // Client-side (Firebase) sign-in completed: record the new active
+    // recorder session stamp so the prior device session is revoked on its
+    // next request. Managers are exempt (recorded nowhere, checked nowhere).
+    const user = request.authUser!;
+    if (user.role === 'recorder' && typeof user.smsAuthTime === 'number') {
+      try {
+        await recordActiveRecorderSignIn(database, user.uid, user.smsAuthTime);
+      } catch {
+        response.status(503).json({ error: 'Could not record the sign-in' });
+        return;
+      }
+    }
     await recordEventBestEffort({
-      actorUid: request.authUser!.uid, actorEmail: request.authUser!.email,
-      targetUid: request.authUser!.uid, action: 'login.success', outcome: 'success',
+      actorUid: user.uid, actorEmail: user.email,
+      targetUid: user.uid, action: 'login.success', outcome: 'success',
     });
     response.status(204).end();
   });

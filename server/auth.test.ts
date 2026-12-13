@@ -6,6 +6,7 @@ import { createApp } from './app.js';
 import { createFakeAuthService } from './auth.js';
 
 const roles = new Map<string, { email: string; role: string; active: boolean }>();
+const recorderStamps = new Map<string, number>();
 let lastSnapshotVersion = 0;
 const database = {
   async query(sql: string, values: unknown[] = []) {
@@ -17,7 +18,11 @@ const database = {
     }
     if (sql.includes('SELECT role') && sql.includes('FROM app_users')) {
       const user = roles.get(String(values[0]));
-      return { rows: user?.active ? [{ role: user.role, is_owner: false }] : [], rowCount: user?.active ? 1 : 0 };
+      return { rows: user?.active ? [{ role: user.role, is_owner: false, active_recorder_auth_time: recorderStamps.get(String(values[0])) ?? null }] : [], rowCount: user?.active ? 1 : 0 };
+    }
+    if (sql.includes('active_recorder_auth_time') && sql.includes('UPDATE app_users')) {
+      recorderStamps.set(String(values[0]), Number(values[1]));
+      return { rows: [], rowCount: 1 };
     }
     if (sql.includes('UPDATE app_users')) {
       const user = roles.get(String(values[0]));
