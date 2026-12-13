@@ -27,6 +27,7 @@ export const ROUTINE_SECURITY_ACTIONS = [
   'device.expired',
   'device.registration_email_failed',
   'envelope.fetch',
+  'key-envelope.fetch',
 ] as const;
 
 export const SIGNIFICANT_SECURITY_ACTIONS = [
@@ -37,6 +38,7 @@ export const SIGNIFICANT_SECURITY_ACTIONS = [
   'rewrap.started',
   'rewrap.committed',
   'key.rotation',
+  'recovery.key-rotated',
   'device.revoked',
   'company.deleted',
 ] as const;
@@ -153,23 +155,39 @@ export async function purgeRoutineSecurityEvents(
   now: Date = new Date(),
 ): Promise<number> {
   const cutoff = new Date(now.getTime() - ROUTINE_SECURITY_RETENTION_MS);
+  // Rows written by manager-identities.ts before event_class was populated
+  // have a NULL class; treat NULL-class rows whose action is a known
+  // routine action as routine so the 90-day rule still applies to them.
+  // NULL-class significant actions are kept (purge never deletes them).
+  const routinePlaceholders = ROUTINE_SECURITY_ACTIONS.map((_, index) => `$${index + 2}`).join(',');
   const result = await database.query(
-    `DELETE FROM security_events WHERE event_class = 'routine' AND created_at < $1`,
-    [cutoff.toISOString()],
+    `DELETE FROM security_events WHERE created_at < $1 AND (event_class = 'routine' OR (event_class IS NULL AND action IN (${routinePlaceholders})))`,
+    [cutoff.toISOString(), ...ROUTINE_SECURITY_ACTIONS],
   );
   return result.rowCount ?? 0;
 }
 
 export function securityEventJson(row: Record<string, unknown>): SecurityEventRow {
+  const action = String(row.action);
+  const storedClass = row.event_class as SecurityEventClass | null | undefined;
+  let eventClass: SecurityEventClass;
+  if (storedClass === 'routine' || storedClass === 'significant') {
+    eventClass = storedClass;
+  } else {
+    // Legacy NULL-class rows: derive from the taxonomy; unknown actions
+    // surface as significant (retained) rather than a null cast.
+    try { eventClass = securityEventClass(action); }
+    catch { eventClass = 'significant'; }
+  }
   return {
     id: String(row.id),
     actorUid: (row.actor_uid as string | null) ?? null,
     actorEmail: (row.actor_email as string | null) ?? null,
     targetUid: (row.target_uid as string | null) ?? null,
     targetId: (row.target_id as string | null) ?? null,
-    action: String(row.action),
+    action,
     outcome: String(row.outcome),
-    eventClass: row.event_class as SecurityEventClass,
+    eventClass,
     createdAt: new Date(row.created_at as string | Date).toISOString(),
   };
 }
