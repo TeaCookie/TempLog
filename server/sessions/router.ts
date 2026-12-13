@@ -2,6 +2,12 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { Router } from 'express';
 import type { Pool } from 'pg';
 import type { RequestHandler } from 'express';
+import { isSessionExpired, purgeExpiredSessions, SESSION_RETENTION_DAYS, SESSION_RETENTION_MS, sessionRetentionCutoff } from '../retention.js';
+
+// The single retention window (#35, spec Section 9.1) lives in
+// server/retention.ts; late uploads (#23) import the same value (re-exported
+// here for sessions consumers). No literal window is repeated below.
+export { SESSION_RETENTION_DAYS, SESSION_RETENTION_MS, sessionRetentionCutoff };
 
 const CIPHERTEXT_LENGTH = 87_403; // base64url for 64 KiB padded plaintext plus the 16-byte GCM tag
 const WRAPPED_KEY_LENGTH = 342; // base64url for a 2048-bit RSA-OAEP wrapped AES-256 key
@@ -309,7 +315,11 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
   router.use(ensureSchema);
   const enforceRetention: RequestHandler = async (_request, response, next) => {
     try {
-      await pool.query("DELETE FROM sessions WHERE hour_slot < NOW() - INTERVAL '90 days'");
+      // Retention runs before every authorized session request (#23, #35):
+      // expired rows (hour slot beyond the retention window) are deleted
+      // with their ciphertext, metadata and wraps, so no later handler can
+      // read, sync or recover them. Uses the injected clock, never DB NOW().
+      await purgeExpiredSessions(pool, now());
       next();
     } catch {
       response.status(503).json({ error: 'Session retention cleanup is unavailable' });
@@ -336,10 +346,22 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     } catch { return row; }
   }
 
+  // Late uploads (#23, spec Sections 5.4-5.5): a finalized session still
+  // accepts in-window snapshots while sync is pending, until the retention
+  // purge measured from the hour slot (#35). An expired slot is refused
+  // here even if the purge DELETE has not run yet, and an unparsable slot
+  // fails closed. There is no fixed 48-hour limit and no upload-only
+  // permission: every write below still passes requireRecorder, which
+  // requires a currently valid daily-SMS sign-in on an active account.
+  function isExpiredSlot(hourSlot: Date | string, nowDate: Date): boolean {
+    try { return isSessionExpired(hourSlot, nowDate); } catch { return true; }
+  }
+
   async function loadSessionForWrite(id: string, accountUid: string, deviceId: string | null, nowDate: Date): Promise<{ row: SessionRow } | { error: string; status: 404 | 403 }> {
     const result = await pool.query<SessionRow>(`SELECT ${SESSION_COLUMNS},account_uid FROM sessions WHERE id = $1`, [id]);
     const loaded = result.rows[0];
     if (!loaded || loaded.account_uid !== accountUid) return { error: 'Session not found', status: 404 as const };
+    if (isExpiredSlot(loaded.hour_slot, nowDate)) return { error: 'Session not found', status: 404 as const };
     if (deviceId && loaded.device_id && loaded.device_id !== deviceId) return { error: 'This session belongs to another device', status: 403 as const };
     return { row: await lazyFinalize(loaded, nowDate) };
   }
@@ -406,7 +428,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     }
     const nowDate = now();
     try {
-      await pool.query("DELETE FROM sessions WHERE hour_slot < NOW() - INTERVAL '90 days'");
+      const expiredDeleted = await purgeExpiredSessions(pool, nowDate);
       const result = await pool.query<SessionRow>(`
         UPDATE sessions /* sweep */
         SET recording_status = 'finalized', finalization_reason = 'deadline', finalized_at = $1, updated_at = $1
@@ -414,7 +436,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
         RETURNING id
       `, [nowDate.toISOString()]);
       response.set('Cache-Control', 'no-store').json({
-        ok: true, ack: 'sweep', finalizedCount: result.rows.length, sweptAt: nowDate.toISOString(),
+        ok: true, ack: 'sweep', finalizedCount: result.rows.length, expiredDeletedCount: expiredDeleted, sweptAt: nowDate.toISOString(),
       });
     } catch { response.status(503).json({ error: 'Finalization sweep failed' }); }
   };
@@ -526,6 +548,10 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
         response.status(404).json({ error: 'Session not found' });
         return;
       }
+      if (isExpiredSlot(loaded.hour_slot, now())) {
+        response.status(404).json({ error: 'Session not found' });
+        return;
+      }
       const row = await lazyFinalize(loaded, now());
       if (typeof deviceParam === 'string' && deviceParam && row.device_id && row.device_id !== deviceParam) {
         response.status(403).json({ error: 'This session belongs to another device' });
@@ -563,6 +589,12 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     return result.rows[0];
   }
 
+  // Draft PUT doubles as post-finalization delayed sync (#23): while sync
+  // is pending it accepts higher-version snapshots on finalized sessions
+  // (versionConflict/storeSnapshot enforce pending-only), and after
+  // sync-complete only an identical replay is idempotent. The recording
+  // deadline itself never moves; readings are trusted as in-window here
+  // and suspicious content is handled by manager voiding (#72).
   const handleDraft: RequestHandler = async (request, response) => {
     const id = request.params.id;
     const body = request.body as { deviceId?: unknown; snapshotVersion?: unknown; ciphertext?: unknown; iv?: unknown; wrappedKey?: unknown; envelope?: SessionEnvelope } | undefined;
@@ -1028,6 +1060,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     const result = await pool.query<SessionRow>(`SELECT ${SESSION_COLUMNS},account_uid FROM sessions WHERE id = $1`, [id]);
     const loaded = result.rows[0];
     if (!loaded) return { error: 'Session not found', status: 404 as const };
+    if (isExpiredSlot(loaded.hour_slot, nowDate)) return { error: 'Session not found', status: 404 as const };
     return { row: await lazyFinalize(loaded, nowDate) };
   }
 
