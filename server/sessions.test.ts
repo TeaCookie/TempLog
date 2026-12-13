@@ -784,6 +784,43 @@ test('v2 envelopes upload with one wrap per manager and manager fetch can filter
   assert.deepEqual(filteredV2.envelope.wraps?.map(wrap => wrap.managerIdentityId), ['manager-b']);
 });
 
+test('only the admin can fetch sessions; sessions from two recorders both appear to the manager (#25)', async () => {
+  await setClock('2026-12-11T09:15:00.000Z');
+  const recorderA = await login('recorder@example.test', 'recorder-password');
+  const recorderB = await login('recorder2@example.test', 'recorder2-password');
+
+  async function uploadForRecorder(token: string, deviceId: string, character: string): Promise<string> {
+    const created = await createSession(token, deviceId);
+    assert.ok(created.status === 200 || created.status === 201, `create failed with ${created.status}`);
+    const sessionId = String(((await created.json()) as { session: { id: string } }).session.id);
+    const draft = await fetch(`${baseUrl}/api/sessions/${sessionId}/draft`, {
+      method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId, snapshotVersion: 1, envelope: envelope(character) }),
+    });
+    assert.equal(draft.status, 200);
+    return sessionId;
+  }
+
+  const sessionA = await uploadForRecorder(recorderA, deviceA, 'P');
+  const sessionB = await uploadForRecorder(recorderB, deviceB, 'Q');
+  assert.notEqual(sessionA, sessionB);
+
+  const recorderList = await fetch(`${baseUrl}/api/sessions`, { headers: { Authorization: `Bearer ${recorderA}` } });
+  assert.equal(recorderList.status, 403);
+  assert.equal((await recorderList.json() as { error: string }).error, 'Manager access is required');
+  assert.equal((await fetch(`${baseUrl}/api/sessions`, { headers: { Authorization: `Bearer ${recorderB}` } })).status, 403);
+  assert.equal((await fetch(`${baseUrl}/api/sessions`)).status, 401);
+  assert.equal((await fetch(`${baseUrl}/api/readings/sessions`, { headers: { Authorization: `Bearer ${recorderA}` } })).status, 403);
+
+  const manager = await login('manager@example.test', 'manager-password');
+  const listed = await fetch(`${baseUrl}/api/sessions`, { headers: { Authorization: `Bearer ${manager}` } });
+  assert.equal(listed.status, 200);
+  const listedBody = await listed.json() as { sessions: Array<{ id: string; accountId: string }> };
+  const byId = new Map(listedBody.sessions.map(session => [session.id, session.accountId]));
+  assert.equal(byId.get(sessionA), 'recorder@example.test');
+  assert.equal(byId.get(sessionB), 'recorder2@example.test');
+});
+
 test('deadline is slot start plus two hours regardless of creation minute or client-supplied values (#22)', async () => {
   await setClock('2026-12-09T15:45:00.000Z');
   const token = await login('recorder@example.test', 'recorder-password');

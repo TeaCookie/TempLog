@@ -147,6 +147,28 @@ output {
   padding-left: 1.25rem;
 }
 
+.day-graph-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.day-graph-controls input,
+.day-graph-controls select {
+  min-height: 2.75rem;
+  padding: 0.65rem 0.8rem;
+  font: inherit;
+}
+
+.day-graph-svg {
+  width: 100%;
+  height: auto;
+  background: #f7f8fa;
+  border: 1px solid #dce2e8;
+  border-radius: 0.35rem;
+}
+
 
 .recorder {
   display: grid;
