@@ -78,19 +78,34 @@ Access-control notes:
      gate reports a no-op instead of failing.
    - Deleted companies: if a `deleted_company_tombstones (company_id)`
      table exists, the gate deletes sessions stamped with a tombstoned
-     `sessions.company_id` in the same run. No companies or tombstone model
+     `sessions.company_id` in the same run. No multi-company deletion model
      exists in the code or the production database as of 2026-12-12, so
-     today this step is a verified no-op (the gate reports
-     `tombstoneTablePresent: false`). When company deletion ships, it must
-     write that tombstone table and stamp `sessions.company_id`, and this
-     step must be re-tested before relying on a restore. If tombstones with
+     that seam is a verified no-op today (the gate reports
+     `tombstoneTablePresent: false`). When multi-company deletion ships, it
+     must write that tombstone table and stamp `sessions.company_id`, and
+     this step must be re-tested before relying on a restore. If tombstones with
      rows exist but sessions have no `company_id` column, the gate fails
      closed: do not make the restored database available.
    - The gate exits nonzero and prints no success line while expired or
      tombstoned sessions remain. It is idempotent; re-running is safe.
-5. Verify: use the gate's printed counts (expired and tombstoned remaining
-   must both be 0), confirm remaining table counts match expectations, and
-   confirm fresh sessions remain.
+   - Deleted companies (issue #70): if the `company_tombstones` table exists
+     and contains the single-company tombstone (`templog-single-company`),
+     the restored backup predates company deletion. Purge before serving
+     traffic by running `purgeTombstonedCompanyData` from
+     `server/owner-recovery.ts`, or equivalently:
+
+     ```sql
+     DELETE FROM sessions WHERE EXISTS (
+       SELECT 1 FROM company_tombstones WHERE company_id = 'templog-single-company'
+     );
+     ```
+
+     Company deletion also clears and retires identity recovery material;
+     the purge reapplies that too. Recovery material destroyed offline by
+     the operator cannot be restored from the database backup.
+5. Verify: expired-session count is 0 (use the gate's printed counts;
+   expired and tombstoned remaining must both be 0), remaining counts
+   match expectations, and fresh sessions remain.
 6. Cut over: point Vercel Production `DATABASE_URL` at the restored
    branch's pooled URL (`neon env pull` writes `DATABASE_URL` and
    `DATABASE_URL_UNPOOLED`), redeploy, and smoke-test sign-in and record

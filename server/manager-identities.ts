@@ -26,7 +26,7 @@ import { createHash, createPublicKey, randomUUID } from 'node:crypto';
  * the recovery envelope atomically after a successful personal recovery. The
  * action names here are the seam for issue #71: routine actions (for example
  * `key-envelope.fetch`) expire after 90 days, while significant actions (`rewrap.*`,
- * `manager.*`, `recovery.key-rotated`, `owner.master-recovery`) are kept
+ * `manager.*`, `recovery.key-rotated`, `owner.master-recovery`, `owner.recovery`) are kept
  * indefinitely. Throttling cannot stop offline guessing against a stolen
  * envelope and is never claimed to; PBKDF2 stays at 600,000 iterations.
  */
@@ -47,9 +47,16 @@ export type ManagerIdentityRecord = {
   /** Compact uppercase SHA-256 fingerprint of the public key (the envelope v2 keyId). */
   keyId: string;
   isOwner: boolean;
-  status: 'current' | 'retired';
+  // 'pending' is the exceptional-recovery successor identity (issue #70): created
+  // by the offline operator seam, invisible as current until a verified commit
+  // promotes it and retires the old owner identity in the same transaction.
+  status: 'current' | 'retired' | 'pending';
   passphraseEnvelope: KeyEnvelope;
   recoveryEnvelope: KeyEnvelope | null;
+  // Offline master-recovery envelope protecting this private key under the
+  // per-company master recovery key (issue #70). Ciphertext only; the master
+  // key itself is never stored in the database or server configuration.
+  masterRecoveryEnvelope: KeyEnvelope | null;
   createdAt: string;
   retiredAt: string | null;
 };
@@ -96,7 +103,7 @@ export class IdentityServiceError extends Error {
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const KEY_ID_PATTERN = /^[A-F0-9]{64}$/;
-const IDENTITY_COLUMNS = 'id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations,created_at,retired_at';
+const IDENTITY_COLUMNS = 'id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations,master_recovery_encrypted_private_key,master_recovery_salt,master_recovery_iv,master_recovery_kdf_iterations,created_at,retired_at';
 const OPERATION_COLUMNS = 'id,kind,state,initiated_by,target_manager_identity_ids,session_ids,retire_manager_identity_id,session_key_hashes,created_at,committed_at';
 
 /** DDL owned by this module; the readings router runs it during schema setup. */
@@ -107,7 +114,7 @@ export const MANAGER_IDENTITY_SCHEMA_SQL = [
     public_key_pem TEXT NOT NULL,
     key_id TEXT NOT NULL,
     is_owner BOOLEAN NOT NULL DEFAULT FALSE,
-    status TEXT NOT NULL DEFAULT 'current' CHECK (status IN ('current', 'retired')),
+    status TEXT NOT NULL DEFAULT 'current' CHECK (status IN ('current', 'retired', 'pending')),
     encrypted_private_key TEXT NOT NULL,
     salt TEXT NOT NULL,
     iv TEXT NOT NULL,
@@ -116,6 +123,10 @@ export const MANAGER_IDENTITY_SCHEMA_SQL = [
     recovery_salt TEXT,
     recovery_iv TEXT,
     recovery_kdf_iterations INTEGER,
+    master_recovery_encrypted_private_key TEXT,
+    master_recovery_salt TEXT,
+    master_recovery_iv TEXT,
+    master_recovery_kdf_iterations INTEGER,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     retired_at TIMESTAMPTZ
@@ -178,6 +189,13 @@ export const MANAGER_IDENTITY_SCHEMA_SQL = [
   'ALTER TABLE security_events ALTER COLUMN event_class DROP NOT NULL',
   'ALTER TABLE security_events DROP CONSTRAINT IF EXISTS security_events_outcome_check',
   'ALTER TABLE security_events DROP CONSTRAINT IF EXISTS security_events_event_class_check',
+  // Issue #70: master-recovery envelope columns and the 'pending' successor status.
+  'ALTER TABLE manager_identities ADD COLUMN IF NOT EXISTS master_recovery_encrypted_private_key TEXT',
+  'ALTER TABLE manager_identities ADD COLUMN IF NOT EXISTS master_recovery_salt TEXT',
+  'ALTER TABLE manager_identities ADD COLUMN IF NOT EXISTS master_recovery_iv TEXT',
+  'ALTER TABLE manager_identities ADD COLUMN IF NOT EXISTS master_recovery_kdf_iterations INTEGER',
+  'ALTER TABLE manager_identities DROP CONSTRAINT IF EXISTS manager_identities_status_check',
+  "ALTER TABLE manager_identities ADD CONSTRAINT manager_identities_status_check CHECK (status IN ('current', 'retired', 'pending'))",
 ];
 
 export function isValidKeyEnvelope(value: unknown): value is KeyEnvelope {
@@ -219,13 +237,14 @@ function parseJsonField<T>(value: unknown, fallback: T): T {
 
 function identityRecordFromRow(row: Record<string, unknown>): ManagerIdentityRecord {
   const recoveryEncrypted = row.recovery_encrypted_private_key;
+  const masterEncrypted = row.master_recovery_encrypted_private_key;
   return {
     managerIdentityId: String(row.id),
     firebaseUid: String(row.firebase_uid),
     publicKeyPem: String(row.public_key_pem),
     keyId: String(row.key_id),
     isOwner: row.is_owner === true,
-    status: row.status === 'retired' ? 'retired' : 'current',
+    status: row.status === 'retired' ? 'retired' : row.status === 'pending' ? 'pending' : 'current',
     passphraseEnvelope: {
       encryptedPrivateKey: String(row.encrypted_private_key ?? ''),
       salt: String(row.salt ?? ''),
@@ -237,6 +256,12 @@ function identityRecordFromRow(row: Record<string, unknown>): ManagerIdentityRec
       salt: String(row.recovery_salt ?? ''),
       iv: String(row.recovery_iv ?? ''),
       kdfIterations: Number(row.recovery_kdf_iterations),
+    } : null,
+    masterRecoveryEnvelope: typeof masterEncrypted === 'string' && masterEncrypted ? {
+      encryptedPrivateKey: masterEncrypted,
+      salt: String(row.master_recovery_salt ?? ''),
+      iv: String(row.master_recovery_iv ?? ''),
+      kdfIterations: Number(row.master_recovery_kdf_iterations),
     } : null,
     createdAt: row.created_at ? new Date(String(row.created_at)).toISOString() : '',
     retiredAt: row.retired_at ? new Date(String(row.retired_at)).toISOString() : null,
@@ -322,13 +347,14 @@ export async function listCurrentManagerIdentities(database: IdentityDatabase): 
 export async function createManagerIdentity(
   database: IdentityDatabase,
   uid: string,
-  input: { publicKeyPem: unknown; passphraseEnvelope: unknown; recoveryEnvelope?: unknown },
+  input: { publicKeyPem: unknown; passphraseEnvelope: unknown; recoveryEnvelope?: unknown; masterEnvelope?: unknown },
 ): Promise<ManagerIdentityRecord> {
   if (typeof input.publicKeyPem !== 'string' ||
     !/^-----BEGIN PUBLIC KEY-----[\s\S]+-----END PUBLIC KEY-----\s*$/.test(input.publicKeyPem) ||
     input.publicKeyPem.length > 2048 ||
     !isValidKeyEnvelope(input.passphraseEnvelope) ||
-    (input.recoveryEnvelope !== undefined && input.recoveryEnvelope !== null && !isValidKeyEnvelope(input.recoveryEnvelope))) {
+    (input.recoveryEnvelope !== undefined && input.recoveryEnvelope !== null && !isValidKeyEnvelope(input.recoveryEnvelope)) ||
+    (input.masterEnvelope !== undefined && input.masterEnvelope !== null && !isValidKeyEnvelope(input.masterEnvelope))) {
     throw new IdentityServiceError('A valid public key, passphrase envelope, and recovery envelope are required', 400);
   }
   const keyId = computeKeyId(input.publicKeyPem);
@@ -336,13 +362,15 @@ export async function createManagerIdentity(
   if (existing) throw new IdentityServiceError('This manager already has a cryptographic identity', 409);
   const isOwner = await isDesignatedOwner(database, uid);
   const recovery = isValidKeyEnvelope(input.recoveryEnvelope) ? input.recoveryEnvelope : null;
+  const master = isValidKeyEnvelope(input.masterEnvelope) ? input.masterEnvelope : null;
   const result = await database.query(
-    `INSERT INTO manager_identities (id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations)
-     VALUES ($1,$2,$3,$4,$5,'current',$6,$7,$8,$9,$10,$11,$12,$13) RETURNING ${IDENTITY_COLUMNS}`,
+    `INSERT INTO manager_identities (id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations,master_recovery_encrypted_private_key,master_recovery_salt,master_recovery_iv,master_recovery_kdf_iterations)
+     VALUES ($1,$2,$3,$4,$5,'current',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING ${IDENTITY_COLUMNS}`,
     [
       randomUUID(), uid, input.publicKeyPem, keyId, isOwner,
       input.passphraseEnvelope.encryptedPrivateKey, input.passphraseEnvelope.salt, input.passphraseEnvelope.iv, input.passphraseEnvelope.kdfIterations,
       recovery?.encryptedPrivateKey ?? null, recovery?.salt ?? null, recovery?.iv ?? null, recovery?.kdfIterations ?? null,
+      master?.encryptedPrivateKey ?? null, master?.salt ?? null, master?.iv ?? null, master?.kdfIterations ?? null,
     ],
   );
   if (!result.rows[0]) throw new IdentityServiceError('Could not create the manager identity', 503);
@@ -494,12 +522,17 @@ async function requireInitiatingOwner(database: IdentityDatabase, actorUid: stri
   if (operation.initiatedBy !== actorUid) {
     throw new IdentityServiceError('Only the manager who initiated this rewrap operation may continue it', 403);
   }
+  // Exceptional owner recovery (issue #70) is initiated by the offline operator
+  // seam, not by the locked-out owner: the recorded operator actor continues
+  // the operation, and the agreement/retained-scope gates live in
+  // prepareOwnerRecoveryOperation. There is no HTTP route for this actor.
+  if (operation.kind === 'recovery') return;
   if (!(await isDesignatedOwner(database, actorUid))) {
     throw new IdentityServiceError('Only the designated owner may initiate onboarding or rewrapping', 403);
   }
 }
 
-function validateExpectedKeyHashes(value: unknown, sessionIds: string[]): Record<string, string> {
+export function validateExpectedKeyHashes(value: unknown, sessionIds: string[]): Record<string, string> {
   if (value === undefined || value === null) return {};
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw new IdentityServiceError('Expected session key hashes must be an object keyed by session ID', 400);
@@ -782,10 +815,27 @@ export async function commitRewrapOperation(
       await client.query(
         `UPDATE manager_identities SET status = 'retired', retired_at = NOW(),
            encrypted_private_key = '', salt = '', iv = '',
-           recovery_encrypted_private_key = '', recovery_salt = '', recovery_iv = '', updated_at = NOW()
+           recovery_encrypted_private_key = '', recovery_salt = '', recovery_iv = '',
+           master_recovery_encrypted_private_key = '', master_recovery_salt = '', master_recovery_iv = '', updated_at = NOW()
          WHERE id = $1 AND status = 'current'`,
         [operation.retireManagerIdentityId],
       );
+      // Exceptional recovery (issue #70): promote the pending successor owner
+      // identity in the same transaction, only after every wrap above has been
+      // swapped. Retiring first satisfies the one-current-per-account index.
+      if (operation.kind === 'recovery') {
+        const retiring = await getIdentityById(client, operation.retireManagerIdentityId);
+        for (const targetId of operation.targetManagerIdentityIds) {
+          const target = await getIdentityById(client, targetId);
+          if (!target || target.status !== 'pending') continue;
+          if (retiring && target.firebaseUid !== retiring.firebaseUid) continue;
+          const promoted = await client.query(
+            "UPDATE manager_identities SET status = 'current', retired_at = NULL, updated_at = NOW() WHERE id = $1 AND status = 'pending' RETURNING id",
+            [targetId],
+          );
+          if (!promoted.rowCount) throw new IdentityServiceError('Pending successor owner identity could not be promoted', 409);
+        }
+      }
     }
     await client.query(
       "UPDATE rewrap_operations SET state = 'committed', committed_at = NOW(), updated_at = NOW() WHERE id = $1",
@@ -799,6 +849,8 @@ export async function commitRewrapOperation(
       await writeSecurityEvent(client, { actorUid, target, action: 'manager.onboarding', outcome: 'committed', operationId });
     } else if (operation.kind === 'recovery') {
       await writeSecurityEvent(client, { actorUid, target, action: 'owner.master-recovery', outcome: 'committed', operationId });
+      // Taxonomy action (security-events.ts, significant/indefinite) for #70.
+      await writeSecurityEvent(client, { actorUid, target, action: 'owner.recovery', outcome: 'committed', operationId });
     }
     await client.query('COMMIT');
     return {
