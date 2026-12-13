@@ -74,7 +74,13 @@ test('the stored envelope reveals no type names, limits, type IDs, or door IDs (
     { managerIdentityId: owner.managerIdentityId, publicKeyPem: owner.publicKeyPem },
   ]);
   const stored = JSON.stringify(encrypted);
-  for (const secret of ['FreezerSecretName', 'FridgeSecretName', 'freezer-type', 'fridge-type', 'door-secret-A', 'door-secret-B', '-25', '-18']) {
+  for (const secret of ['FreezerSecretName', 'FridgeSecretName', 'freezer-type', 'fridge-type', 'door-secret-A', 'door-secret-B']) {
+    assert.equal(stored.includes(secret), false, `envelope must not contain ${secret}`);
+  }
+  // Limit values are short digit strings that occur by chance in random
+  // base64url ciphertext. Check the JSON-number form a plaintext leak
+  // would take instead, which cannot occur inside base64url text.
+  for (const secret of [':-25', ':-18']) {
     assert.equal(stored.includes(secret), false, `envelope must not contain ${secret}`);
   }
 });

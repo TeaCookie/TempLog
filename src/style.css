@@ -147,6 +147,17 @@ output {
   padding-left: 1.25rem;
 }
 
+.admin-readings select {
+  min-height: 2.75rem;
+  padding: 0.65rem 0.8rem;
+  font: inherit;
+}
+
+.hourly-gap {
+  color: #b42318;
+  font-weight: 600;
+}
+
 
 /* Highlighted limits (#29): out-of-range readings in admin views. */
 .limit-out-of-range {
