@@ -214,6 +214,15 @@ const database = {
       return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
     }
 
+    if (sql.includes('hour_slot >= $1')) {
+      const [fromIso, toIso] = values as [string, string];
+      const rows = [...sessions.values()]
+        .filter(row => row.ciphertext !== null
+          && Date.parse(row.hour_slot) >= Date.parse(fromIso)
+          && Date.parse(row.hour_slot) < Date.parse(toIso))
+        .sort((a, b) => Date.parse(b.hour_slot) - Date.parse(a.hour_slot));
+      return { rows, rowCount: rows.length };
+    }
     if (sql.includes('SELECT id,account_uid')) {
       const rows = [...sessions.values()].filter(row => row.ciphertext !== null);
       return { rows, rowCount: rows.length };
@@ -782,6 +791,67 @@ test('v2 envelopes upload with one wrap per manager and manager fetch can filter
   })).json() as { sessions: ListedSession[] };
   const filteredV2 = filtered.sessions.find(session => session.id === v2SessionId)!;
   assert.deepEqual(filteredV2.envelope.wraps?.map(wrap => wrap.managerIdentityId), ['manager-b']);
+});
+
+test('manager session list filters by hour-slot range and clamps to the retention window (#27)', async () => {
+  await setClock('2026-12-10T12:34:56.000Z');
+  const manager = await login('manager@example.test', 'manager-password');
+  const recorder = await login('recorder@example.test', 'recorder-password');
+  const seed = (id: string, hourSlot: string) => {
+    sessions.set(id, {
+      id, account_uid: 'recorder-seed', device_id: deviceA, hour_slot: hourSlot,
+      recording_status: 'finalized', sync_status: 'complete', snapshot_version: 1,
+      finalized_at: new Date(hourSlot), finalization_reason: 'finish', sync_completed_at: new Date(hourSlot),
+      wrapped_key: 'W'.repeat(342), iv: 'I'.repeat(16), ciphertext: 'S'.repeat(87_403),
+      envelope_version: 1, key_wraps: null,
+      uploaded_at: new Date(), updated_at: new Date(),
+    });
+  };
+  const olderId = '11111111-1111-4111-8111-111111111111';
+  const middleId = '22222222-2222-4222-8222-222222222222';
+  const newerId = '33333333-3333-4333-8333-333333333333';
+  const expiredId = '44444444-4444-4444-8444-444444444444';
+  seed(olderId, '2026-12-08T10:00:00.000Z');
+  seed(middleId, '2026-12-09T10:00:00.000Z');
+  seed(newerId, '2026-12-10T11:00:00.000Z');
+  seed(expiredId, '2026-06-01T10:00:00.000Z');
+
+  type ListedRange = { from: string; to: string; retentionDays: number; clamped: boolean };
+  type Listed = { id: string; hourSlot: string };
+  const list = async (query: string, token = manager) => {
+    const response = await fetch(`${baseUrl}/api/sessions?${query}`, { headers: { Authorization: `Bearer ${token}` } });
+    return { response, body: await response.json() as { sessions?: Listed[]; range?: ListedRange; error?: string; code?: string } };
+  };
+
+  // [from, to) on the plaintext hour slot: only the middle slot qualifies.
+  const inRange = await list('from=2026-12-09T10%3A00%3A00.000Z&to=2026-12-09T11%3A00%3A00.000Z');
+  assert.equal(inRange.response.status, 200);
+  assert.deepEqual(inRange.body.sessions?.map(session => session.id), [middleId]);
+  assert.equal(inRange.body.range?.clamped, false);
+  assert.equal(inRange.body.range?.retentionDays, 90);
+
+  // A range wider than retention clamps to the retained window and never
+  // returns the expired session (retention runs before the list).
+  const wide = await list('from=2026-06-01T00%3A00%3A00.000Z&to=2027-01-01T00%3A00%3A00.000Z');
+  assert.equal(wide.response.status, 200);
+  assert.equal(wide.body.range?.clamped, true);
+  assert.equal(wide.body.range?.from, '2026-09-11T12:34:56.000Z');
+  const wideIds = wide.body.sessions?.map(session => session.id) ?? [];
+  assert.ok(wideIds.includes(olderId) && wideIds.includes(middleId) && wideIds.includes(newerId), wideIds.join(','));
+  assert.equal(wideIds.includes(expiredId), false);
+  assert.ok((wide.body.sessions ?? []).every(session => session.hourSlot >= '2026-09-11T12:34:56.000Z'));
+
+  // Invalid, reversed, and half-open ranges are rejected; recorders cannot list.
+  for (const query of [
+    'from=not-a-date&to=2026-12-10T00%3A00%3A00.000Z',
+    'from=2026-12-10T00%3A00%3A00.000Z&to=2026-12-09T00%3A00%3A00.000Z',
+    'from=2026-12-09T00%3A00%3A00.000Z',
+  ]) {
+    const rejected = await list(query);
+    assert.equal(rejected.response.status, 400, query);
+    assert.equal(rejected.body.code, 'invalid-range', query);
+  }
+  assert.equal((await list('from=2026-12-09T00%3A00%3A00.000Z&to=2026-12-10T00%3A00%3A00.000Z', recorder)).response.status, 403);
 });
 
 test('deadline is slot start plus two hours regardless of creation minute or client-supplied values (#22)', async () => {

@@ -2,6 +2,7 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { Router } from 'express';
 import type { Pool } from 'pg';
 import type { RequestHandler } from 'express';
+import { SESSION_RETENTION_DAYS, sessionRetentionWindow } from '../retention.js';
 
 const CIPHERTEXT_LENGTH = 87_403; // base64url for 64 KiB padded plaintext plus the 16-byte GCM tag
 const WRAPPED_KEY_LENGTH = 342; // base64url for a 2048-bit RSA-OAEP wrapped AES-256 key
@@ -325,7 +326,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
   }
   const enforceRetention: RequestHandler = async (_request, response, next) => {
     try {
-      await pool.query("DELETE FROM sessions WHERE hour_slot < NOW() - INTERVAL '90 days'");
+      await pool.query("DELETE FROM sessions WHERE hour_slot < NOW() - ($1::int * INTERVAL '1 day')", [SESSION_RETENTION_DAYS]);
       next();
     } catch {
       response.status(503).json({ error: 'Session retention cleanup is unavailable' });
@@ -422,7 +423,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     }
     const nowDate = now();
     try {
-      await pool.query("DELETE FROM sessions WHERE hour_slot < NOW() - INTERVAL '90 days'");
+      await pool.query("DELETE FROM sessions WHERE hour_slot < NOW() - ($1::int * INTERVAL '1 day')", [SESSION_RETENTION_DAYS]);
       const result = await pool.query<SessionRow>(`
         UPDATE sessions /* sweep */
         SET recording_status = 'finalized', finalization_reason = 'deadline', finalized_at = $1, updated_at = $1
@@ -1236,17 +1237,64 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
   };
   router.get('/:id/cells/:row/:field/void/history', requireManager, enforceRetention, handleVoidHistory);
 
+  // History range (#27): ?from=<ISO>&to=<ISO> restricts the manager list to
+  // hour slots in [from, to). Both bounds together or neither; invalid dates
+  // and from > to are a 400. The requested range is clamped to the retained
+  // window (server/retention.ts, the #35 constant) so a history fetch can
+  // never return sessions older than retention, however wide the request.
+  // The server filters on the plaintext hour slot only; envelopes stay
+  // opaque and are decrypted in the manager browser.
+  function parseListRange(query: { from?: unknown; to?: unknown }): { fromIso: string; toIso: string; clamped: boolean } | { error: string } | null {
+    const rawFrom = Array.isArray(query.from) ? query.from[0] : query.from;
+    const rawTo = Array.isArray(query.to) ? query.to[0] : query.to;
+    if (rawFrom === undefined && rawTo === undefined) return null;
+    if (typeof rawFrom !== 'string' || typeof rawTo !== 'string' || !rawFrom || !rawTo) {
+      return { error: 'A from and to date range is required together' };
+    }
+    const from = new Date(rawFrom);
+    const to = new Date(rawTo);
+    if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) {
+      return { error: 'A valid from and to date range is required' };
+    }
+    if (from.getTime() > to.getTime()) {
+      return { error: 'The from date must not be after the to date' };
+    }
+    const window = sessionRetentionWindow(now());
+    // End bound is exclusive; snap it up to the next hour so the current
+    // hour slot is included when the request runs past `now`.
+    const endExclusive = new Date(Math.ceil(window.end.getTime() / (60 * 60 * 1000)) * (60 * 60 * 1000));
+    const clampedFrom = new Date(Math.max(from.getTime(), window.start.getTime()));
+    const clampedTo = new Date(Math.min(to.getTime(), endExclusive.getTime()));
+    return {
+      fromIso: clampedFrom.toISOString(),
+      toIso: clampedTo.toISOString(),
+      clamped: clampedFrom.getTime() !== from.getTime() || clampedTo.getTime() !== to.getTime(),
+    };
+  }
+
   router.get('/', requireManager, enforceRetention, async (request, response) => {
     // With ?managerIdentityId=<id> the server returns only that manager's wrap
     // for v2 rows (the unlocking manager's wrap); without it, all opaque wraps
     // are returned. Version 1 rows always return their single legacy wrap.
     const wrapFilter = typeof request.query.managerIdentityId === 'string' && request.query.managerIdentityId
       ? request.query.managerIdentityId : undefined;
+    const range = parseListRange(request.query);
+    if (range && 'error' in range) {
+      response.status(400).json({ error: range.error, code: 'invalid-range' });
+      return;
+    }
     try {
-      const result = await pool.query<SessionRow>(`
+      const window = sessionRetentionWindow(now());
+      const effectiveRange = range ?? { fromIso: window.start.toISOString(), toIso: new Date(Math.ceil(window.end.getTime() / (60 * 60 * 1000)) * (60 * 60 * 1000)).toISOString(), clamped: false };
+      const result = (range && range.fromIso >= range.toIso)
+        ? { rows: [] as SessionRow[] }
+        : await pool.query<SessionRow>(range ? `
+        SELECT id,account_uid,device_id,hour_slot,recording_status,sync_status,snapshot_version,finalized_at,finalization_reason,sync_completed_at,wrapped_key,iv,ciphertext,envelope_version,key_wraps,uploaded_at,updated_at
+        FROM sessions WHERE ciphertext IS NOT NULL AND hour_slot >= $1 AND hour_slot < $2 ORDER BY hour_slot DESC, uploaded_at DESC, id DESC
+      ` : `
         SELECT id,account_uid,device_id,hour_slot,recording_status,sync_status,snapshot_version,finalized_at,finalization_reason,sync_completed_at,wrapped_key,iv,ciphertext,envelope_version,key_wraps,uploaded_at,updated_at
         FROM sessions WHERE ciphertext IS NOT NULL ORDER BY hour_slot DESC, uploaded_at DESC, id DESC
-      `);
+      `, range ? [range.fromIso, range.toIso] : undefined);
       // Additive (#72): current void annotations per session so the manager
       // view can join them at decrypt/presentation time in the same load.
       // Failure to read annotations degrades to an empty list rather than
@@ -1271,6 +1319,16 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
           envelope: storedEnvelope(row, wrapFilter),
           voids: (voidsBySession.get(row.id) ?? []).map(voidJson),
         })),
+        // Only filtered history fetches report the range they were clamped
+        // to; the unfiltered list keeps its original response shape.
+        ...(range ? {
+          range: {
+            from: effectiveRange.fromIso,
+            to: effectiveRange.toIso,
+            retentionDays: SESSION_RETENTION_DAYS,
+            clamped: effectiveRange.clamped,
+          },
+        } : {}),
       });
     } catch { response.status(503).json({ error: 'Could not load encrypted sessions' }); }
   });
