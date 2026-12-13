@@ -24,6 +24,8 @@ import {
   downloadExport,
   exportFilename,
 } from './data-export';
+import { HistoryGraph } from './HistoryGraph';
+import { isSessionPayload } from './history-graph';
 import { fetchDecryptedLayouts } from './layout-store';
 import {
   annotateSessionRows,
@@ -50,15 +52,6 @@ type EncryptedSessionRecord = {
   envelope: EncryptedSession; uploadedAt: string; updatedAt: string;
   voids?: VoidAnnotation[];
 };
-
-function isSessionPayload(value: unknown): value is SessionPayload {
-  if (!value || typeof value !== 'object') return false;
-  const payload = value as Partial<SessionPayload>;
-  return payload.version === 1 && typeof payload.hourSlot === 'string' && Array.isArray(payload.rows) &&
-    payload.rows.length === 50 && payload.rows.every((row, index) =>
-      row && row.number === index + 1 && row.temp && row.product &&
-      Array.isArray(row.temp.history) && Array.isArray(row.product.history));
-}
 
 function formatAverage(average: number | null): string {
   return average === null ? 'no counted readings' : average.toFixed(1) + ' °C';
@@ -329,6 +322,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       <button type="button" disabled={loading} onClick={() => void loadSessions()}>{loading ? 'Loading...' : 'Load sessions'}</button>
       <button type="button" disabled={loading || sessions.length === 0} title={sessions.length === 0 ? 'Load and decrypt sessions first' : 'Download the decrypted sessions loaded on this device'} onClick={() => exportDecrypted('csv')}>Export CSV</button>
       <button type="button" disabled={loading || sessions.length === 0} title={sessions.length === 0 ? 'Load and decrypt sessions first' : 'Download the decrypted sessions loaded on this device'} onClick={() => exportDecrypted('json')}>Export JSON</button>
+      <HistoryGraph privateKeyPem={privateKeyPem} managerIdentityId={managerIdentityId} />
       {managerIdentityId && (
         <button type="button" disabled={rewrapping} onClick={() => void rewrapForAllManagers()}>
           {rewrapping ? 'Rewrapping…' : 'Rewrap retained sessions for all current managers (owner)'}
