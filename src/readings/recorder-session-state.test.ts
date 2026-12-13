@@ -43,6 +43,7 @@ test('recorderPhase mirrors the old JSX chain: loading, storage, start, finish-p
 test('entryBlockMessage gates finished and past-deadline sessions only', () => {
   const beforeDeadline = Date.parse('2026-12-07T13:00:00.000Z');
   assert.equal(entryBlockMessage(sampleState(), beforeDeadline), null);
+  assert.equal(entryBlockMessage(sampleState(), Date.parse('2026-12-07T13:59:59.999Z')), null);
   assert.match(entryBlockMessage(sampleState({ finishRequested: true }), beforeDeadline) ?? '', /finished on this phone/);
   const atDeadline = Date.parse('2026-12-07T14:00:00.000Z');
   assert.match(entryBlockMessage(sampleState(), atDeadline) ?? '', /two-hour deadline/);

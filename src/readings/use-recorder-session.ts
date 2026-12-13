@@ -12,10 +12,14 @@ import {
 import {
   conflictMessage,
   draftAckAccepted,
+  entryAllowed,
   finalizeAckAccepted,
   httpSyncError,
+  isEntryClosedAtDeadline,
   isRevokedStatus,
+  reconnectFinalizationAction,
   REVOKED_SIGN_IN_MESSAGE,
+  serverFinalized,
   serverSessionOf,
   syncCompleteAckAccepted,
   type SessionAckBody,
@@ -86,7 +90,7 @@ export function useRecorderSession(options: {
   const fallbackCells = useMemo(emptyCells, []);
   const cells: LocalCells = localState?.cells ?? fallbackCells;
   const finishRequested = localState?.finishRequested ?? false;
-  const pastDeadline = !!localState && nowTick >= Date.parse(localState.deadline);
+  const pastDeadline = !!localState && isEntryClosedAtDeadline(localState.deadline, nowTick);
 
   function applyLocalState(next: LocalSessionState | null) {
     localStateRef.current = next;
@@ -127,13 +131,14 @@ export function useRecorderSession(options: {
             });
             const result = await response.json() as { session?: CreatedSession; error?: string; code?: string } & CreatedSession;
             const serverSession = serverSessionOf(result) as CreatedSession | undefined;
-            if (response.ok && serverSession?.recordingStatus === 'finalized' && serverSession.syncStatus === 'complete') {
+            const reconnectAction = response.ok ? reconnectFinalizationAction(serverSession) : null;
+            if (reconnectAction === 'clear-local') {
               await store.clear(deviceId);
               if (!active) return;
               applyLocalState(null);
               setResumedAtLoad(false);
               setStatus('Session finished and uploaded.');
-            } else if (response.ok && serverSession?.recordingStatus === 'finalized' && serverSession.syncStatus === 'pending') {
+            } else if (reconnectAction === 'close-and-upload') {
               const next = { ...existing, finishRequested: true };
               applyLocalState(next);
               await store.save(deviceId, next);
@@ -221,7 +226,13 @@ export function useRecorderSession(options: {
     let state = localStateRef.current;
     if (!store || !state) return;
     if (state.finishRequested) { await attemptFinalizeLocked(); return; }
-    if (!state.pendingEnvelope && state.snapshotVersion === state.lastSyncedVersion) return;
+    if (!state.pendingEnvelope && state.snapshotVersion === state.lastSyncedVersion) {
+      // Nothing to upload, but a reconnect must still learn whether the
+      // server finalized this session at the deadline (#22): entry closes
+      // and any in-window readings held only locally upload via Finish.
+      await reconcileFinalizationLocked();
+      return;
+    }
     clearSyncTimer();
     try {
       const token = await getApiToken();
@@ -248,14 +259,14 @@ export function useRecorderSession(options: {
         // A draft ack alone never deletes local data. If the server already
         // finalized this session (deadline), queue the finalize handshake so
         // the next sync confirms completion before anything is deleted.
-        const serverFinalized = result.recordingStatus === 'finalized';
+        const learnedFinalized = serverFinalized(result);
         const acked = {
           ...latest, lastSyncedVersion: state.snapshotVersion, syncedEnvelope: envelope, pendingEnvelope: null,
-          finishRequested: latest.finishRequested || serverFinalized,
+          finishRequested: latest.finishRequested || learnedFinalized,
         };
         applyLocalState(acked);
         await store.save(deviceId, acked);
-        if (serverFinalized && !latest.finishRequested) {
+        if (learnedFinalized && !latest.finishRequested) {
           setStatus('This session was finalized on the server. Uploading the readings recorded in time.');
           await attemptFinalizeLocked();
         }
@@ -275,6 +286,44 @@ export function useRecorderSession(options: {
       void syncLatestRef.current();
     }
   }, [keyTrustStatus]);
+
+  // Reconnect reconciliation (#22): ask the server for the authoritative
+  // recording/sync state. Finalized + sync-complete clears the local copy;
+  // finalized + sync-pending closes entry (finishRequested blocks commits)
+  // and runs the Finish handshake, which uploads the in-window readings
+  // still held locally before confirming sync-complete. Any failure (still
+  // offline, signed out, another device) leaves local state untouched and
+  // retries on the next reconnect or load.
+  async function reconcileFinalizationLocked(): Promise<void> {
+    const store = localStore;
+    const state = localStateRef.current;
+    if (!store || !state || state.finishRequested) return;
+    try {
+      const token = await getApiToken();
+      if (!token) return;
+      const response = await fetch(SESSIONS_BASE + '/' + state.sessionId + '/state?deviceId=' + encodeURIComponent(deviceId), {
+        headers: { Authorization: 'Bearer ' + token }, cache: 'no-store',
+      });
+      if (!response.ok) return;
+      const result = await response.json() as { session?: CreatedSession } & CreatedSession;
+      const action = reconnectFinalizationAction(serverSessionOf(result) as CreatedSession | undefined);
+      if (action === 'clear-local') {
+        await store.clear(deviceId);
+        applyLocalState(null);
+        setResumedAtLoad(false);
+        callbacksRef.current?.onSessionCleared?.();
+        setStatus('Session finished and uploaded.');
+      } else if (action === 'close-and-upload') {
+        const latest = localStateRef.current;
+        if (!latest || latest.finishRequested) return;
+        const next = { ...latest, finishRequested: true };
+        applyLocalState(next);
+        await store.save(deviceId, next);
+        setStatus('This session was finalized on the server. Uploading the readings recorded in time.');
+        await attemptFinalizeLocked();
+      }
+    } catch { /* Still offline: reconciliation retries on the next reconnect. */ }
+  }
 
   async function attemptFinalizeLocked(): Promise<void> {
     const store = localStore;
@@ -440,8 +489,8 @@ export function useRecorderSession(options: {
   async function commitCells(nextCells: LocalCells): Promise<boolean> {
     const store = localStore;
     const state = localStateRef.current;
-    if (!store || !state || state.finishRequested) return false;
-    if (Date.now() >= Date.parse(state.deadline)) return false;
+    if (!store || !state) return false;
+    if (!entryAllowed({ nowMs: Date.now(), deadline: state.deadline, finishRequested: state.finishRequested })) return false;
     const next: LocalSessionState = {
       ...state, cells: nextCells, snapshotVersion: state.snapshotVersion + 1, pendingEnvelope: null,
     };
