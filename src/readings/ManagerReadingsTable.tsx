@@ -8,6 +8,7 @@ import {
   type VoidAuditEntry,
 } from './voiding';
 import type { RevertScope } from './rewrap-client';
+import { selectionRectangle, shouldStartCellDrag, type CellCoordinate } from './manager-readings-table';
 
 export type ManagerTableSession = {
   record: {
@@ -35,14 +36,13 @@ type Props = {
   onAudit: (sessionId: string, row: number, field: ReadingField) => Promise<void>;
 };
 
-type Coordinate = { row: number; column: number };
 const cellId = (sessionId: string, row: number, field: ReadingField) => `${sessionId}:${row}:${field}`;
 
 export function ManagerReadingsTable(props: Props) {
   const [selected, setSelected] = React.useState<Set<string>>(new Set());
   const [popup, setPopup] = React.useState<{ key: string; left: number; top: number } | null>(null);
   const cellElements = React.useRef(new Map<string, HTMLButtonElement>());
-  const gesture = React.useRef<{ pointerId: number; start: Coordinate; x: number; y: number; dragging: boolean; additive: boolean } | null>(null);
+  const gesture = React.useRef<{ pointerId: number; start: CellCoordinate; x: number; y: number; dragging: boolean; additive: boolean } | null>(null);
   const scrollRef = React.useRef<HTMLDivElement>(null);
 
   const sessions = React.useMemo(() => [...props.sessions].sort((a, b) =>
@@ -69,7 +69,7 @@ export function ManagerReadingsTable(props: Props) {
   const toVoid = selectedReadings.filter(item => !isVoided(voidSet(item.session.record.id), item.row, item.field));
   const toRestore = selectedReadings.filter(item => isVoided(voidSet(item.session.record.id), item.row, item.field));
 
-  function coordinateAt(clientX: number, clientY: number): Coordinate | null {
+  function coordinateAt(clientX: number, clientY: number): CellCoordinate | null {
     const target = document.elementFromPoint(clientX, clientY)?.closest<HTMLElement>('[data-table-row][data-table-column]');
     if (!target) return null;
     const row = Number(target.dataset.tableRow);
@@ -77,13 +77,11 @@ export function ManagerReadingsTable(props: Props) {
     return Number.isInteger(row) && Number.isInteger(column) ? { row, column } : null;
   }
 
-  function selectRectangle(start: Coordinate, end: Coordinate) {
+  function selectRectangle(start: CellCoordinate, end: CellCoordinate) {
     const next = new Set<string>();
-    for (let row = Math.min(start.row, end.row); row <= Math.max(start.row, end.row); row++) {
-      for (let column = Math.min(start.column, end.column); column <= Math.max(start.column, end.column); column++) {
-        const session = sessions[column];
-        if (session) next.add(cellId(session.record.id, row, props.field));
-      }
+    for (const { row, column } of selectionRectangle(start, end)) {
+      const session = sessions[column];
+      if (session) next.add(cellId(session.record.id, row, props.field));
     }
     setSelected(next);
     setPopup(null);
@@ -121,8 +119,7 @@ export function ManagerReadingsTable(props: Props) {
   function onPointerMove(event: React.PointerEvent<HTMLDivElement>) {
     const current = gesture.current;
     if (!current || current.pointerId !== event.pointerId || event.pointerType !== 'mouse') return;
-    const distance = Math.hypot(event.clientX - current.x, event.clientY - current.y);
-    if (!current.dragging && distance < 6) return;
+    if (!current.dragging && !shouldStartCellDrag(current.x, current.y, event.clientX, event.clientY)) return;
     current.dragging = true;
     const end = coordinateAt(event.clientX, event.clientY);
     if (end) selectRectangle(current.start, end);
@@ -132,24 +129,16 @@ export function ManagerReadingsTable(props: Props) {
     const current = gesture.current;
     if (!current || current.pointerId !== event.pointerId) return;
     const end = coordinateAt(event.clientX, event.clientY);
-    if (!current.dragging) {
-      const target = event.target as HTMLElement;
-      const cell = target.closest<HTMLElement>('[data-table-row][data-table-column]');
-      if (cell) {
-        const row = Number(cell.dataset.tableRow);
-        const column = Number(cell.dataset.tableColumn);
-        const session = sessions[column];
-        if (session) {
-          const key = cellId(session.record.id, row, props.field);
-          setSelected(previous => {
-            const next = current.additive ? new Set(previous) : new Set<string>();
-            if (current.additive && next.has(key)) next.delete(key);
-            else next.add(key);
-            if (next.size === 1 && next.has(key)) showCellPopup(key);
-            else setPopup(null);
-            return next;
-          });
-        }
+    if (!current.dragging && end) {
+      const session = sessions[end.column];
+      if (session) {
+        const key = cellId(session.record.id, end.row, props.field);
+        const next = current.additive ? new Set(selected) : new Set<string>();
+        if (current.additive && next.has(key)) next.delete(key);
+        else next.add(key);
+        setSelected(next);
+        if (next.size === 1 && next.has(key)) showCellPopup(key);
+        else setPopup(null);
       }
     } else if (end) {
       selectRectangle(current.start, end);
@@ -166,11 +155,9 @@ export function ManagerReadingsTable(props: Props) {
     for (const item of items) await props.onVoid(item.session.record.id, item.row, item.field, voided);
   }
 
-  const singleRow = single?.session.payload.rows.find(row => row.number === single.row);
   const singleVoided = single ? isVoided(voidSet(single.session.record.id), single.row, single.field) : false;
   const singleAuditKey = single ? `${single.session.record.id}:${cellKey(single.row, single.field)}` : '';
   const audit = single ? props.auditByCell[singleAuditKey] : undefined;
-  const latestChange = singleRow?.[props.field].history.at(-1);
   const popupSession = popup ? selectedItems.find(item => item.key === popup.key)?.session : undefined;
   const popupItem = popup ? selectedItems.find(item => item.key === popup.key) : undefined;
   const popupRow = popupItem?.session.payload.rows.find(row => row.number === popupItem.row);
