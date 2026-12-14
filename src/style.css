@@ -1157,7 +1157,6 @@ button[type="submit"]:hover:not(:disabled) {
 
 .manager-grid-table .manager-grid-cell.is-voided {
   opacity: 0.4;
-  text-decoration: line-through;
   background: #f5f6f7;
 }
 
@@ -1168,10 +1167,6 @@ button[type="submit"]:hover:not(:disabled) {
   outline-offset: -2px;
   background: var(--accent-soft);
   opacity: 1;
-}
-
-.manager-grid-table .manager-grid-cell.is-voided.is-selected {
-  text-decoration: line-through;
 }
 
 .manager-grid-table .manager-grid-cell.is-out-of-range {
