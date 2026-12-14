@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   extractFingerprints,
+  fingerprintSetMatches,
   getPublicKeyFingerprint,
   getPublicKeyKeyId,
   normalizeFingerprint,
@@ -56,6 +57,20 @@ test('fingerprint extraction finds grouped and compact fingerprints in entered t
   assert.deepEqual(extractFingerprints('no fingerprints here'), []);
 });
 
+
+test('entered fingerprint set must match the full downloaded set exactly', () => {
+  const owner = 'A'.repeat(64);
+  const second = 'B'.repeat(64);
+  // Order, grouping, and letter case do not matter.
+  assert.equal(fingerprintSetMatches([second.toLowerCase(), owner], [owner, second]), true);
+  // Missing a manager, adding an extra value, or substituting one key all fail:
+  // the recorder must pin the whole set their manager gave them out-of-band.
+  assert.equal(fingerprintSetMatches([owner], [owner, second]), false);
+  assert.equal(fingerprintSetMatches([owner, second, 'C'.repeat(64)], [owner, second]), false);
+  assert.equal(fingerprintSetMatches([owner, 'C'.repeat(64)], [owner, second]), false);
+  assert.equal(fingerprintSetMatches([], [owner]), false);
+  assert.equal(fingerprintSetMatches([], []), false);
+});
 
 test('admin public key must match the unlocked private key', async () => {
   const first = generateKeyPairSync('rsa', {

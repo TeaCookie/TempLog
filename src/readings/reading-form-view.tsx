@@ -1,7 +1,7 @@
 import React from 'react';
 import type { LocalCells } from './local-session-store';
 import { READING_FIELDS, type FocusedCell } from './reading-cells';
-import type { DownloadedManagerKey, KeyTrustStatus } from './use-admin-key-trust';
+import type { KeyTrustStatus } from './use-admin-key-trust';
 
 /**
  * Presentational panels for ReadingForm (issue #68 extraction). These
@@ -11,46 +11,45 @@ import type { DownloadedManagerKey, KeyTrustStatus } from './use-admin-key-trust
  */
 
 export function KeyVerificationPanel(props: {
-  managers: DownloadedManagerKey[];
   keyTrustStatus: KeyTrustStatus;
   keyTrustMessage: string;
   fingerprintEntry: string;
   onFingerprintChange: (value: string) => void;
   onVerify: (event: React.FormEvent<HTMLFormElement>) => void;
 }) {
-  const { managers, keyTrustStatus, keyTrustMessage, fingerprintEntry, onFingerprintChange, onVerify } = props;
+  const { keyTrustStatus, keyTrustMessage, fingerprintEntry, onFingerprintChange, onVerify } = props;
+  const needsEntry = keyTrustStatus === 'unverified' || keyTrustStatus === 'changed';
   return (
     <section className="key-verification" aria-label="Admin public key verification">
       <h3>Verify manager encryption keys</h3>
-      {managers.length > 0 && (
-        <>
-          <p>Compare every SHA-256 fingerprint with the values shown on the manager dashboard. New sessions are encrypted for every manager listed here. Only continue when every character matches.</p>
-          <ul>
-            {managers.map(manager => (
-              <li key={manager.managerIdentityId}>
-                <code aria-label={`Downloaded manager public key fingerprint for ${manager.managerIdentityId}`}>
-                  {manager.keyId.match(/.{1,4}/g)?.join(' ')}
-                </code>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-      {keyTrustStatus === 'changed' && <p role="alert">{keyTrustMessage}</p>}
-      {keyTrustStatus === 'error' && <p role="alert">{keyTrustMessage}</p>}
       {keyTrustStatus === 'trusted' ? (
         <p role="status">{keyTrustMessage}</p>
-      ) : keyTrustStatus !== 'error' && managers.length > 0 ? (
-        <form onSubmit={onVerify}>
-          <label htmlFor="admin-public-key-fingerprint">Fingerprints shown on manager dashboard (all managers)</label>
-          <input id="admin-public-key-fingerprint" autoComplete="off" spellCheck={false}
-            value={fingerprintEntry} onChange={(event) => onFingerprintChange(event.target.value)} required />
-          <button type="submit">{keyTrustStatus === 'changed' ? 'Verify changed fingerprint set' : 'Verify fingerprint set'}</button>
-          {keyTrustStatus === 'unverified' && keyTrustMessage && <p role="status">{keyTrustMessage}</p>}
-        </form>
-      ) : keyTrustStatus === 'loading' ? (
-        <p role="status">Loading manager public keys…</p>
-      ) : null}
+      ) : (
+        <>
+          <p>
+            New sessions are encrypted for every manager key the server offers this device.
+            Before recording, prove the server is offering your managers&rsquo; real keys:
+          </p>
+          <ol className="key-verification-steps">
+            <li>Ask your manager for the full set of SHA-256 fingerprints through a separate trusted channel &mdash; in person, or on a printed sheet. Your manager reads them from their own dashboard.</li>
+            <li>Type every fingerprint below exactly as given. Do not copy values from this device or from this app: typing back what the server just downloaded proves nothing.</li>
+            <li>TempLog compares what you typed with the downloaded keys and remembers the set on this device. It asks again only if the set changes.</li>
+          </ol>
+          {keyTrustStatus === 'changed' && <p role="alert">{keyTrustMessage}</p>}
+          {keyTrustStatus === 'error' && <p role="alert">{keyTrustMessage}</p>}
+          {needsEntry ? (
+            <form onSubmit={onVerify}>
+              <label htmlFor="admin-public-key-fingerprint">Manager fingerprints from your manager (all managers)</label>
+              <input id="admin-public-key-fingerprint" autoComplete="off" spellCheck={false}
+                value={fingerprintEntry} onChange={(event) => onFingerprintChange(event.target.value)} required />
+              <button type="submit">{keyTrustStatus === 'changed' ? 'Verify changed fingerprint set' : 'Verify fingerprint set'}</button>
+              {keyTrustStatus === 'unverified' && keyTrustMessage && <p role="status">{keyTrustMessage}</p>}
+            </form>
+          ) : keyTrustStatus === 'loading' ? (
+            <p role="status">Loading manager public keys…</p>
+          ) : null}
+        </>
+      )}
     </section>
   );
 }
