@@ -177,7 +177,11 @@ export function ManagerReadingsTable(props: Props) {
   }
 
   async function runVoid(items: typeof toVoid, voided: boolean) {
-    for (const item of items) await props.onVoid(item.session.record.id, item.row, item.field, voided);
+    try {
+      for (const item of items) await props.onVoid(item.session.record.id, item.row, item.field, voided);
+    } catch {
+      // The parent surfaces the API error in the manager status region.
+    }
   }
 
   const popupSession = popup ? selectedItems.find(item => item.key === popup.key)?.session : undefined;
@@ -311,8 +315,8 @@ export function ManagerReadingsTable(props: Props) {
           <div className="manager-grid-popup-actions">
             {props.canRevert && popupSession.record.recordingStatus === 'finalized' && (
               <>
-                <button type="button" onClick={() => void props.onRevert(popupSession.record.id, { kind: 'row', row: popupItem.row })}>Revert row</button>
-                <button type="button" onClick={() => void props.onRevert(popupSession.record.id, { kind: 'session' })}>Revert whole session</button>
+                <button type="button" disabled={!!props.reverting} onClick={() => void props.onRevert(popupSession.record.id, { kind: 'row', row: popupItem.row })}>Revert row</button>
+                <button type="button" disabled={!!props.reverting} onClick={() => void props.onRevert(popupSession.record.id, { kind: 'session' })}>Revert whole session</button>
               </>
             )}
           </div>
