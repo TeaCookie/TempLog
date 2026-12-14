@@ -100,9 +100,21 @@ async function main(): Promise<void> {
   const accountUid = process.env.MOCK_ACCOUNT_UID ?? 'recorder@example.test';
   const pool = new Pool({ connectionString });
   try {
-    const managers = await pool.query<{ id: string; public_key_pem: string; key_id: string }>(
-      "SELECT id, public_key_pem, key_id FROM manager_identities WHERE status = 'current'",
-    );
+    let managers: Awaited<ReturnType<typeof pool.query<{ id: string; public_key_pem: string; key_id: string }>>>;
+    try {
+      managers = await pool.query<{ id: string; public_key_pem: string; key_id: string }>(
+        "SELECT id, public_key_pem, key_id FROM manager_identities WHERE status = 'current'",
+      );
+    } catch (error) {
+      const code = (error as { code?: string }).code;
+      if (code === '28P01') {
+        throw new Error('Password authentication failed for the DATABASE_URL user. Either start the Docker database (docker compose up) so port 5432 answers with the templog/templog credentials from compose.yaml, or create that role in your local Postgres: CREATE USER templog WITH PASSWORD \'templog\' SUPERUSER; (ALTER USER templog WITH PASSWORD \'templog\'; if it already exists with another password).');
+      }
+      if (code === 'ECONNREFUSED') {
+        throw new Error('No Postgres is listening at DATABASE_URL. Start one first: docker compose up (Docker), or your local PostgreSQL service, then set DATABASE_URL to match.');
+      }
+      throw error;
+    }
     if (!managers.rows.length) {
       throw new Error('No current manager identity found. Sign in as a manager and create the admin encryption key first, then re-run.');
     }
