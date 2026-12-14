@@ -8,6 +8,7 @@ import {
   type VoidAuditEntry,
 } from './voiding';
 import type { RevertScope } from './rewrap-client';
+import { highlightForRow, type DoorIdResolver, type UnitTypesConfig } from './unit-types';
 import { selectionRectangle, shouldStartCellDrag, type CellCoordinate } from './manager-readings-table';
 
 export type ManagerTableSession = {
@@ -30,6 +31,8 @@ type Props = {
   auditByCell: Record<string, VoidAuditEntry[]>;
   busyCell: string;
   reverting: string;
+  unitTypesConfig?: UnitTypesConfig | null;
+  resolveDoorId?: DoorIdResolver;
   onVoid: (sessionId: string, row: number, field: ReadingField, voided: boolean) => Promise<void>;
   onRevert: (sessionId: string, scope: RevertScope) => Promise<void>;
   onUndo: (sessionId: string) => Promise<void>;
@@ -218,12 +221,15 @@ export function ManagerReadingsTable(props: Props) {
                   const key = cellId(record.id, rowNumber, props.field);
                   const isSelected = selected.has(key);
                   const value = cell?.state === 'value' ? `${cell.value?.toFixed(1)}°` : cell?.state === 'empty' ? 'Empty' : '';
+                  const outOfRange = props.unitTypesConfig && cell
+                    ? highlightForRow(props.unitTypesConfig, props.resolveDoorId ?? (() => undefined), rowNumber, payload.hourSlot, props.field, cell, voided) === 'out-of-range'
+                    : false;
                   return (
                     <td key={record.id}>
                       <button
                         ref={element => { if (element) cellElements.current.set(key, element); else cellElements.current.delete(key); }}
                         type="button"
-                        className={['manager-grid-cell', voided ? 'is-voided' : '', isSelected ? 'is-selected' : ''].filter(Boolean).join(' ')}
+                        className={['manager-grid-cell', voided ? 'is-voided' : '', isSelected ? 'is-selected' : '', outOfRange ? 'is-out-of-range' : ''].filter(Boolean).join(' ')}
                         data-table-row={rowNumber}
                         data-table-column={column}
                         aria-label={`Row ${rowNumber}, ${new Date(record.hourSlot).toLocaleString()}, ${props.field}, ${value || 'not recorded'}${voided ? ', voided' : ''}`}
