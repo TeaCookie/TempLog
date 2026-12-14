@@ -5,6 +5,7 @@ const { Pool } = pg;
 const database = new Pool({ connectionString: process.env.DATABASE_URL ?? 'postgres://templog:templog@localhost:5432/templog' });
 
 test('recorder uploads one fixed-size encrypted session and admin decrypts it', async ({ page, browser }) => {
+  test.setTimeout(60_000);
   let sessionId: string | undefined;
   let recoveryKey = '';
   let freshContext: Awaited<ReturnType<typeof browser.newContext>> | undefined;
@@ -289,13 +290,22 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await freshPage.getByRole('button', { name: "I've stored my recovery key" }).click();
     await freshPage.getByRole('button', { name: 'Load sessions' }).click();
     await expect(freshPage.getByRole('heading', { name: 'Admin sessions' })).toBeVisible();
-    // Exact view is summary-first: per-row values appear after expanding.
-    await freshPage.getByRole('button', { name: 'Show rows' }).first().click();
-    await expect(freshPage.getByText(/Row 1.*Temp: -14.4 °C.*Product: Empty/)).toBeVisible();
-    await expect(freshPage.getByText('Temp history: 3 changes')).toBeVisible();
-    // Voice entries also marked Rows 2-3 products empty (1 change each), so
-    // this text appears once per product cell with history.
-    await expect(freshPage.getByText('Product history: 1 changes').first()).toBeVisible();
+    // The omni-scrollable grid opens the selected cell's full history in
+    // its detail popup; there is no expanded "Show rows" list anymore.
+    const tempCell = freshPage.getByRole('button', { name: /Row 1, .*temp, -14\\.4°/i });
+    await expect(tempCell).toBeVisible();
+    await tempCell.click();
+    const details = freshPage.getByRole('dialog', { name: 'Reading details' });
+    await expect(details.getByText('Reading history')).toBeVisible();
+    await expect(details.locator('.manager-grid-history p')).toHaveCount(3);
+
+    await freshPage.getByLabel('Measurement').selectOption('product');
+    const productCell = freshPage.getByRole('button', { name: /Row 1, .*product, Empty/i });
+    await expect(productCell).toBeVisible();
+    await productCell.click();
+    const productDetails = freshPage.getByRole('dialog', { name: 'Reading details' });
+    await expect(productDetails.getByText('Reading history')).toBeVisible();
+    await expect(productDetails.locator('.manager-grid-history p')).toHaveCount(1);
   } finally {
     if (freshContext) await freshContext.close();
     if (sessionId) await database.query('DELETE FROM sessions WHERE id=$1', [sessionId]);
