@@ -40,6 +40,8 @@ type Props = {
   onAudit: (sessionId: string, row: number, field: ReadingField) => Promise<void>;
 };
 
+type ManagerTableColumn = { key: string; hour: number; session: ManagerTableSession | null };
+
 const cellId = (sessionId: string, row: number, field: ReadingField) => `${sessionId}:${row}:${field}`;
 
 export function ManagerReadingsTable(props: Props) {
@@ -55,7 +57,7 @@ export function ManagerReadingsTable(props: Props) {
 
   // Keep the manager's working-day columns visible even when no recorder
   // uploaded in that hour. Multiple uploads in one hour remain separate columns.
-  const columns = React.useMemo(() => {
+  const columns = React.useMemo<ManagerTableColumn[]>(() => {
     const byHour = new Map<number, ManagerTableSession[]>();
     for (const session of sessions) {
       const hour = new Date(session.record.hourSlot).getHours();
