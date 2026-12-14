@@ -292,7 +292,7 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await expect(freshPage.getByRole('heading', { name: 'Admin sessions' })).toBeVisible();
     // The omni-scrollable grid opens the selected cell's full history in
     // its detail popup; there is no expanded "Show rows" list anymore.
-    const tempCell = freshPage.getByRole('button', { name: /Row 1, .*temp, -14\\.4°/i });
+    const tempCell = freshPage.getByRole('button', { name: /Row 1, .*temp, -14\.4°/i });
     await expect(tempCell).toBeVisible();
     await tempCell.click();
     const details = freshPage.getByRole('dialog', { name: 'Reading details' });
