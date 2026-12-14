@@ -8,7 +8,6 @@ import {
   type VoidAnnotation,
   type VoidAuditEntry,
 } from './voiding';
-import type { RevertScope } from './rewrap-client';
 import { countOutOfRangeReadings, highlightForRow, type DoorIdResolver, type UnitTypesConfig } from './unit-types';
 import { selectionRectangle, shouldStartCellDrag, type CellCoordinate } from './manager-readings-table';
 
@@ -35,13 +34,9 @@ type Props = {
   voidsBySession: Record<string, VoidAnnotation[]>;
   auditByCell: Record<string, VoidAuditEntry[]>;
   busyCell: string;
-  reverting: string;
-  canRevert: boolean;
   unitTypesConfig?: UnitTypesConfig | null;
   resolveDoorId?: DoorIdResolver;
   onVoid: (sessionId: string, row: number, field: ReadingField, voided: boolean) => Promise<void>;
-  onRevert: (sessionId: string, scope: RevertScope) => Promise<void>;
-  onUndo: (sessionId: string) => Promise<void>;
   onAudit: (sessionId: string, row: number, field: ReadingField) => Promise<void>;
 };
 
@@ -66,7 +61,6 @@ export function ManagerReadingsTable(props: Props) {
       ? { key, session: found.session, row: Number(rowText), field: field as ReadingField }
       : null;
   }).filter((item): item is NonNullable<typeof item> => item !== null);
-  const selectedSessionIds = [...new Set(selectedItems.map(item => item.session.record.id))];
   const single = selectedItems.length === 1 ? selectedItems[0] : null;
   const singleCell = single?.session.payload.rows.find(row => row.number === single.row)?.[props.field];
   const voidSet = (sessionId: string) => {
@@ -191,7 +185,6 @@ export function ManagerReadingsTable(props: Props) {
   const popupVoided = popupItem ? isVoided(voidSet(popupItem.session.record.id), popupItem.row, popupItem.field) : false;
   const popupAuditKey = popupItem ? `${popupItem.session.record.id}:${cellKey(popupItem.row, popupItem.field)}` : '';
   const popupAudit = popupItem ? props.auditByCell[popupAuditKey] : undefined;
-  const finalizedSingle = single?.session.record.recordingStatus === 'finalized';
 
   React.useEffect(() => {
     setSelected(new Set());
@@ -225,10 +218,8 @@ export function ManagerReadingsTable(props: Props) {
       </p>
       <div className="manager-grid-toolbar" role="toolbar" aria-label="Selected cell actions">
         <span aria-live="polite">{selectedItems.length ? `${selectedItems.length} selected` : 'No cells selected'}</span>
-        <button type="button" disabled={!toVoid.length || !!props.busyCell || !!props.reverting} onClick={() => void runVoid(toVoid, true)}>Void selected</button>
-        <button type="button" disabled={!toRestore.length || !!props.busyCell || !!props.reverting} onClick={() => void runVoid(toRestore, false)}>Unvoid selected</button>
-        <button type="button" disabled={!props.canRevert || !single || !finalizedSingle || singleCell?.state === 'not-recorded' || !!props.reverting} onClick={() => single && void props.onRevert(single.session.record.id, { kind: 'cell', row: single.row, field: single.field })}>Revert cell</button>
-        <button type="button" disabled={!props.canRevert || selectedSessionIds.length !== 1 || !selectedItems.every(item => item.session.record.recordingStatus === 'finalized') || !!props.reverting} onClick={() => selectedSessionIds.length === 1 && void props.onUndo(selectedSessionIds[0])}>Undo last revert</button>
+        <button type="button" disabled={!toVoid.length || !!props.busyCell} onClick={() => void runVoid(toVoid, true)}>Void selected</button>
+        <button type="button" disabled={!toRestore.length || !!props.busyCell} onClick={() => void runVoid(toRestore, false)}>Unvoid selected</button>
         <button type="button" disabled={!selected.size} onClick={() => { setSelected(new Set()); setPopup(null); }}>Clear</button>
       </div>
       <div
@@ -312,14 +303,6 @@ export function ManagerReadingsTable(props: Props) {
             <div><dt>Device</dt><dd>{popupSession.record.deviceId}</dd></div>
             <div><dt>Status</dt><dd>{popupVoided ? 'Voided · excluded from calculations' : popupCell.state === 'value' ? 'Active · counted' : popupCell.state === 'empty' ? 'Explicitly empty' : 'Not recorded'}</dd></div>
           </dl>
-          <div className="manager-grid-popup-actions">
-            {props.canRevert && popupSession.record.recordingStatus === 'finalized' && (
-              <>
-                <button type="button" disabled={!!props.reverting} onClick={() => void props.onRevert(popupSession.record.id, { kind: 'row', row: popupItem.row })}>Revert row</button>
-                <button type="button" disabled={!!props.reverting} onClick={() => void props.onRevert(popupSession.record.id, { kind: 'session' })}>Revert whole session</button>
-              </>
-            )}
-          </div>
           <div className="manager-grid-history">
             <strong>Reading history</strong>
             {popupCell.history.length ? [...popupCell.history].reverse().map((change, index) => (
