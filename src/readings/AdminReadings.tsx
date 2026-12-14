@@ -186,14 +186,6 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
     };
   }
 
-  async function fetchCurrentManagers(api: RewrapApi) {
-    const publicKeys = await api.request<{
-      managers?: Array<{ managerIdentityId: string; publicKeyPem: string; keyId?: string }>;
-    }>('/api/readings/public-key');
-    if (!publicKeys.managers?.length) throw new Error('No current manager keys are available.');
-    return publicKeys.managers;
-  }
-
   function exportDecrypted(format: 'csv' | 'json') {
     if (sessions.length === 0) {
       setStatus('No decrypted sessions to export. Load sessions first.');
