@@ -40,6 +40,8 @@ type Props = {
   onAudit: (sessionId: string, row: number, field: ReadingField) => Promise<void>;
 };
 
+type ManagerTableColumn = { key: string; hour: number; session: ManagerTableSession | null };
+
 const cellId = (sessionId: string, row: number, field: ReadingField) => `${sessionId}:${row}:${field}`;
 
 export function ManagerReadingsTable(props: Props) {
@@ -52,6 +54,23 @@ export function ManagerReadingsTable(props: Props) {
   const sessions = React.useMemo(() => props.sessions.filter(session => session.record.hourSlot.slice(0, 10) === props.day).sort((a, b) =>
     a.record.hourSlot.localeCompare(b.record.hourSlot) || a.record.id.localeCompare(b.record.id),
   ), [props.sessions, props.day]);
+
+  // Keep the manager's working-day columns visible even when no recorder
+  // uploaded in that hour. Multiple uploads in one hour remain separate columns.
+  const columns = React.useMemo<ManagerTableColumn[]>(() => {
+    const byHour = new Map<number, ManagerTableSession[]>();
+    for (const session of sessions) {
+      const hour = new Date(session.record.hourSlot).getHours();
+      byHour.set(hour, [...(byHour.get(hour) ?? []), session]);
+    }
+    const hours = [...new Set([...Array.from({ length: 9 }, (_, index) => index + 9), ...byHour.keys()])].sort((a, b) => a - b);
+    return hours.flatMap<ManagerTableColumn>(hour => {
+      const uploads = byHour.get(hour) ?? [];
+      return uploads.length
+        ? uploads.map(session => ({ key: session.record.id, hour, session }))
+        : [{ key: `empty-hour-${hour}`, hour, session: null }];
+    });
+  }, [sessions]);
 
   const sessionById = React.useMemo(() => new Map(sessions.map(session => [session.record.id, { session }])), [sessions]);
   const selectedItems = [...selected].map(key => {
@@ -96,7 +115,7 @@ export function ManagerReadingsTable(props: Props) {
   function selectRectangle(start: CellCoordinate, end: CellCoordinate) {
     const next = new Set<string>();
     for (const { row, column } of selectionRectangle(start, end)) {
-      const session = sessions[column];
+      const session = columns[column]?.session;
       if (session) next.add(cellId(session.record.id, row, props.field));
     }
     setSelected(next);
@@ -107,8 +126,12 @@ export function ManagerReadingsTable(props: Props) {
     const element = cellElements.current.get(key);
     if (!element) { setPopup({ key, left: window.innerWidth / 2, top: window.innerHeight / 2 }); return; }
     const rect = element.getBoundingClientRect();
-    const left = Math.max(190, Math.min(window.innerWidth - 190, rect.left + rect.width / 2));
-    const top = Math.max(130, Math.min(window.innerHeight - 130, rect.top + rect.height / 2));
+    const popupWidth = Math.min(400, window.innerWidth - 32);
+    const popupHeight = Math.min(window.innerHeight * 0.72, 544);
+    const horizontalInset = Math.min(window.innerWidth / 2, popupWidth / 2 + 16);
+    const verticalInset = Math.min(window.innerHeight / 2, popupHeight / 2 + 16);
+    const left = Math.max(horizontalInset, Math.min(window.innerWidth - horizontalInset, rect.left + rect.width / 2));
+    const top = Math.max(verticalInset, Math.min(window.innerHeight - verticalInset, rect.top + rect.height / 2));
     setPopup({ key, left, top });
   }
 
@@ -147,7 +170,7 @@ export function ManagerReadingsTable(props: Props) {
     if (!current || current.pointerId !== event.pointerId) return;
     const end = coordinateAt(event.clientX, event.clientY);
     if (!current.dragging && end) {
-      const session = sessions[end.column];
+      const session = columns[end.column]?.session;
       if (session) {
         const key = cellId(session.record.id, end.row, props.field);
         const next = current.additive ? new Set(selected) : new Set<string>();
@@ -233,10 +256,12 @@ export function ManagerReadingsTable(props: Props) {
           <thead>
             <tr>
               <th scope="col" className="manager-grid-corner">Row</th>
-              {sessions.map(({ record }) => (
-                <th scope="col" key={record.id} title={`${record.hourSlot} · recorder ${record.accountId} · device ${record.deviceId}`}>
-                  <span>{new Date(record.hourSlot).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
-                  <small>{record.accountId} · {record.recordingStatus} · sync {record.syncStatus}</small>
+              {columns.map(({ key, hour, session }) => (
+                <th scope="col" key={key} data-hour={hour} title={session ? `${session.record.hourSlot} · recorder ${session.record.accountId} · device ${session.record.deviceId}` : 'No upload recorded for this hour'}>
+                  <span>{session
+                    ? new Date(session.record.hourSlot).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric' })
+                    : new Date(`${props.day}T${String(hour).padStart(2, '0')}:00:00`).toLocaleTimeString([], { hour: 'numeric' })}</span>
+                  <small>{session ? `${session.record.accountId} · ${session.record.recordingStatus} · sync ${session.record.syncStatus}` : 'No upload'}</small>
                 </th>
               ))}
             </tr>
@@ -245,7 +270,11 @@ export function ManagerReadingsTable(props: Props) {
             {Array.from({ length: 50 }, (_, index) => index + 1).map(rowNumber => (
               <tr key={rowNumber}>
                 <th scope="row">{rowNumber}</th>
-                {sessions.map(({ record, payload }, column) => {
+                {columns.map(({ key: columnKey, session }, column) => {
+                  if (!session) {
+                    return <td key={columnKey} className="manager-grid-empty-hour" data-table-row={rowNumber} data-table-column={column} aria-label={`Row ${rowNumber}, ${columnKey}, no upload`}><span>—</span></td>;
+                  }
+                  const { record, payload } = session;
                   const row = payload.rows.find(item => item.number === rowNumber);
                   const cell = row?.[props.field];
                   const voided = isVoided(voidSet(record.id), rowNumber, props.field);
@@ -256,7 +285,7 @@ export function ManagerReadingsTable(props: Props) {
                     ? highlightForRow(props.unitTypesConfig, props.resolveDoorId ?? (() => undefined), rowNumber, payload.hourSlot, props.field, cell, voided) === 'out-of-range'
                     : false;
                   return (
-                    <td key={record.id}>
+                    <td key={record.id} data-table-row={rowNumber} data-table-column={column}>
                       <button
                         ref={element => { if (element) cellElements.current.set(key, element); else cellElements.current.delete(key); }}
                         type="button"
@@ -310,11 +339,10 @@ export function ManagerReadingsTable(props: Props) {
           <div className="manager-grid-audit">
             <div className="manager-grid-audit-heading">
               <strong>Void audit history</strong>
-              <button type="button" disabled={props.busyCell === popupAuditKey} onClick={() => void props.onAudit(popupItem.session.record.id, popupItem.row, popupItem.field)}>Load history</button>
             </div>
-            {popupAudit ? popupAudit.length ? popupAudit.map(entry => (
+            {props.busyCell === popupAuditKey && !popupAudit ? <p>Loading audit history…</p> : popupAudit ? popupAudit.length ? popupAudit.map(entry => (
               <p key={entry.id}>{entry.changedAt ? new Date(entry.changedAt).toLocaleString() : 'Unknown time'} · {entry.managerEmail ?? entry.managerUid} · {entry.previousVoided ? 'Void' : 'Active'} → {entry.newVoided ? 'Void' : 'Active'}</p>
-            )) : <p>No void changes recorded.</p> : <p>Load the audit history to inspect previous changes.</p>}
+            )) : <p>No void changes recorded.</p> : <p>Audit history is unavailable. Check the manager status message.</p>}
           </div>
         </div>
       )}
