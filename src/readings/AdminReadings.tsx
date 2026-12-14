@@ -17,11 +17,7 @@ import {
   utcDayKey,
 } from './day-graph';
 import {
-  runBulkRevert,
-  runRevertUndo,
-  runSessionRevert,
   runRewrapOperation,
-  type RevertScope,
   type RewrapApi,
 } from './rewrap-client';
 import {
@@ -65,7 +61,6 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const [status, setStatus] = React.useState('');
   const [loading, setLoading] = React.useState(false);
   const [rewrapping, setRewrapping] = React.useState(false);
-  const [reverting, setReverting] = React.useState('');
   const [graphDay, setGraphDay] = React.useState(() => new Date().toISOString().slice(0, 10));
   const [tableDay, setTableDay] = React.useState(() => new Date().toISOString().slice(0, 10));
   const [graphRow, setGraphRow] = React.useState(1);
@@ -77,9 +72,6 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   // unless the caller supplied its own resolver.
   const effectiveResolveDoorId: DoorIdResolver = resolveDoorId
     ?? ((rowNumber, hourSlot) => resolveRowDoor(layouts, hourSlot, rowNumber)?.doorId ?? undefined);
-  const [bulkAccount, setBulkAccount] = React.useState('');
-  const [bulkSince, setBulkSince] = React.useState('');
-  const [bulkBusy, setBulkBusy] = React.useState(false);
   async function loadSessions() {
     setLoading(true); setStatus(''); setSessions([]); setVoidsBySession({}); setAuditByCell({}); setLayouts([]);
     try {
@@ -202,43 +194,6 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
     return publicKeys.managers;
   }
 
-  async function revertSession(record: EncryptedSessionRecord, scope: RevertScope) {
-    if (!managerIdentityId || reverting) return;
-    const label = scope.kind === 'session' ? 'the whole session' : scope.kind === 'row' ? `row ${scope.row}` : `row ${scope.row} ${scope.field}`;
-    setReverting(label); setStatus('');
-    try {
-      const token = await getApiToken();
-      if (!token) throw new Error('Your sign-in has expired.');
-      const api = makeApi(token);
-      const targetManagers = await fetchCurrentManagers(api);
-      const ack = await runSessionRevert(api, {
-        sessionId: record.id,
-        currentVersion: record.snapshotVersion,
-        envelope: record.envelope,
-        privateKeyPem,
-        ownManagerIdentityId: managerIdentityId,
-        targetManagers,
-        scope,
-      });
-      await loadSessions();
-      setStatus(`Reverted ${label} in the ${record.hourSlot} session. Snapshot version ${ack.snapshotVersion} is live; undo is available until the session expires.`);
-    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not revert the session.'); }
-    finally { setReverting(''); }
-  }
-
-  async function undoRevert(record: EncryptedSessionRecord) {
-    if (reverting) return;
-    setReverting('undo'); setStatus('');
-    try {
-      const token = await getApiToken();
-      if (!token) throw new Error('Your sign-in has expired.');
-      const ack = await runRevertUndo(makeApi(token), { sessionId: record.id });
-      await loadSessions();
-      setStatus(`Undid the last revert for the ${record.hourSlot} session. Snapshot version ${ack.snapshotVersion} is live.`);
-    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not undo the revert.'); }
-    finally { setReverting(''); }
-  }
-
   function exportDecrypted(format: 'csv' | 'json') {
     if (sessions.length === 0) {
       setStatus('No decrypted sessions to export. Load sessions first.');
@@ -264,34 +219,6 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not export the decrypted sessions.');
     }
-  }
-
-  async function bulkRevertUploads() {
-    if (!managerIdentityId || bulkBusy || reverting) return;
-    const accountIds = [...new Set(sessions.map(({ record }) => record.accountId))];
-    const accountUid = accountIds.includes(bulkAccount) ? bulkAccount : (accountIds[0] ?? '');
-    const since = new Date(bulkSince);
-    if (!accountUid || Number.isNaN(since.getTime())) return;
-    setBulkBusy(true); setStatus('');
-    try {
-      const token = await getApiToken();
-      if (!token) throw new Error('Your sign-in has expired.');
-      const api = makeApi(token);
-      const targetManagers = await fetchCurrentManagers(api);
-      const ack = await runBulkRevert(api, {
-        accountUid,
-        since,
-        sessions: sessions.map(({ record }) => record),
-        privateKeyPem,
-        ownManagerIdentityId: managerIdentityId,
-        targetManagers,
-      });
-      await loadSessions();
-      setStatus(`Bulk-reverted ${ack.revertedCount} upload(s) from ${accountUid} since ${since.toLocaleString()}`
-        + (ack.rejectedCount ? `; ${ack.rejectedCount} rejected.` : '.')
-        + ' Undo each session separately until it expires.');
-    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not bulk-revert the uploads.'); }
-    finally { setBulkBusy(false); }
   }
 
   async function rewrapForAllManagers() {
@@ -385,8 +312,6 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const hourlySeries = buildHourlySeries(hourlyInputs, hourlyRow);
   const hourlyPointStyle = (point: HourlyPoint) =>
     point.kind !== 'gap' && point.voided ? { opacity: 0.45 } : undefined;
-  const bulkAccounts = [...new Set(sessions.map(({ record }) => record.accountId))];
-  const bulkAccountValue = bulkAccounts.includes(bulkAccount) ? bulkAccount : (bulkAccounts[0] ?? '');
 
   return (
     <section className="admin-readings" aria-labelledby="admin-readings-title">
@@ -412,23 +337,6 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
           ))}
         </select>
       </p>
-      {managerIdentityId && bulkAccounts.length > 0 && (
-        <div>
-          <label>
-            Bulk-revert uploads from{' '}
-            <select value={bulkAccountValue} onChange={(event) => setBulkAccount(event.target.value)}>
-              {bulkAccounts.map(accountId => <option key={accountId} value={accountId}>{accountId}</option>)}
-            </select>
-          </label>{' '}
-          <label>
-            since{' '}
-            <input type="datetime-local" value={bulkSince} onChange={(event) => setBulkSince(event.target.value)} />
-          </label>{' '}
-          <button type="button" disabled={bulkBusy || !!reverting || !bulkSince} onClick={() => void bulkRevertUploads()}>
-            {bulkBusy ? 'Bulk-reverting…' : 'Bulk-revert uploads since chosen time'}
-          </button>
-        </div>
-      )}
       <p role="status">{status}</p>
       <section className="day-graph" aria-label="Day graph for chosen row">
         <h3>Day graph for chosen row (exact view)</h3>
@@ -516,19 +424,9 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
           voidsBySession={voidsBySession}
           auditByCell={auditByCell}
           busyCell={busyCell}
-          reverting={reverting}
-          canRevert={!!managerIdentityId}
           unitTypesConfig={unitTypesConfig}
           resolveDoorId={effectiveResolveDoorId}
           onVoid={setCellVoid}
-          onRevert={(sessionId, scope) => {
-            const session = sessions.find(item => item.record.id === sessionId);
-            return session ? revertSession(session.record, scope) : Promise.resolve();
-          }}
-          onUndo={(sessionId) => {
-            const session = sessions.find(item => item.record.id === sessionId);
-            return session ? undoRevert(session.record) : Promise.resolve();
-          }}
           onAudit={loadAuditHistory}
         />
       )}
