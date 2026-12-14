@@ -67,6 +67,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const [rewrapping, setRewrapping] = React.useState(false);
   const [reverting, setReverting] = React.useState('');
   const [graphDay, setGraphDay] = React.useState(() => new Date().toISOString().slice(0, 10));
+  const [tableDay, setTableDay] = React.useState(() => new Date().toISOString().slice(0, 10));
   const [graphRow, setGraphRow] = React.useState(1);
   const [layouts, setLayouts] = React.useState<LayoutVersion[]>([]);
   const [view, setView] = React.useState<'exact' | 'hourly'>('exact');
@@ -104,7 +105,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
         .filter((day): day is string => day !== null)
         .sort()
         .pop();
-      if (latestDay) setGraphDay(latestDay);
+      if (latestDay) { setGraphDay(latestDay); setTableDay(latestDay); }
       // Join current void annotations at presentation time. The list payload
       // carries them; fall back to the per-session endpoint for older servers.
       const initialVoids: Record<string, VoidAnnotation[]> = {};
@@ -506,6 +507,8 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
         <ManagerReadingsTable
           sessions={sessions}
           field={tableField}
+          day={tableDay}
+          onDayChange={setTableDay}
           onFieldChange={setTableField}
           voidsBySession={voidsBySession}
           auditByCell={auditByCell}
