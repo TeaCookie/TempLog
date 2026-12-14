@@ -26,7 +26,8 @@ function assertLocalDevDatabase(): string {
   if (!connectionString) throw new Error('DATABASE_URL is required (see compose.yaml for the local one).');
   let host: string;
   try { host = new URL(connectionString).hostname; } catch { throw new Error('DATABASE_URL is not a valid URL.'); }
-  if (!['localhost', '127.0.0.1', '::1'].includes(host)) {
+  // 'db' is the Compose service name when seeding from inside the app container.
+  if (!['localhost', '127.0.0.1', '::1', 'db'].includes(host)) {
     throw new Error(`Refusing to seed mock data against non-localhost database host "${host}". Point DATABASE_URL at a local Postgres.`);
   }
   return connectionString;
