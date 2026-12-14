@@ -657,9 +657,15 @@ test('a Firebase recorder take-over sign-in revokes the prior device session; ma
     assert.ok([200, 201].includes(created.status), `create status ${created.status}`);
     const sessionId = (await created.json() as { id: string }).id;
     assert.equal((await fbFetch(`/api/readings/sessions/${sessionId}/state`, 'fb-recorder-old')).status, 200);
-    // Second device signs in: the login-event itself is accepted (it records
-    // the new stamp), then the prior device session is revoked everywhere.
+    // Second device signs in: /api/auth/me alone still rejects the fresh
+    // sign-in while the stored stamp belongs to the old device, which is
+    // why the client must report login-event BEFORE checking me (the
+    // stamp registration opts out of the stamp check, me enforces it).
+    assert.equal((await fbFetch('/api/auth/me', 'fb-recorder-new')).status, 401);
     assert.equal((await fbFetch('/api/auth/login-event', 'fb-recorder-new', { method: 'POST', body: '{}' })).status, 204);
+    assert.equal((await fbFetch('/api/auth/me', 'fb-recorder-new')).status, 200);
+    // The prior device session is now revoked everywhere.
+    assert.equal((await fbFetch('/api/auth/me', 'fb-recorder-old')).status, 401);
     assert.equal((await fbFetch(`/api/readings/sessions/${sessionId}/state`, 'fb-recorder-old')).status, 401);
     assert.equal((await fbFetch(`/api/readings/sessions/${sessionId}/state`, 'fb-recorder-new')).status, 200);
     // Managers are exempt: a second manager sign-in revokes nothing.

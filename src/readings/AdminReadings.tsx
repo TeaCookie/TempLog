@@ -90,6 +90,19 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const [bulkAccount, setBulkAccount] = React.useState('');
   const [bulkSince, setBulkSince] = React.useState('');
   const [bulkBusy, setBulkBusy] = React.useState(false);
+  // Exact view is summary-first: rows stay collapsed until a manager asks
+  // for them, so 90 days of sessions scan as one summary line each instead
+  // of thousands of per-cell buttons.
+  const [expandedSessions, setExpandedSessions] = React.useState<ReadonlySet<string>>(new Set());
+
+  function toggleSessionRows(sessionId: string) {
+    setExpandedSessions(previous => {
+      const next = new Set(previous);
+      if (next.has(sessionId)) next.delete(sessionId);
+      else next.add(sessionId);
+      return next;
+    });
+  }
 
   async function loadSessions() {
     setLoading(true); setStatus(''); setSessions([]); setVoidsBySession({}); setAuditByCell({}); setLayouts([]);
@@ -536,6 +549,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
         const outOfRangeCount = unitTypesConfig
           ? countOutOfRangeReadings(payload, unitTypesConfig, effectiveResolveDoorId, voids)
           : null;
+        const expanded = expandedSessions.has(record.id);
         return (
           <section key={record.id} className="session-card" aria-label={'Session ' + record.hourSlot}>
             <h3>{new Date(record.hourSlot).toLocaleString()} · {record.recordingStatus} · sync {record.syncStatus}</h3>
@@ -563,6 +577,12 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
                 <button type="button" disabled={!!reverting} onClick={() => void undoRevert(record)}>Undo last revert</button>
               </p>
             )}
+            <p>
+              <button type="button" aria-expanded={expanded} onClick={() => toggleSessionRows(record.id)}>
+                {expanded ? 'Hide rows' : 'Show rows'}
+              </button>
+            </p>
+            {expanded && (
             <ol>
               {payload.rows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded' || isVoided(voids, row.number, 'temp') || isVoided(voids, row.number, 'product')).map(row => (
                 <li key={row.number}>
@@ -637,6 +657,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
                 </li>
               ))}
             </ol>
+            )}
           </section>
         );
       })}

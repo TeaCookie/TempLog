@@ -289,6 +289,8 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await freshPage.getByRole('button', { name: "I've stored my recovery key" }).click();
     await freshPage.getByRole('button', { name: 'Load sessions' }).click();
     await expect(freshPage.getByRole('heading', { name: 'Admin sessions' })).toBeVisible();
+    // Exact view is summary-first: per-row values appear after expanding.
+    await freshPage.getByRole('button', { name: 'Show rows' }).first().click();
     await expect(freshPage.getByText(/Row 1.*Temp: -14.4 °C.*Product: Empty/)).toBeVisible();
     await expect(freshPage.getByText('Temp history: 3 changes')).toBeVisible();
     // Voice entries also marked Rows 2-3 products empty (1 change each), so
