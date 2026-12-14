@@ -136,6 +136,7 @@ export function ManagerReadingsTable(props: Props) {
     };
     if (event.pointerType === 'mouse') {
       event.currentTarget.setPointerCapture(event.pointerId);
+      event.currentTarget.focus({ preventScroll: true });
       event.preventDefault();
     }
   }
@@ -198,7 +199,7 @@ export function ManagerReadingsTable(props: Props) {
   }, [popup?.key]);
 
   return (
-    <section className="manager-readings-grid" aria-label="Readings table">
+    <section className="manager-readings-grid" aria-label="Readings table" onKeyDown={event => { if (event.key === 'Escape') { gesture.current = null; setSelected(new Set()); setPopup(null); } }}>
       <div className="manager-grid-controls">
         <label>
           Day
@@ -230,7 +231,6 @@ export function ManagerReadingsTable(props: Props) {
         className="manager-grid-scroll"
         ref={scrollRef}
         tabIndex={0}
-        onKeyDown={event => { if (event.key === 'Escape') { gesture.current = null; setSelected(new Set()); setPopup(null); } }}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
