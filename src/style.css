@@ -1277,3 +1277,10 @@ button[type="submit"]:hover:not(:disabled) {
 .manager-grid-history p {
   font-size: 0.78rem;
 }
+
+
+.manager-grid-summary {
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
