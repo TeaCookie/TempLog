@@ -1248,25 +1248,12 @@ button[type="submit"]:hover:not(:disabled) {
 }
 
 
-.manager-grid-popup-actions,
-.manager-grid-history {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.4rem;
-  margin-top: 0.75rem;
-  padding-top: 0.65rem;
-  border-top: 1px solid var(--line);
-}
-
-.manager-grid-popup-actions button {
-  min-height: 2.2rem;
-  padding: 0.3rem 0.6rem;
-  font-size: 0.82rem;
-}
-
 .manager-grid-history {
   display: grid;
   gap: 0.25rem;
+  margin-top: 0.75rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--line);
 }
 
 .manager-grid-history p {
