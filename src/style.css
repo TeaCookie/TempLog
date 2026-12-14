@@ -1117,11 +1117,18 @@ button[type="submit"]:hover:not(:disabled) {
   text-overflow: ellipsis;
 }
 
+.manager-grid-table .manager-grid-corner,
+.manager-grid-table tbody th {
+  width: 2.25rem;
+  min-width: 2.25rem;
+  max-width: 2.25rem;
+  padding: 0.1rem;
+}
+
 .manager-grid-table .manager-grid-corner {
   position: sticky;
   left: 0;
   z-index: 5;
-  min-width: 3.4rem;
   background: #e9f0f3;
 }
 
@@ -1129,7 +1136,6 @@ button[type="submit"]:hover:not(:disabled) {
   position: sticky;
   left: 0;
   z-index: 2;
-  min-width: 3.4rem;
   background: #f4f7f9;
   color: var(--muted);
   font-size: 0.78rem;
@@ -1156,8 +1162,16 @@ button[type="submit"]:hover:not(:disabled) {
 }
 
 .manager-grid-table .manager-grid-cell.is-voided {
-  opacity: 0.4;
-  background: #f5f6f7;
+  background: #e5e7eb;
+}
+
+.manager-grid-table .manager-grid-cell.is-voided.is-selected {
+  background: #e5e7eb;
+}
+
+.manager-grid-table .manager-grid-empty-hour {
+  color: #9aa5b1;
+  background: #fafbfc;
 }
 
 .manager-grid-table .manager-grid-cell.is-selected {
