@@ -245,6 +245,15 @@ export function ManagerReadingsTable(props: Props) {
                         aria-label={`Row ${rowNumber}, ${new Date(record.hourSlot).toLocaleString()}, ${props.field}, ${value || 'not recorded'}${voided ? ', voided' : ''}`}
                         aria-pressed={isSelected}
                         title={voided ? 'Voided · excluded from calculations' : cell?.state === 'empty' ? 'Explicitly marked empty' : undefined}
+                        onClick={event => {
+                          if (event.detail !== 0) return;
+                          const next = event.ctrlKey || event.metaKey ? new Set(selected) : new Set<string>();
+                          if (next.has(key)) next.delete(key);
+                          else next.add(key);
+                          setSelected(next);
+                          if (next.size === 1 && next.has(key)) showCellPopup(key);
+                          else setPopup(null);
+                        }}
                       >
                         {value}
                       </button>
