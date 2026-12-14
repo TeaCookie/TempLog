@@ -2,13 +2,14 @@ import React from 'react';
 import {
   cellKey,
   isVoided,
+  summarizeSession,
   type ReadingField,
   type SessionPayload,
   type VoidAnnotation,
   type VoidAuditEntry,
 } from './voiding';
 import type { RevertScope } from './rewrap-client';
-import { highlightForRow, type DoorIdResolver, type UnitTypesConfig } from './unit-types';
+import { countOutOfRangeReadings, highlightForRow, type DoorIdResolver, type UnitTypesConfig } from './unit-types';
 import { selectionRectangle, shouldStartCellDrag, type CellCoordinate } from './manager-readings-table';
 
 export type ManagerTableSession = {
@@ -18,6 +19,7 @@ export type ManagerTableSession = {
     deviceId: string;
     hourSlot: string;
     recordingStatus: 'draft' | 'finalized';
+    syncStatus: 'pending' | 'complete';
     snapshotVersion: number;
   };
   payload: SessionPayload;
@@ -68,6 +70,19 @@ export function ManagerReadingsTable(props: Props) {
   const singleCell = single?.session.payload.rows.find(row => row.number === single.row)?.[props.field];
   const voidSet = (sessionId: string) => new Set((props.voidsBySession[sessionId] ?? [])
     .filter(item => item.voided !== false).map(item => cellKey(item.row, item.field)));
+  const daySummary = sessions.reduce((summary, { record, payload }) => {
+    const voids = voidSet(record.id);
+    const fieldSummary = summarizeSession(payload, voids)[props.field];
+    return {
+      total: summary.total + (fieldSummary.average ?? 0) * fieldSummary.counted,
+      counted: summary.counted + fieldSummary.counted,
+      voided: summary.voided + fieldSummary.voidedValues,
+      empty: summary.empty + fieldSummary.empty,
+      outOfRange: summary.outOfRange + (props.unitTypesConfig
+        ? countOutOfRangeReadings(payload, props.unitTypesConfig, props.resolveDoorId ?? (() => undefined), voids)
+        : 0),
+    };
+  }, { total: 0, counted: 0, voided: 0, empty: 0, outOfRange: 0 });
   const selectedFinalizedCells = selectedItems.filter(item =>
     item.session.record.recordingStatus === 'finalized',
   );
@@ -189,6 +204,11 @@ export function ManagerReadingsTable(props: Props) {
         </label>
         <span className="manager-grid-hint">Click to select · Ctrl/Cmd-click to add · Drag to select a rectangle</span>
       </div>
+      <p className="manager-grid-summary">
+        {props.field === 'temp' ? 'Unit temperature' : 'Product temperature'} · Average: {daySummary.counted ? (daySummary.total / daySummary.counted).toFixed(1) + ' °C' : 'no counted readings'}
+        {' · '}{daySummary.counted} counted · {daySummary.voided} voided excluded · {daySummary.empty} empty
+        {props.unitTypesConfig ? ` · ${daySummary.outOfRange} out of range` : ''}
+      </p>
       <div className="manager-grid-toolbar" role="toolbar" aria-label="Selected cell actions">
         <span aria-live="polite">{selectedItems.length ? `${selectedItems.length} selected` : 'No cells selected'}</span>
         <button type="button" disabled={!toVoid.length || !!props.busyCell || !!props.reverting} onClick={() => void runVoid(toVoid, true)}>Void selected</button>
@@ -214,7 +234,7 @@ export function ManagerReadingsTable(props: Props) {
               {sessions.map(({ record }) => (
                 <th scope="col" key={record.id} title={`${record.hourSlot} · recorder ${record.accountId} · device ${record.deviceId}`}>
                   <span>{new Date(record.hourSlot).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
-                  <small>{record.accountId}</small>
+                  <small>{record.accountId} · {record.recordingStatus} · sync {record.syncStatus}</small>
                 </th>
               ))}
             </tr>
