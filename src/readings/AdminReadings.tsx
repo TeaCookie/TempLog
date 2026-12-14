@@ -158,8 +158,11 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
         return { ...previous, [sessionId]: current };
       });
       setStatus(voided ? `Row ${row} ${field} voided. It is now excluded from summaries.` : `Row ${row} ${field} restored. It counts in summaries again.`);
-    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not update the void state.'); }
-    finally { setBusyCell(''); }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Could not update the void state.';
+      setStatus(message);
+      throw error;
+    } finally { setBusyCell(''); }
   }
 
   async function loadAuditHistory(sessionId: string, row: number, field: ReadingField) {
