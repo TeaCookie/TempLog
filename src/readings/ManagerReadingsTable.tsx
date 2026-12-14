@@ -217,7 +217,7 @@ export function ManagerReadingsTable(props: Props) {
       <div className="manager-grid-toolbar" role="toolbar" aria-label="Selected cell actions">
         <span aria-live="polite">{selectedItems.length ? `${selectedItems.length} selected` : 'No cells selected'}</span>
         <button type="button" disabled={!toVoid.length || !!props.busyCell} onClick={() => void runVoid(toVoid, true)}>Void selected</button>
-        <button type="button" disabled={!toRestore.length || !!props.busyCell} onClick={() => void runVoid(toRestore, false)}>Unvoid selected</button>
+        <button type="button" disabled={!toRestore.length || !!props.busyCell} onClick={() => void runVoid(toRestore, false)}>Restore selected</button>
         <button type="button" disabled={!selected.size} onClick={() => { setSelected(new Set()); setPopup(null); }}>Clear</button>
       </div>
       <div
