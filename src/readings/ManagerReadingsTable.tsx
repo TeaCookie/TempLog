@@ -1,0 +1,283 @@
+import React from 'react';
+import {
+  cellKey,
+  isVoided,
+  type ReadingField,
+  type SessionPayload,
+  type VoidAnnotation,
+  type VoidAuditEntry,
+} from './voiding';
+import type { RevertScope } from './rewrap-client';
+
+export type ManagerTableSession = {
+  record: {
+    id: string;
+    accountId: string;
+    deviceId: string;
+    hourSlot: string;
+    recordingStatus: 'draft' | 'finalized';
+    snapshotVersion: number;
+  };
+  payload: SessionPayload;
+};
+
+type Props = {
+  sessions: ManagerTableSession[];
+  field: ReadingField;
+  onFieldChange: (field: ReadingField) => void;
+  voidsBySession: Record<string, VoidAnnotation[]>;
+  auditByCell: Record<string, VoidAuditEntry[]>;
+  busyCell: string;
+  reverting: string;
+  onVoid: (sessionId: string, row: number, field: ReadingField, voided: boolean) => Promise<void>;
+  onRevert: (sessionId: string, scope: RevertScope) => Promise<void>;
+  onUndo: (sessionId: string) => Promise<void>;
+  onAudit: (sessionId: string, row: number, field: ReadingField) => Promise<void>;
+};
+
+type Coordinate = { row: number; column: number };
+const cellId = (sessionId: string, row: number, field: ReadingField) => `${sessionId}:${row}:${field}`;
+
+export function ManagerReadingsTable(props: Props) {
+  const [selected, setSelected] = React.useState<Set<string>>(new Set());
+  const [popup, setPopup] = React.useState<{ key: string; left: number; top: number } | null>(null);
+  const cellElements = React.useRef(new Map<string, HTMLButtonElement>());
+  const gesture = React.useRef<{ pointerId: number; start: Coordinate; x: number; y: number; dragging: boolean; additive: boolean } | null>(null);
+  const scrollRef = React.useRef<HTMLDivElement>(null);
+
+  const sessions = React.useMemo(() => [...props.sessions].sort((a, b) =>
+    a.record.hourSlot.localeCompare(b.record.hourSlot) || a.record.id.localeCompare(b.record.id),
+  ), [props.sessions]);
+
+  const sessionById = React.useMemo(() => new Map(sessions.map((session, column) => [session.record.id, { session, column }])), [sessions]);
+  const selectedItems = [...selected].map(key => {
+    const [sessionId, rowText, field] = key.split(':');
+    const found = sessionById.get(sessionId);
+    return found && (field === 'temp' || field === 'product')
+      ? { key, session: found.session, row: Number(rowText), field: field as ReadingField }
+      : null;
+  }).filter((item): item is NonNullable<typeof item> => item !== null);
+  const selectedSessionIds = [...new Set(selectedItems.map(item => item.session.record.id))];
+  const single = selectedItems.length === 1 ? selectedItems[0] : null;
+  const singleCell = single?.session.payload.rows.find(row => row.number === single.row)?.[props.field];
+  const voidSet = (sessionId: string) => new Set((props.voidsBySession[sessionId] ?? [])
+    .filter(item => item.voided !== false).map(item => cellKey(item.row, item.field)));
+  const selectedReadings = selectedItems.filter(item => {
+    const row = item.session.payload.rows.find(candidate => candidate.number === item.row);
+    return row?.[item.field].state === 'value';
+  });
+  const toVoid = selectedReadings.filter(item => !isVoided(voidSet(item.session.record.id), item.row, item.field));
+  const toRestore = selectedReadings.filter(item => isVoided(voidSet(item.session.record.id), item.row, item.field));
+
+  function coordinateAt(clientX: number, clientY: number): Coordinate | null {
+    const target = document.elementFromPoint(clientX, clientY)?.closest<HTMLElement>('[data-table-row][data-table-column]');
+    if (!target) return null;
+    const row = Number(target.dataset.tableRow);
+    const column = Number(target.dataset.tableColumn);
+    return Number.isInteger(row) && Number.isInteger(column) ? { row, column } : null;
+  }
+
+  function selectRectangle(start: Coordinate, end: Coordinate) {
+    const next = new Set<string>();
+    for (let row = Math.min(start.row, end.row); row <= Math.max(start.row, end.row); row++) {
+      for (let column = Math.min(start.column, end.column); column <= Math.max(start.column, end.column); column++) {
+        const session = sessions[column];
+        if (session) next.add(cellId(session.record.id, row, props.field));
+      }
+    }
+    setSelected(next);
+    setPopup(null);
+  }
+
+  function showCellPopup(key: string) {
+    const element = cellElements.current.get(key);
+    if (!element) { setPopup({ key, left: window.innerWidth / 2, top: window.innerHeight / 2 }); return; }
+    const rect = element.getBoundingClientRect();
+    const left = Math.max(190, Math.min(window.innerWidth - 190, rect.left + rect.width / 2));
+    const top = Math.max(130, Math.min(window.innerHeight - 130, rect.top + rect.height / 2));
+    setPopup({ key, left, top });
+  }
+
+  function onPointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    const target = (event.target as HTMLElement).closest<HTMLElement>('[data-table-row][data-table-column]');
+    if (!target) return;
+    const row = Number(target.dataset.tableRow);
+    const column = Number(target.dataset.tableColumn);
+    if (!Number.isInteger(row) || !Number.isInteger(column)) return;
+    gesture.current = {
+      pointerId: event.pointerId,
+      start: { row, column },
+      x: event.clientX,
+      y: event.clientY,
+      dragging: false,
+      additive: event.ctrlKey || event.metaKey,
+    };
+    if (event.pointerType === 'mouse') {
+      event.currentTarget.setPointerCapture(event.pointerId);
+      event.preventDefault();
+    }
+  }
+
+  function onPointerMove(event: React.PointerEvent<HTMLDivElement>) {
+    const current = gesture.current;
+    if (!current || current.pointerId !== event.pointerId || event.pointerType !== 'mouse') return;
+    const distance = Math.hypot(event.clientX - current.x, event.clientY - current.y);
+    if (!current.dragging && distance < 6) return;
+    current.dragging = true;
+    const end = coordinateAt(event.clientX, event.clientY);
+    if (end) selectRectangle(current.start, end);
+  }
+
+  function onPointerUp(event: React.PointerEvent<HTMLDivElement>) {
+    const current = gesture.current;
+    if (!current || current.pointerId !== event.pointerId) return;
+    const end = coordinateAt(event.clientX, event.clientY);
+    if (!current.dragging) {
+      const target = event.target as HTMLElement;
+      const cell = target.closest<HTMLElement>('[data-table-row][data-table-column]');
+      if (cell) {
+        const row = Number(cell.dataset.tableRow);
+        const column = Number(cell.dataset.tableColumn);
+        const session = sessions[column];
+        if (session) {
+          const key = cellId(session.record.id, row, props.field);
+          setSelected(previous => {
+            const next = current.additive ? new Set(previous) : new Set<string>();
+            if (current.additive && next.has(key)) next.delete(key);
+            else next.add(key);
+            if (next.size === 1 && next.has(key)) showCellPopup(key);
+            else setPopup(null);
+            return next;
+          });
+        }
+      }
+    } else if (end) {
+      selectRectangle(current.start, end);
+    }
+    gesture.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId);
+  }
+
+  function onPointerCancel(event: React.PointerEvent<HTMLDivElement>) {
+    if (gesture.current?.pointerId === event.pointerId) gesture.current = null;
+  }
+
+  async function runVoid(items: typeof toVoid, voided: boolean) {
+    for (const item of items) await props.onVoid(item.session.record.id, item.row, item.field, voided);
+  }
+
+  const singleRow = single?.session.payload.rows.find(row => row.number === single.row);
+  const singleVoided = single ? isVoided(voidSet(single.session.record.id), single.row, single.field) : false;
+  const singleAuditKey = single ? `${single.session.record.id}:${cellKey(single.row, single.field)}` : '';
+  const audit = single ? props.auditByCell[singleAuditKey] : undefined;
+  const latestChange = singleRow?.[props.field].history.at(-1);
+  const popupSession = popup ? selectedItems.find(item => item.key === popup.key)?.session : undefined;
+  const popupItem = popup ? selectedItems.find(item => item.key === popup.key) : undefined;
+  const popupRow = popupItem?.session.payload.rows.find(row => row.number === popupItem.row);
+  const popupCell = popupRow?.[props.field];
+  const popupVoided = popupItem ? isVoided(voidSet(popupItem.session.record.id), popupItem.row, popupItem.field) : false;
+  const popupAuditKey = popupItem ? `${popupItem.session.record.id}:${cellKey(popupItem.row, popupItem.field)}` : '';
+  const popupAudit = popupItem ? props.auditByCell[popupAuditKey] : undefined;
+  const finalizedSingle = single?.session.record.recordingStatus === 'finalized';
+
+  return (
+    <section className="manager-readings-grid" aria-label="Readings table">
+      <div className="manager-grid-controls">
+        <label>
+          Measurement
+          <select value={props.field} onChange={event => { setSelected(new Set()); setPopup(null); props.onFieldChange(event.target.value as ReadingField); }}>
+            <option value="temp">Unit temperature</option>
+            <option value="product">Product temperature</option>
+          </select>
+        </label>
+        <span className="manager-grid-hint">Click to select · Ctrl/Cmd-click to add · Drag to select a rectangle</span>
+      </div>
+      <div className="manager-grid-toolbar" role="toolbar" aria-label="Selected cell actions">
+        <span aria-live="polite">{selectedItems.length ? `${selectedItems.length} selected` : 'No cells selected'}</span>
+        <button type="button" disabled={!toVoid.length || !!props.busyCell || !!props.reverting} onClick={() => void runVoid(toVoid, true)}>Void selected</button>
+        <button type="button" disabled={!toRestore.length || !!props.busyCell || !!props.reverting} onClick={() => void runVoid(toRestore, false)}>Unvoid selected</button>
+        <button type="button" disabled={!single || !finalizedSingle || singleCell?.state !== 'value' || !!props.reverting} onClick={() => single && void props.onRevert(single.session.record.id, { kind: 'cell', row: single.row, field: single.field })}>Revert cell</button>
+        <button type="button" disabled={selectedSessionIds.length !== 1 || !selectedItems.every(item => item.session.record.recordingStatus === 'finalized') || !!props.reverting} onClick={() => selectedSessionIds.length === 1 && void props.onUndo(selectedSessionIds[0])}>Undo last revert</button>
+        <button type="button" disabled={!selected.size} onClick={() => { setSelected(new Set()); setPopup(null); }}>Clear</button>
+      </div>
+      <div
+        className="manager-grid-scroll"
+        ref={scrollRef}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={onPointerCancel}
+      >
+        <table className="manager-grid-table">
+          <thead>
+            <tr>
+              <th scope="col" className="manager-grid-corner">Row</th>
+              {sessions.map(({ record }) => (
+                <th scope="col" key={record.id} title={`${record.hourSlot} · recorder ${record.accountId} · device ${record.deviceId}`}>
+                  <span>{new Date(record.hourSlot).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}</span>
+                  <small>{record.accountId}</small>
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {Array.from({ length: 50 }, (_, index) => index + 1).map(rowNumber => (
+              <tr key={rowNumber}>
+                <th scope="row">{rowNumber}</th>
+                {sessions.map(({ record, payload }, column) => {
+                  const row = payload.rows.find(item => item.number === rowNumber);
+                  const cell = row?.[props.field];
+                  const voided = isVoided(voidSet(record.id), rowNumber, props.field);
+                  const key = cellId(record.id, rowNumber, props.field);
+                  const isSelected = selected.has(key);
+                  const value = cell?.state === 'value' ? `${cell.value?.toFixed(1)}°` : cell?.state === 'empty' ? 'Empty' : '';
+                  return (
+                    <td key={record.id}>
+                      <button
+                        ref={element => { if (element) cellElements.current.set(key, element); else cellElements.current.delete(key); }}
+                        type="button"
+                        className={['manager-grid-cell', voided ? 'is-voided' : '', isSelected ? 'is-selected' : ''].filter(Boolean).join(' ')}
+                        data-table-row={rowNumber}
+                        data-table-column={column}
+                        aria-label={`Row ${rowNumber}, ${new Date(record.hourSlot).toLocaleString()}, ${props.field}, ${value || 'not recorded'}${voided ? ', voided' : ''}`}
+                        aria-pressed={isSelected}
+                        title={voided ? 'Voided · excluded from calculations' : cell?.state === 'empty' ? 'Explicitly marked empty' : undefined}
+                      >
+                        {value}
+                      </button>
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {popup && popupItem && popupSession && popupCell && (
+        <div className="manager-grid-popup" role="dialog" aria-label="Reading details" style={{ left: popup.left, top: popup.top }}>
+          <div className="manager-grid-popup-header">
+            <strong>Row {popupItem.row} · {new Date(popupSession.record.hourSlot).toLocaleString()}</strong>
+            <button type="button" onClick={() => setPopup(null)} aria-label="Close details">×</button>
+          </div>
+          <div className="manager-grid-popup-value">{popupCell.state === 'value' ? `${popupCell.value?.toFixed(1)} °C` : popupCell.state === 'empty' ? 'Empty' : 'Not recorded'}</div>
+          <dl>
+            <div><dt>Measurement</dt><dd>{props.field === 'temp' ? 'Unit temperature' : 'Product temperature'}</dd></div>
+            <div><dt>Recorded at</dt><dd>{popupCell.history.at(-1)?.recordedAt ? new Date(popupCell.history.at(-1)!.recordedAt).toLocaleString() : 'No reading recorded'}</dd></div>
+            <div><dt>Recorder</dt><dd>{popupSession.record.accountId}</dd></div>
+            <div><dt>Device</dt><dd>{popupSession.record.deviceId}</dd></div>
+            <div><dt>Status</dt><dd>{popupVoided ? 'Voided · excluded from calculations' : popupCell.state === 'value' ? 'Active · counted' : popupCell.state === 'empty' ? 'Explicitly empty' : 'Not recorded'}</dd></div>
+          </dl>
+          <div className="manager-grid-audit">
+            <div className="manager-grid-audit-heading">
+              <strong>Void audit history</strong>
+              <button type="button" disabled={props.busyCell === popupAuditKey} onClick={() => void props.onAudit(popupItem.session.record.id, popupItem.row, popupItem.field)}>Load history</button>
+            </div>
+            {popupAudit ? popupAudit.length ? popupAudit.map(entry => (
+              <p key={entry.id}>{entry.changedAt ? new Date(entry.changedAt).toLocaleString() : 'Unknown time'} · {entry.managerEmail ?? entry.managerUid} · {entry.previousVoided ? 'Void' : 'Active'} → {entry.newVoided ? 'Void' : 'Active'}</p>
+            )) : <p>No void changes recorded.</p> : <p>Load the audit history to inspect previous changes.</p>}
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
