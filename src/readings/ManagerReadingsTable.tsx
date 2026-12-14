@@ -61,8 +61,6 @@ export function ManagerReadingsTable(props: Props) {
       ? { key, session: found.session, row: Number(rowText), field: field as ReadingField }
       : null;
   }).filter((item): item is NonNullable<typeof item> => item !== null);
-  const single = selectedItems.length === 1 ? selectedItems[0] : null;
-  const singleCell = single?.session.payload.rows.find(row => row.number === single.row)?.[props.field];
   const voidSet = (sessionId: string) => {
     const recordVoids = sessions.find(session => session.record.id === sessionId)?.record;
     return new Set((props.voidsBySession[sessionId] ?? recordVoids?.voids ?? [])
