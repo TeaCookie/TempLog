@@ -68,12 +68,11 @@ export function ManagerReadingsTable(props: Props) {
   const singleCell = single?.session.payload.rows.find(row => row.number === single.row)?.[props.field];
   const voidSet = (sessionId: string) => new Set((props.voidsBySession[sessionId] ?? [])
     .filter(item => item.voided !== false).map(item => cellKey(item.row, item.field)));
-  const selectedReadings = selectedItems.filter(item => {
-    const row = item.session.payload.rows.find(candidate => candidate.number === item.row);
-    return item.session.record.recordingStatus === 'finalized' && row?.[item.field].state === 'value';
-  });
-  const toVoid = selectedReadings.filter(item => !isVoided(voidSet(item.session.record.id), item.row, item.field));
-  const toRestore = selectedReadings.filter(item => isVoided(voidSet(item.session.record.id), item.row, item.field));
+  const selectedFinalizedCells = selectedItems.filter(item =>
+    item.session.record.recordingStatus === 'finalized',
+  );
+  const toVoid = selectedFinalizedCells.filter(item => !isVoided(voidSet(item.session.record.id), item.row, item.field));
+  const toRestore = selectedFinalizedCells.filter(item => isVoided(voidSet(item.session.record.id), item.row, item.field));
 
   function coordinateAt(clientX: number, clientY: number): CellCoordinate | null {
     const target = document.elementFromPoint(clientX, clientY)?.closest<HTMLElement>('[data-table-row][data-table-column]');
