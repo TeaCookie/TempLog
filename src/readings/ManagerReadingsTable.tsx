@@ -21,6 +21,7 @@ export type ManagerTableSession = {
     recordingStatus: 'draft' | 'finalized';
     syncStatus: 'pending' | 'complete';
     snapshotVersion: number;
+    voids?: VoidAnnotation[];
   };
   payload: SessionPayload;
 };
