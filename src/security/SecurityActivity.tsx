@@ -127,7 +127,7 @@ export function SecurityActivity() {
   );
 
   return (
-    <section aria-label="Device registrations and security activity" id="security-activity">
+    <section className="panel security-activity" aria-label="Device registrations and security activity" id="security-activity">
       <h3>Devices and security activity</h3>
       {status && <p role="status">{status}</p>}
       {loading ? <p>Loading device registrations…</p> : (

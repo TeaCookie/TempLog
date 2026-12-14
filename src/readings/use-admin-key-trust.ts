@@ -4,6 +4,7 @@ import {
   ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY,
   MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY,
   extractFingerprints,
+  fingerprintSetMatches,
   normalizeFingerprint,
   parsePinnedManagerKeys,
   pinnedManagerKeysMatch,
@@ -84,13 +85,13 @@ export function useAdminKeyTrust(requireKeyVerification: boolean) {
             setKeyTrustMessage('This device has already verified the full manager fingerprint set.');
           } else {
             setKeyTrustStatus('changed');
-            setKeyTrustMessage('The downloaded manager fingerprint set differs from the set previously trusted on this device. Stop and confirm the new fingerprints with the managers before continuing.');
+            setKeyTrustMessage('The manager fingerprint set offered by the server has changed since this device trusted it. Get the new set from your managers through a separate trusted channel and enter it below. If nobody told you about a change, stop and contact your manager before continuing.');
           }
         } else {
           setKeyTrustStatus('unverified');
           setKeyTrustMessage(legacyPinned
-            ? 'This device verified a single manager key previously. Verify the full current fingerprint set before trusting this device.'
-            : 'Compare every fingerprint with the values shown on the manager dashboard before trusting this device.');
+            ? 'This device verified a single manager key previously. Get the full current fingerprint set from your managers through a separate trusted channel, then enter every value below.'
+            : 'Get the full manager fingerprint set from your managers through a separate trusted channel, then enter every value below.');
         }
       } catch (error) {
         if (!active) return;
@@ -107,10 +108,8 @@ export function useAdminKeyTrust(requireKeyVerification: boolean) {
     const current: PinnedManagerKey[] = managers.map(manager => ({
       managerIdentityId: manager.managerIdentityId, keyId: manager.keyId,
     }));
-    const enteredSetMatches = entered.length === current.length &&
-      current.every(manager => entered.includes(manager.keyId));
-    if (!enteredSetMatches) {
-      setKeyTrustMessage('The entered fingerprints do not match the full manager set. Enter every fingerprint shown on the manager dashboard and try again.');
+    if (!fingerprintSetMatches(entered, current.map(manager => manager.keyId))) {
+      setKeyTrustMessage('The entered fingerprints do not match the full manager set offered by the server. Check the values your manager gave you and try again. Do not copy fingerprints from this device: that would prove nothing.');
       return;
     }
     try {

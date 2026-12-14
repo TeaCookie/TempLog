@@ -160,6 +160,19 @@ export function pinnedManagerKeysMatch(pinned: PinnedManagerKey[], current: Pinn
   return pinned.length > 0 && normalize(pinned) === normalize(current);
 }
 
+/**
+ * True only when the fingerprints a recorder entered (obtained from their
+ * manager out-of-band) match the full set computed from the downloaded
+ * manager public keys: same values, order-insensitive, no extras, none
+ * missing. The empty set never matches.
+ */
+export function fingerprintSetMatches(entered: string[], current: string[]): boolean {
+  const enteredSet = new Set(entered.map(normalizeFingerprint));
+  const currentSet = new Set(current.map(normalizeFingerprint));
+  if (currentSet.size === 0 || enteredSet.size !== currentSet.size) return false;
+  return [...currentSet].every(keyId => enteredSet.has(keyId));
+}
+
 /** Extract every 64-hex fingerprint from free text entered by a recorder. */
 export function extractFingerprints(value: string): string[] {
   return (value.match(/[A-Fa-f0-9]{64}|(?:[A-Fa-f0-9]{4}[ :]?){16}/g) ?? [])

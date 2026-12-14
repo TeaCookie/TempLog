@@ -13,7 +13,9 @@ test('manager dashboard reaches Postgres through the API using the controllable 
   await page.getByRole('button', { name: 'Sign in' }).click();
 
   await expect(page.getByRole('heading', { name: 'TempLog' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'No readings yet' })).toBeVisible();
+  // Manager tools stay behind the admin-key unlock; the locked vault is the
+  // landing view until the key is unlocked on this device.
+  await expect(page.getByRole('heading', { name: 'Admin encryption key' })).toBeVisible();
   await expect(page.getByText('API and Postgres database connected')).toBeVisible();
   await expect(page.getByTestId('api-time')).toHaveAttribute('datetime', expectedTime);
 });

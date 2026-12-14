@@ -34,6 +34,12 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     expect(vault.rows[0].encrypted_private_key).not.toContain('BEGIN PRIVATE KEY');
     await page.getByRole('button', { name: "I've stored my recovery key" }).click();
     await expect(page.getByRole('button', { name: 'Lock admin key' })).toBeVisible();
+    // The fingerprint a recorder must enter comes from the manager's own
+    // Key & security page (shared out-of-band), never from the recorder
+    // device itself. Capture it here like a manager handing it over.
+    await page.getByRole('link', { name: 'Key & security' }).click();
+    const managerFingerprint = (await page.getByLabel('Admin public key fingerprint').textContent())?.trim() ?? '';
+    expect(managerFingerprint).toMatch(/^[A-F0-9 ]+$/);
     await page.getByRole('button', { name: 'Sign out' }).click();
 
     await page.getByLabel('Email').fill('recorder@example.test');
@@ -49,12 +55,13 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     expect(publicKeyPayload.managers[0].publicKeyPem).toContain('BEGIN PUBLIC KEY');
     expect(publicKeyPayload.managers[0].keyId).toMatch(/^[A-F0-9]{64}$/);
     expect(JSON.stringify(publicKeyPayload)).not.toContain('PRIVATE KEY');
-    const fingerprint = await page.getByLabel(/Downloaded manager public key fingerprint/).textContent();
-    expect(fingerprint).toBeTruthy();
-    await page.getByLabel('Fingerprints shown on manager dashboard (all managers)').fill('0'.repeat(64));
+    // The prompt deliberately shows no fingerprint to copy: the recorder
+    // enters the values captured from the manager's dashboard above.
+    await expect(page.getByLabel(/Downloaded manager public key fingerprint/)).toHaveCount(0);
+    await page.getByLabel('Manager fingerprints from your manager (all managers)').fill('0'.repeat(64));
     await page.getByRole('button', { name: 'Verify fingerprint set' }).click();
-    await expect(page.getByText('The entered fingerprints do not match the full manager set. Enter every fingerprint shown on the manager dashboard and try again.')).toBeVisible();
-    await page.getByLabel('Fingerprints shown on manager dashboard (all managers)').fill(fingerprint!);
+    await expect(page.getByText('The entered fingerprints do not match the full manager set offered by the server. Check the values your manager gave you and try again. Do not copy fingerprints from this device: that would prove nothing.')).toBeVisible();
+    await page.getByLabel('Manager fingerprints from your manager (all managers)').fill(managerFingerprint);
     await page.getByRole('button', { name: 'Verify fingerprint set' }).click();
     await expect(page.getByText('The full manager fingerprint set verified and saved on this device.')).toBeVisible();
 

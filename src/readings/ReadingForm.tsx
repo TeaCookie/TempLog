@@ -69,7 +69,6 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
       <h2 id="reading-title">{recorderTitle({ finishRequested, resumedAtLoad, state: localState })}</h2>
       {loaded && localStore && !finishRequested && requireKeyVerification && (
         <KeyVerificationPanel
-          managers={keyTrust.managers}
           keyTrustStatus={keyTrust.keyTrustStatus}
           keyTrustMessage={keyTrust.keyTrustMessage}
           fingerprintEntry={keyTrust.fingerprintEntry}

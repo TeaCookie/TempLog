@@ -1,8 +1,5 @@
 import React from 'react';
 import { getApiToken } from '../auth';
-import { AdminReadings } from './AdminReadings';
-import { AdminLayouts } from './AdminLayouts';
-import { UnitTypesAdmin } from './UnitTypesAdmin';
 import type { UnitTypesConfig } from './unit-types';
 import {
   createPassphraseEnvelope,
@@ -45,7 +42,7 @@ function AdminPublicKeyFingerprint({ publicKeyPem }: { publicKeyPem: string }) {
   }, [publicKeyPem]);
   return (
     <div className="key-fingerprint">
-      <p>Share this SHA-256 fingerprint with recorder users. Each recorder device must compare the full set of manager fingerprints with the values on their device before recording.</p>
+      <p>Share this SHA-256 fingerprint with each recorder through a separate trusted channel &mdash; in person or on a printed sheet, never only through TempLog itself. Each recorder types the full manager fingerprint set on their device before first recording; that proves the server is offering your real public key, not an attacker&rsquo;s. If a recorder&rsquo;s device reports that the set has changed, give them the new values the same way before they continue.</p>
       <code aria-label="Admin public key fingerprint">{fingerprint || 'Calculating fingerprint…'}</code>
     </div>
   );
@@ -85,7 +82,23 @@ async function requireSuccess(response: Response, fallback: string): Promise<voi
   if (!response.ok) throw new Error(result.error ?? fallback);
 }
 
-export function AdminKeySetup() {
+/**
+ * Everything the unlocked manager shell needs from the key vault: the
+ * decrypted private key for the session/unit-type tools, the shared
+ * unit-type config (edited on its own page, read by the sessions page for
+ * limit highlighting), the lock action, and the key-management markup
+ * rendered on the Key & security page.
+ */
+export type AdminKeyContext = {
+  privateKeyPem: string;
+  managerIdentityId?: string;
+  unitTypesConfig: UnitTypesConfig | null;
+  onUnitTypesConfigChange: (config: UnitTypesConfig | null) => void;
+  onLock: () => void;
+  keyPage: React.ReactNode;
+};
+
+export function AdminKeySetup({ children }: { children?: (context: AdminKeyContext) => React.ReactNode }) {
   const [storedKey, setStoredKey] = React.useState<StoredAdminKey | null>(null);
   // Decrypted unit types + limits (#29), shared by the editor and the
   // session view's highlighting. Door resolution by row comes from the
@@ -520,12 +533,11 @@ export function AdminKeySetup() {
   }
 
   if (privateKeyPem) {
-    return (
-      <section className="admin-key" aria-label="Admin key vault">
+    const keyPage = (
+      <>
         <p role="status">{status}</p>
         {storedKey && <AdminPublicKeyFingerprint publicKeyPem={storedKey.publicKeyPem} />}
-        <button type="button" onClick={lockKey}>Lock admin key</button>
-        <p>For safety this unlock locks automatically after 15 minutes without activity, or 8 hours after unlocking, whichever comes first. Switching tabs does not lock it. Locking does not sign you out.</p>
+        <p>For safety this unlock locks automatically after 15 minutes without activity, or 8 hours after unlocking, whichever comes first. Switching tabs does not lock it. Locking does not sign you out. Use &ldquo;Lock admin key&rdquo; in the manager navigation to lock it now on any page.</p>
         <p>{storedKey?.recoveryEncryptedPrivateKey
           ? 'A printed recovery key is configured. You can replace it if you need a fresh copy.'
           : 'No printed recovery key is configured yet. Create one before relying on this device as your only way to access historical readings.'}</p>
@@ -553,7 +565,6 @@ export function AdminKeySetup() {
             <p>Checking biometric unlock support on this device…</p>
           )}
         </div>
-        <AdminLayouts privateKeyPem={privateKeyPem} managerIdentityId={storedKey?.managerIdentityId} />
         <div className="background-checks">
           {backgroundEnrolled ? (
             <>
@@ -573,17 +584,20 @@ export function AdminKeySetup() {
             <p>Checking background decryption on this device…</p>
           )}
         </div>
-        <UnitTypesAdmin
-          privateKeyPem={privateKeyPem}
-          managerIdentityId={storedKey?.managerIdentityId}
-          onConfigChange={setUnitTypesConfig}
-        />
-        <AdminReadings
-          privateKeyPem={privateKeyPem}
-          managerIdentityId={storedKey?.managerIdentityId}
-          unitTypesConfig={unitTypesConfig}
-        />
-      </section>
+      </>
+    );
+    const managerContext: AdminKeyContext = {
+      privateKeyPem,
+      managerIdentityId: storedKey?.managerIdentityId,
+      unitTypesConfig,
+      onUnitTypesConfigChange: setUnitTypesConfig,
+      onLock: lockKey,
+      keyPage,
+    };
+    return children ? (
+      <>{children(managerContext)}</>
+    ) : (
+      <section className="admin-key" aria-label="Admin key vault">{keyPage}</section>
     );
   }
 

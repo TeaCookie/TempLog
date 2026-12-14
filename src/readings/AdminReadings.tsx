@@ -31,7 +31,6 @@ import {
   downloadExport,
   exportFilename,
 } from './data-export';
-import { HistoryGraph } from './HistoryGraph';
 import { isSessionPayload } from './history-graph';
 import { fetchDecryptedLayouts } from './layout-store';
 import {
@@ -406,10 +405,11 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
     <section className="admin-readings" aria-labelledby="admin-readings-title">
       <h2 id="admin-readings-title">Admin sessions</h2>
       <p>Complete hourly sessions are fetched as encrypted blobs and decrypted in this browser using your unlocked admin key. The server cannot inspect values or reading history. Void annotations (row and field only, no values) are the one exception: they are stored unencrypted server-side so every manager shares the same void state after finalization. Exports are generated here, on this device, from the decrypted sessions in memory.</p>
-      <button type="button" disabled={loading} onClick={() => void loadSessions()}>{loading ? 'Loading...' : 'Load sessions'}</button>
-      <button type="button" disabled={loading || sessions.length === 0} title={sessions.length === 0 ? 'Load and decrypt sessions first' : 'Download the decrypted sessions loaded on this device'} onClick={() => exportDecrypted('csv')}>Export CSV</button>
-      <button type="button" disabled={loading || sessions.length === 0} title={sessions.length === 0 ? 'Load and decrypt sessions first' : 'Download the decrypted sessions loaded on this device'} onClick={() => exportDecrypted('json')}>Export JSON</button>
-      <HistoryGraph privateKeyPem={privateKeyPem} managerIdentityId={managerIdentityId} />
+      <div className="toolbar-row">
+        <button type="button" disabled={loading} onClick={() => void loadSessions()}>{loading ? 'Loading...' : 'Load sessions'}</button>
+        <button type="button" disabled={loading || sessions.length === 0} title={sessions.length === 0 ? 'Load and decrypt sessions first' : 'Download the decrypted sessions loaded on this device'} onClick={() => exportDecrypted('csv')}>Export CSV</button>
+        <button type="button" disabled={loading || sessions.length === 0} title={sessions.length === 0 ? 'Load and decrypt sessions first' : 'Download the decrypted sessions loaded on this device'} onClick={() => exportDecrypted('json')}>Export JSON</button>
+      </div>
       {managerIdentityId && (
         <button type="button" disabled={rewrapping} onClick={() => void rewrapForAllManagers()}>
           {rewrapping ? 'Rewrapping…' : 'Rewrap retained sessions for all current managers (owner)'}
@@ -537,7 +537,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
           ? countOutOfRangeReadings(payload, unitTypesConfig, effectiveResolveDoorId, voids)
           : null;
         return (
-          <section key={record.id} aria-label={'Session ' + record.hourSlot}>
+          <section key={record.id} className="session-card" aria-label={'Session ' + record.hourSlot}>
             <h3>{new Date(record.hourSlot).toLocaleString()} · {record.recordingStatus} · sync {record.syncStatus}</h3>
             <p>{payload.rows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded').length} rows with entries</p>
             {layouts.length > 0 && housingGroups.length > 0 && (
