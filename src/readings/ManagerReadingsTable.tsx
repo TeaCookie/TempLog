@@ -64,7 +64,7 @@ export function ManagerReadingsTable(props: Props) {
       byHour.set(hour, [...(byHour.get(hour) ?? []), session]);
     }
     const hours = [...new Set([...Array.from({ length: 9 }, (_, index) => index + 9), ...byHour.keys()])].sort((a, b) => a - b);
-    return hours.flatMap(hour => {
+    return hours.flatMap<ManagerTableColumn>(hour => {
       const uploads = byHour.get(hour) ?? [];
       return uploads.length
         ? uploads.map(session => ({ key: session.record.id, hour, session }))
