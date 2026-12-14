@@ -31,6 +31,7 @@ type Props = {
   auditByCell: Record<string, VoidAuditEntry[]>;
   busyCell: string;
   reverting: string;
+  canRevert: boolean;
   unitTypesConfig?: UnitTypesConfig | null;
   resolveDoorId?: DoorIdResolver;
   onVoid: (sessionId: string, row: number, field: ReadingField, voided: boolean) => Promise<void>;
@@ -67,7 +68,7 @@ export function ManagerReadingsTable(props: Props) {
     .filter(item => item.voided !== false).map(item => cellKey(item.row, item.field)));
   const selectedReadings = selectedItems.filter(item => {
     const row = item.session.payload.rows.find(candidate => candidate.number === item.row);
-    return row?.[item.field].state === 'value';
+    return item.session.record.recordingStatus === 'finalized' && row?.[item.field].state === 'value';
   });
   const toVoid = selectedReadings.filter(item => !isVoided(voidSet(item.session.record.id), item.row, item.field));
   const toRestore = selectedReadings.filter(item => isVoided(voidSet(item.session.record.id), item.row, item.field));
@@ -158,9 +159,6 @@ export function ManagerReadingsTable(props: Props) {
     for (const item of items) await props.onVoid(item.session.record.id, item.row, item.field, voided);
   }
 
-  const singleVoided = single ? isVoided(voidSet(single.session.record.id), single.row, single.field) : false;
-  const singleAuditKey = single ? `${single.session.record.id}:${cellKey(single.row, single.field)}` : '';
-  const audit = single ? props.auditByCell[singleAuditKey] : undefined;
   const popupSession = popup ? selectedItems.find(item => item.key === popup.key)?.session : undefined;
   const popupItem = popup ? selectedItems.find(item => item.key === popup.key) : undefined;
   const popupRow = popupItem?.session.payload.rows.find(row => row.number === popupItem.row);
@@ -186,13 +184,15 @@ export function ManagerReadingsTable(props: Props) {
         <span aria-live="polite">{selectedItems.length ? `${selectedItems.length} selected` : 'No cells selected'}</span>
         <button type="button" disabled={!toVoid.length || !!props.busyCell || !!props.reverting} onClick={() => void runVoid(toVoid, true)}>Void selected</button>
         <button type="button" disabled={!toRestore.length || !!props.busyCell || !!props.reverting} onClick={() => void runVoid(toRestore, false)}>Unvoid selected</button>
-        <button type="button" disabled={!single || !finalizedSingle || singleCell?.state !== 'value' || !!props.reverting} onClick={() => single && void props.onRevert(single.session.record.id, { kind: 'cell', row: single.row, field: single.field })}>Revert cell</button>
-        <button type="button" disabled={selectedSessionIds.length !== 1 || !selectedItems.every(item => item.session.record.recordingStatus === 'finalized') || !!props.reverting} onClick={() => selectedSessionIds.length === 1 && void props.onUndo(selectedSessionIds[0])}>Undo last revert</button>
+        <button type="button" disabled={!props.canRevert || !single || !finalizedSingle || singleCell?.state === 'not-recorded' || !!props.reverting} onClick={() => single && void props.onRevert(single.session.record.id, { kind: 'cell', row: single.row, field: single.field })}>Revert cell</button>
+        <button type="button" disabled={!props.canRevert || selectedSessionIds.length !== 1 || !selectedItems.every(item => item.session.record.recordingStatus === 'finalized') || !!props.reverting} onClick={() => selectedSessionIds.length === 1 && void props.onUndo(selectedSessionIds[0])}>Undo last revert</button>
         <button type="button" disabled={!selected.size} onClick={() => { setSelected(new Set()); setPopup(null); }}>Clear</button>
       </div>
       <div
         className="manager-grid-scroll"
         ref={scrollRef}
+        tabIndex={0}
+        onKeyDown={event => { if (event.key === 'Escape') { gesture.current = null; setSelected(new Set()); setPopup(null); } }}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
