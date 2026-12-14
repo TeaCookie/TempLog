@@ -1004,3 +1004,265 @@ button[type="submit"]:hover:not(:disabled) {
 .page-narrow > .push-proof {
   margin-top: 0;
 }
+
+
+/* Manager exact readings: dense two-axis grid with sticky row/time headers. */
+.manager-readings-grid {
+  display: grid;
+  gap: 0.7rem;
+  min-width: 0;
+}
+
+.manager-grid-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.manager-grid-controls label {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+}
+
+.manager-grid-controls select {
+  min-height: 2.35rem;
+}
+
+.manager-grid-hint {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.manager-grid-toolbar {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 0.45rem;
+  background: #fff;
+}
+
+.manager-grid-toolbar > span {
+  margin-right: auto;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.manager-grid-toolbar button {
+  min-height: 2.25rem;
+  padding: 0.3rem 0.6rem;
+  font-size: 0.85rem;
+}
+
+.manager-grid-scroll {
+  max-height: min(68vh, 46rem);
+  overflow: auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 0.45rem;
+  background: #fff;
+  user-select: none;
+}
+
+.manager-grid-table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  table-layout: fixed;
+  font-variant-numeric: tabular-nums;
+}
+
+.manager-grid-table th,
+.manager-grid-table td {
+  min-width: 6.4rem;
+  height: 2.65rem;
+  padding: 0;
+  border-right: 1px solid #e3eaf0;
+  border-bottom: 1px solid #e3eaf0;
+  text-align: center;
+  background: #fff;
+}
+
+.manager-grid-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  min-width: 7.5rem;
+  padding: 0.4rem;
+  background: #e9f0f3;
+  color: var(--ink);
+  font-size: 0.78rem;
+}
+
+.manager-grid-table thead th span,
+.manager-grid-table thead th small {
+  display: block;
+}
+
+.manager-grid-table thead th small {
+  overflow: hidden;
+  max-width: 7rem;
+  margin: 0.15rem auto 0;
+  color: var(--muted);
+  font-size: 0.65rem;
+  font-weight: 400;
+  text-overflow: ellipsis;
+}
+
+.manager-grid-table .manager-grid-corner {
+  position: sticky;
+  left: 0;
+  z-index: 5;
+  min-width: 3.4rem;
+  background: #e9f0f3;
+}
+
+.manager-grid-table tbody th {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  min-width: 3.4rem;
+  background: #f4f7f9;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.manager-grid-table .manager-grid-cell {
+  display: block;
+  width: 100%;
+  min-height: 2.6rem;
+  padding: 0.25rem 0.35rem;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  font-size: 0.86rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  touch-action: pan-x pan-y;
+  cursor: cell;
+}
+
+.manager-grid-table .manager-grid-cell:hover:not(:disabled) {
+  background: #f0f5f7;
+}
+
+.manager-grid-table .manager-grid-cell.is-voided {
+  opacity: 0.4;
+  background: #f5f6f7;
+}
+
+.manager-grid-table .manager-grid-cell.is-selected {
+  position: relative;
+  z-index: 1;
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  background: var(--accent-soft);
+  opacity: 1;
+}
+
+.manager-grid-table .manager-grid-cell.is-out-of-range {
+  color: var(--danger);
+  font-weight: 700;
+  background: var(--danger-soft);
+}
+
+.manager-grid-popup {
+  position: fixed;
+  z-index: 20;
+  width: min(25rem, calc(100vw - 2rem));
+  max-height: min(72vh, 34rem);
+  overflow: auto;
+  transform: translate(-50%, -50%);
+  padding: 1rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 0.55rem;
+  background: #fff;
+  box-shadow: 0 12px 36px #17203333;
+}
+
+.manager-grid-popup-header,
+.manager-grid-audit-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.manager-grid-popup-header button,
+.manager-grid-audit-heading button {
+  min-height: 2rem;
+  padding: 0.2rem 0.55rem;
+}
+
+.manager-grid-popup-value {
+  margin: 0.8rem 0;
+  font-size: 1.7rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.manager-grid-popup dl {
+  display: grid;
+  gap: 0.4rem;
+  margin: 0;
+}
+
+.manager-grid-popup dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.8rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.82rem;
+}
+
+.manager-grid-popup dt {
+  color: var(--muted);
+}
+
+.manager-grid-popup dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.manager-grid-audit {
+  display: grid;
+  gap: 0.4rem;
+  margin-top: 0.8rem;
+  padding-top: 0.7rem;
+  border-top: 1px solid var(--line);
+}
+
+.manager-grid-audit p {
+  font-size: 0.78rem;
+}
+
+
+.manager-grid-history {
+  display: grid;
+  gap: 0.25rem;
+  margin-top: 0.75rem;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--line);
+}
+
+.manager-grid-history p {
+  font-size: 0.78rem;
+}
+
+
+.manager-grid-summary {
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
