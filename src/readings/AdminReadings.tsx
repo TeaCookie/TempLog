@@ -511,6 +511,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
           auditByCell={auditByCell}
           busyCell={busyCell}
           reverting={reverting}
+          canRevert={!!managerIdentityId}
           unitTypesConfig={unitTypesConfig}
           resolveDoorId={effectiveResolveDoorId}
           onVoid={setCellVoid}
