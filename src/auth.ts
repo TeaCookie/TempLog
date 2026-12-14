@@ -65,17 +65,22 @@ async function currentFakeUser(): Promise<SignedInUser | null> {
 async function verifyFirebaseSignIn(): Promise<SignedInUser> {
   const token = await firebaseAuth().currentUser?.getIdToken();
   if (!token) throw new Error('The API could not verify your sign-in');
+  // Report the sign-in BEFORE /api/auth/me: for recorders the login-event
+  // records this sign-in's SMS auth_time as the single active device
+  // session stamp (revoking any prior device), while /api/auth/me enforces
+  // that stamp on every request. Checking me first rejects every fresh
+  // recorder sign-in whose auth_time differs from the stored stamp — a new
+  // day, a new incognito window, or after sign-out — with a misleading
+  // second-factor error. Awaited, but best-effort: /api/auth/me still has
+  // the final say on whether the sign-in is accepted.
+  await fetch('/api/auth/login-event', { method: 'POST', headers: { Authorization: `Bearer ${token}` } })
+    .catch(() => undefined);
   const response = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });
   if (!response.ok) {
     await signOut(firebaseAuth());
     throw new Error('A valid SMS second factor is required');
   }
-  const user = (await response.json() as { user: SignedInUser }).user;
-  // Report the verified login once for the server security log (best-effort;
-  // a logging failure must not break an otherwise valid sign-in).
-  void fetch('/api/auth/login-event', { method: 'POST', headers: { Authorization: `Bearer ${token}` } })
-    .catch(() => undefined);
-  return user;
+  return (await response.json() as { user: SignedInUser }).user;
 }
 
 export async function signIn(email: string, password: string, smsCode?: string): Promise<SignedInUser> {
