@@ -57,7 +57,7 @@ export function ManagerReadingsTable(props: Props) {
     a.record.hourSlot.localeCompare(b.record.hourSlot) || a.record.id.localeCompare(b.record.id),
   ), [props.sessions, props.day]);
 
-  const sessionById = React.useMemo(() => new Map(sessions.map((session, column) => [session.record.id, { session, column }])), [sessions]);
+  const sessionById = React.useMemo(() => new Map(sessions.map(session => [session.record.id, { session }])), [sessions]);
   const selectedItems = [...selected].map(key => {
     const [sessionId, rowText, field] = key.split(':');
     const found = sessionById.get(sessionId);
@@ -68,8 +68,11 @@ export function ManagerReadingsTable(props: Props) {
   const selectedSessionIds = [...new Set(selectedItems.map(item => item.session.record.id))];
   const single = selectedItems.length === 1 ? selectedItems[0] : null;
   const singleCell = single?.session.payload.rows.find(row => row.number === single.row)?.[props.field];
-  const voidSet = (sessionId: string) => new Set((props.voidsBySession[sessionId] ?? [])
-    .filter(item => item.voided !== false).map(item => cellKey(item.row, item.field)));
+  const voidSet = (sessionId: string) => {
+    const recordVoids = sessions.find(session => session.record.id === sessionId)?.record;
+    return new Set((props.voidsBySession[sessionId] ?? recordVoids?.voids ?? [])
+      .filter(item => item.voided !== false).map(item => cellKey(item.row, item.field)));
+  };
   const daySummary = sessions.reduce((summary, { record, payload }) => {
     const voids = voidSet(record.id);
     const fieldSummary = summarizeSession(payload, voids)[props.field];
@@ -183,6 +186,11 @@ export function ManagerReadingsTable(props: Props) {
   const popupAuditKey = popupItem ? `${popupItem.session.record.id}:${cellKey(popupItem.row, popupItem.field)}` : '';
   const popupAudit = popupItem ? props.auditByCell[popupAuditKey] : undefined;
   const finalizedSingle = single?.session.record.recordingStatus === 'finalized';
+
+  React.useEffect(() => {
+    setSelected(new Set());
+    setPopup(null);
+  }, [props.day, props.field, props.sessions]);
 
   React.useEffect(() => {
     if (popupItem) void props.onAudit(popupItem.session.record.id, popupItem.row, popupItem.field);
