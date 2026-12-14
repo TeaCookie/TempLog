@@ -296,6 +296,11 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await expect(tempCell).toBeVisible();
     await tempCell.click();
     const details = freshPage.getByRole('dialog', { name: 'Reading details' });
+    for (let hour = 9; hour <= 17; hour += 1) {
+      await expect(freshPage.locator(`.manager-grid-table thead th[data-hour="${hour}"]`).first()).toBeVisible();
+    }
+    await expect(freshPage.locator('.manager-grid-corner')).toHaveCSS('width', '36px');
+    await expect(details.getByRole('button', { name: 'Load history' })).toHaveCount(0);
     await expect(details.getByText('Reading history')).toBeVisible();
     await expect(details.locator('.manager-grid-history p')).toHaveCount(3);
 
