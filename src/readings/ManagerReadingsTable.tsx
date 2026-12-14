@@ -26,6 +26,8 @@ export type ManagerTableSession = {
 type Props = {
   sessions: ManagerTableSession[];
   field: ReadingField;
+  day: string;
+  onDayChange: (day: string) => void;
   onFieldChange: (field: ReadingField) => void;
   voidsBySession: Record<string, VoidAnnotation[]>;
   auditByCell: Record<string, VoidAuditEntry[]>;
@@ -49,9 +51,9 @@ export function ManagerReadingsTable(props: Props) {
   const gesture = React.useRef<{ pointerId: number; start: CellCoordinate; x: number; y: number; dragging: boolean; additive: boolean } | null>(null);
   const scrollRef = React.useRef<HTMLDivElement>(null);
 
-  const sessions = React.useMemo(() => [...props.sessions].sort((a, b) =>
+  const sessions = React.useMemo(() => props.sessions.filter(session => session.record.hourSlot.slice(0, 10) === props.day).sort((a, b) =>
     a.record.hourSlot.localeCompare(b.record.hourSlot) || a.record.id.localeCompare(b.record.id),
-  ), [props.sessions]);
+  ), [props.sessions, props.day]);
 
   const sessionById = React.useMemo(() => new Map(sessions.map((session, column) => [session.record.id, { session, column }])), [sessions]);
   const selectedItems = [...selected].map(key => {
@@ -172,6 +174,10 @@ export function ManagerReadingsTable(props: Props) {
     <section className="manager-readings-grid" aria-label="Readings table">
       <div className="manager-grid-controls">
         <label>
+          Day
+          <input type="date" value={props.day} onChange={event => { setSelected(new Set()); setPopup(null); props.onDayChange(event.target.value); }} />
+        </label>
+        <label>
           Measurement
           <select value={props.field} onChange={event => { setSelected(new Set()); setPopup(null); props.onFieldChange(event.target.value as ReadingField); }}>
             <option value="temp">Unit temperature</option>
@@ -246,6 +252,7 @@ export function ManagerReadingsTable(props: Props) {
           </tbody>
         </table>
       </div>
+      {sessions.length === 0 && <p>No sessions for this day. Choose another date or load sessions.</p>}
       {popup && popupItem && popupSession && popupCell && (
         <div className="manager-grid-popup" role="dialog" aria-label="Reading details" style={{ left: popup.left, top: popup.top }}>
           <div className="manager-grid-popup-header">
