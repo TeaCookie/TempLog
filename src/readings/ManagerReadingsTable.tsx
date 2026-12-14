@@ -170,6 +170,10 @@ export function ManagerReadingsTable(props: Props) {
   const popupAudit = popupItem ? props.auditByCell[popupAuditKey] : undefined;
   const finalizedSingle = single?.session.record.recordingStatus === 'finalized';
 
+  React.useEffect(() => {
+    if (popupItem) void props.onAudit(popupItem.session.record.id, popupItem.row, popupItem.field);
+  }, [popup?.key]);
+
   return (
     <section className="manager-readings-grid" aria-label="Readings table">
       <div className="manager-grid-controls">
@@ -267,6 +271,20 @@ export function ManagerReadingsTable(props: Props) {
             <div><dt>Device</dt><dd>{popupSession.record.deviceId}</dd></div>
             <div><dt>Status</dt><dd>{popupVoided ? 'Voided · excluded from calculations' : popupCell.state === 'value' ? 'Active · counted' : popupCell.state === 'empty' ? 'Explicitly empty' : 'Not recorded'}</dd></div>
           </dl>
+          <div className="manager-grid-popup-actions">
+            {props.canRevert && popupSession.record.recordingStatus === 'finalized' && (
+              <>
+                <button type="button" onClick={() => void props.onRevert(popupSession.record.id, { kind: 'row', row: popupItem.row })}>Revert row</button>
+                <button type="button" onClick={() => void props.onRevert(popupSession.record.id, { kind: 'session' })}>Revert whole session</button>
+              </>
+            )}
+          </div>
+          <div className="manager-grid-history">
+            <strong>Reading history</strong>
+            {popupCell.history.length ? [...popupCell.history].reverse().map((change, index) => (
+              <p key={index}>{new Date(change.recordedAt).toLocaleString()} · {change.state === 'value' ? `${change.value} °C` : 'Marked empty'}</p>
+            )) : <p>No recorded changes.</p>}
+          </div>
           <div className="manager-grid-audit">
             <div className="manager-grid-audit-heading">
               <strong>Void audit history</strong>
