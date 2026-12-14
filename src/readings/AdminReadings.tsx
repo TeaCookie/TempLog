@@ -1,10 +1,9 @@
 import React from 'react';
 import { getApiToken } from '../auth';
+import { ManagerReadingsTable } from './ManagerReadingsTable';
 import { decryptSession, type EncryptedSession } from './session-crypto';
 import {
   cellKey,
-  isVoided,
-  summarizeSession,
   voidKeySet,
   type ReadingField,
   type SessionPayload,
@@ -33,15 +32,8 @@ import {
 } from './data-export';
 import { isSessionPayload } from './history-graph';
 import { fetchDecryptedLayouts } from './layout-store';
+import { resolveRowDoor, type LayoutVersion } from './layouts';
 import {
-  annotateSessionRows,
-  groupByHousing,
-  resolveRowDoor,
-  type LayoutVersion,
-} from './layouts';
-import {
-  countOutOfRangeReadings,
-  highlightForRow,
   type DoorIdResolver,
   type UnitTypesConfig,
 } from './unit-types';
@@ -58,10 +50,6 @@ type EncryptedSessionRecord = {
   envelope: EncryptedSession; uploadedAt: string; updatedAt: string;
   voids?: VoidAnnotation[];
 };
-
-function formatAverage(average: number | null): string {
-  return average === null ? 'no counted readings' : average.toFixed(1) + ' °C';
-}
 
 export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfig, resolveDoorId }: {
   privateKeyPem: string;
@@ -82,6 +70,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const [graphRow, setGraphRow] = React.useState(1);
   const [layouts, setLayouts] = React.useState<LayoutVersion[]>([]);
   const [view, setView] = React.useState<'exact' | 'hourly'>('exact');
+  const [tableField, setTableField] = React.useState<ReadingField>('temp');
   const [hourlyRow, setHourlyRow] = React.useState(1);
   // #29 highlighting resolves doors through the #28 layouts loaded below
   // unless the caller supplied its own resolver.
@@ -90,20 +79,6 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const [bulkAccount, setBulkAccount] = React.useState('');
   const [bulkSince, setBulkSince] = React.useState('');
   const [bulkBusy, setBulkBusy] = React.useState(false);
-  // Exact view is summary-first: rows stay collapsed until a manager asks
-  // for them, so 90 days of sessions scan as one summary line each instead
-  // of thousands of per-cell buttons.
-  const [expandedSessions, setExpandedSessions] = React.useState<ReadonlySet<string>>(new Set());
-
-  function toggleSessionRows(sessionId: string) {
-    setExpandedSessions(previous => {
-      const next = new Set(previous);
-      if (next.has(sessionId)) next.delete(sessionId);
-      else next.add(sessionId);
-      return next;
-    });
-  }
-
   async function loadSessions() {
     setLoading(true); setStatus(''); setSessions([]); setVoidsBySession({}); setAuditByCell({}); setLayouts([]);
     try {
@@ -313,11 +288,6 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
         + ' Undo each session separately until it expires.');
     } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not bulk-revert the uploads.'); }
     finally { setBulkBusy(false); }
-  }
-
-  function cellLabel(state: string, value: number | undefined, voided: boolean): string {
-    const label = state === 'value' ? value + ' °C' : state === 'empty' ? 'Empty' : 'Not recorded';
-    return voided ? label + ' (void, excluded)' : label;
   }
 
   async function rewrapForAllManagers() {
@@ -532,135 +502,29 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
           </>
         )}
       </section>
-      {view === 'exact' && sessions.map(({ record, payload }) => {
-        const voids = voidKeySet(voidsBySession[record.id] ?? record.voids);
-        const summary = summarizeSession(payload, voids);
-        const finalized = record.recordingStatus === 'finalized';
-        // Join the layout version effective at this session's hour slot:
-        // row numbers become permanent doors/housings for display, so a
-        // renumbered door keeps its earlier readings.
-        const annotatedRows = annotateSessionRows(payload.rows, payload.hourSlot, layouts);
-        const annotationByRow = new Map(annotatedRows.map(row => [row.number, row]));
-        const housingGroups = groupByHousing(
-          annotatedRows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded'),
-        ).filter(group => group.housingId !== null);
-        // Highlighted limits (#29): pure presentation over decrypted values.
-        // Voided readings are excluded (see voiding.ts) and never counted.
-        const outOfRangeCount = unitTypesConfig
-          ? countOutOfRangeReadings(payload, unitTypesConfig, effectiveResolveDoorId, voids)
-          : null;
-        const expanded = expandedSessions.has(record.id);
-        return (
-          <section key={record.id} className="session-card" aria-label={'Session ' + record.hourSlot}>
-            <h3>{new Date(record.hourSlot).toLocaleString()} · {record.recordingStatus} · sync {record.syncStatus}</h3>
-            <p>{payload.rows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded').length} rows with entries</p>
-            {layouts.length > 0 && housingGroups.length > 0 && (
-              <p>
-                Housing groups: {housingGroups.map(group =>
-                  `${group.housingLabel ?? group.housingId} (${group.items.length} door${group.items.length === 1 ? '' : 's'} with entries)`,
-                ).join(' · ')}
-              </p>
-            )}
-            <p>
-              Temp average: {formatAverage(summary.temp.average)} ({summary.temp.counted} counted
-              {summary.temp.voidedValues > 0 ? `, ${summary.temp.voidedValues} voided excluded` : ''})
-              {' · '}Product average: {formatAverage(summary.product.average)} ({summary.product.counted} counted
-              {summary.product.voidedValues > 0 ? `, ${summary.product.voidedValues} voided excluded` : ''})
-            </p>
-            {outOfRangeCount !== null && (
-              <p>{outOfRangeCount} reading{outOfRangeCount === 1 ? '' : 's'} out of range for their door's unit type limits.</p>
-            )}
-            {!finalized && <p>Voiding and reverts are available after this session is finalized.</p>}
-            {finalized && managerIdentityId && (
-              <p>
-                <button type="button" disabled={!!reverting} onClick={() => void revertSession(record, { kind: 'session' })}>Revert whole session</button>{' '}
-                <button type="button" disabled={!!reverting} onClick={() => void undoRevert(record)}>Undo last revert</button>
-              </p>
-            )}
-            <p>
-              <button type="button" aria-expanded={expanded} onClick={() => toggleSessionRows(record.id)}>
-                {expanded ? 'Hide rows' : 'Show rows'}
-              </button>
-            </p>
-            {expanded && (
-            <ol>
-              {payload.rows.filter(row => row.temp.state !== 'not-recorded' || row.product.state !== 'not-recorded' || isVoided(voids, row.number, 'temp') || isVoided(voids, row.number, 'product')).map(row => (
-                <li key={row.number}>
-                  Row {row.number}
-                  {annotationByRow.get(row.number)?.doorId
-                    ? ` · ${annotationByRow.get(row.number)!.doorLabel} · ${annotationByRow.get(row.number)!.housingLabel}`
-                    : layouts.length > 0 ? ' · no door mapping for this date' : ''}
-                  {( [['temp', 'Temp', row.temp], ['product', 'Product', row.product]] as Array<[ReadingField, string, SessionPayload['rows'][number]['temp']]> ).map(([field, label, cell]) => {
-                    const voided = isVoided(voids, row.number, field);
-                    const auditKey = `${record.id}:${cellKey(row.number, field)}`;
-                    const audit = auditByCell[auditKey];
-                    const highlight = unitTypesConfig
-                      ? highlightForRow(unitTypesConfig, effectiveResolveDoorId, row.number, payload.hourSlot, field, cell, voided)
-                      : undefined;
-                    const outOfRange = highlight === 'out-of-range';
-                    return (
-                      <span
-                        key={field}
-                        className={outOfRange ? 'limit-out-of-range' : undefined}
-                        data-out-of-range={outOfRange ? true : undefined}
-                        style={voided ? { opacity: 0.45 } : undefined}
-                      >
-                        {' · '}{label}: {cellLabel(cell.state, cell.value, voided)}{outOfRange ? ' (out of range)' : ''}{' '}
-                        <button
-                          type="button"
-                          disabled={!finalized || busyCell === auditKey}
-                          title={finalized ? undefined : 'Finalize the session before voiding'}
-                          onClick={() => void setCellVoid(record.id, row.number, field, !voided)}
-                        >
-                          {voided ? 'Restore' : 'Void'}
-                        </button>{' '}
-                        <button
-                          type="button"
-                          disabled={!finalized || !managerIdentityId || !!reverting || cell.state === 'not-recorded'}
-                          title={finalized ? undefined : 'Finalize the session before reverting'}
-                          onClick={() => void revertSession(record, { kind: 'cell', row: row.number, field })}
-                        >
-                          Revert
-                        </button>{' '}
-                        <button type="button" disabled={busyCell === auditKey} onClick={() => void loadAuditHistory(record.id, row.number, field)}>
-                          Audit history
-                        </button>
-                        {audit && (
-                          <span>
-                            {audit.length === 0 ? ' No void changes recorded.' : (
-                              <ul>
-                                {audit.map(entry => (
-                                  <li key={entry.id}>
-                                    {entry.changedAt ? new Date(entry.changedAt).toLocaleString() : ''} · {entry.managerEmail ?? entry.managerUid} · {entry.previousVoided ? 'void' : 'not void'} → {entry.newVoided ? 'void' : 'not void'}
-                                  </li>
-                                ))}
-                              </ul>
-                            )}
-                          </span>
-                        )}
-                      </span>
-                    );
-                  })}
-                  <ul>
-                    {[['Temp', row.temp], ['Product', row.product]].map(([field, cell]) => (
-                      <li key={String(field)}>{String(field)} history: {(cell as SessionPayload['rows'][number]['temp']).history.length} changes</li>
-                    ))}
-                  </ul>
-                  <button
-                    type="button"
-                    disabled={!finalized || !managerIdentityId || !!reverting}
-                    title={finalized ? undefined : 'Finalize the session before reverting'}
-                    onClick={() => void revertSession(record, { kind: 'row', row: row.number })}
-                  >
-                    Revert row {row.number}
-                  </button>
-                </li>
-              ))}
-            </ol>
-            )}
-          </section>
-        );
-      })}
+      {view === 'exact' && (
+        <ManagerReadingsTable
+          sessions={sessions}
+          field={tableField}
+          onFieldChange={setTableField}
+          voidsBySession={voidsBySession}
+          auditByCell={auditByCell}
+          busyCell={busyCell}
+          reverting={reverting}
+          unitTypesConfig={unitTypesConfig}
+          resolveDoorId={effectiveResolveDoorId}
+          onVoid={setCellVoid}
+          onRevert={(sessionId, scope) => {
+            const session = sessions.find(item => item.record.id === sessionId);
+            return session ? revertSession(session.record, scope) : Promise.resolve();
+          }}
+          onUndo={(sessionId) => {
+            const session = sessions.find(item => item.record.id === sessionId);
+            return session ? undoRevert(session.record) : Promise.resolve();
+          }}
+          onAudit={loadAuditHistory}
+        />
+      )}
       {view === 'hourly' && (
         <section aria-label="Hourly view">
           <h3>Hourly view — row {hourlyRow}</h3>
