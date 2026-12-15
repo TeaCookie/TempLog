@@ -67,13 +67,14 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
   return (
     <section className="recorder" aria-labelledby="reading-title" onKeyDown={entry.handleKeyDown}>
       <h2 id="reading-title">{recorderTitle({ finishRequested, resumedAtLoad, state: localState })}</h2>
-      {loaded && localStore && !finishRequested && requireKeyVerification && (
+      {!finishRequested && requireKeyVerification && (
         <KeyVerificationPanel
           keyTrustStatus={keyTrust.keyTrustStatus}
           keyTrustMessage={keyTrust.keyTrustMessage}
           fingerprintEntry={keyTrust.fingerprintEntry}
           onFingerprintChange={keyTrust.setFingerprintEntry}
           onVerify={keyTrust.verifyAdminPublicKey}
+          onRetry={keyTrust.retryManagerKeyLoad}
         />
       )}
       {phase === 'loading' ? (

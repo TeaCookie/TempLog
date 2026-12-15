@@ -1,7 +1,7 @@
 import React from 'react';
 import type { LocalCells } from './local-session-store';
 import { READING_FIELDS, type FocusedCell } from './reading-cells';
-import type { KeyTrustStatus } from './use-admin-key-trust';
+import { fingerprintEntryReachable, type KeyTrustStatus } from './key-trust-state';
 
 /**
  * Presentational panels for ReadingForm (issue #68 extraction). These
@@ -16,9 +16,12 @@ export function KeyVerificationPanel(props: {
   fingerprintEntry: string;
   onFingerprintChange: (value: string) => void;
   onVerify: (event: React.FormEvent<HTMLFormElement>) => void;
+  onRetry: () => void;
 }) {
-  const { keyTrustStatus, keyTrustMessage, fingerprintEntry, onFingerprintChange, onVerify } = props;
-  const needsEntry = keyTrustStatus === 'unverified' || keyTrustStatus === 'changed';
+  const { keyTrustStatus, keyTrustMessage, fingerprintEntry, onFingerprintChange, onVerify, onRetry } = props;
+  // Entry stays rendered and reachable in loading/error too (#121):
+  // those states show the wait/retry guidance beside the same control.
+  const needsEntry = fingerprintEntryReachable(keyTrustStatus);
   return (
     <section className="key-verification" aria-label="Admin public key verification">
       <h3>Verify manager encryption keys</h3>
@@ -37,17 +40,23 @@ export function KeyVerificationPanel(props: {
           </ol>
           {keyTrustStatus === 'changed' && <p role="alert">{keyTrustMessage}</p>}
           {keyTrustStatus === 'error' && <p role="alert">{keyTrustMessage}</p>}
-          {needsEntry ? (
-            <form onSubmit={onVerify}>
-              <label htmlFor="admin-public-key-fingerprint">Manager fingerprints from your manager (all managers)</label>
-              <input id="admin-public-key-fingerprint" autoComplete="off" spellCheck={false}
-                value={fingerprintEntry} onChange={(event) => onFingerprintChange(event.target.value)} required />
-              <button type="submit">{keyTrustStatus === 'changed' ? 'Verify changed fingerprint set' : 'Verify fingerprint set'}</button>
-              {keyTrustStatus === 'unverified' && keyTrustMessage && <p role="status">{keyTrustMessage}</p>}
-            </form>
-          ) : keyTrustStatus === 'loading' ? (
-            <p role="status">Loading manager public keys…</p>
-          ) : null}
+          {needsEntry && (
+            <>
+              <form onSubmit={onVerify}>
+                <label htmlFor="admin-public-key-fingerprint">Manager fingerprints from your manager (all managers)</label>
+                <input id="admin-public-key-fingerprint" autoComplete="off" spellCheck={false}
+                  value={fingerprintEntry} onChange={(event) => onFingerprintChange(event.target.value)} required />
+                <button type="submit">{keyTrustStatus === 'changed' ? 'Verify changed fingerprint set' : 'Verify fingerprint set'}</button>
+                {keyTrustStatus === 'unverified' && keyTrustMessage && <p role="status">{keyTrustMessage}</p>}
+                {keyTrustStatus === 'loading' && (
+                  <p role="status">{keyTrustMessage || 'Loading manager public keys…'}</p>
+                )}
+              </form>
+              {keyTrustStatus === 'error' && (
+                <button type="button" onClick={onRetry}>Retry loading manager keys</button>
+              )}
+            </>
+          )}
         </>
       )}
     </section>
