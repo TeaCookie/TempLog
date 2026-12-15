@@ -7,8 +7,10 @@ import {
   createManagerIdentity,
   getCurrentIdentityForUser,
   getRewrapOperation,
+  listCurrentIdentitiesForUser,
   listCurrentManagerIdentities,
   prepareRewrapOperation,
+  reconcileLegacyOwnerIdentity,
   recordRewrapVerification,
   updatePassphraseEnvelope,
   updateRecoveryEnvelope,
@@ -95,6 +97,10 @@ function fakeStore() {
       identities.push(row);
       return { rows: [row], rowCount: 1 };
     }
+    if (sql.includes('FROM manager_identities WHERE firebase_uid') && sql.includes("status = 'current'") && !sql.includes('LIMIT 1')) {
+      const rows = identities.filter(row => row.firebase_uid === values[0] && row.status === 'current');
+      return { rows, rowCount: rows.length };
+    }
     if (sql.includes('FROM manager_identities WHERE firebase_uid')) {
       const current = identities.filter(row => row.firebase_uid === values[0] && row.status === 'current');
       const row = current[current.length - 1];
@@ -119,6 +125,12 @@ function fakeStore() {
       if (!row) return { rows: [], rowCount: 0 };
       [row.encrypted_private_key, row.salt, row.iv, row.kdf_iterations] = values.slice(0, 4);
       return { rows: [{ id: row.id }], rowCount: 1 };
+    }
+    if (sql.includes('SET is_owner = TRUE')) {
+      const row = identities.find(item => item.id === values[0] && item.status === 'current');
+      if (!row) return { rows: [], rowCount: 0 };
+      row.is_owner = true;
+      return { rows: [], rowCount: 1 };
     }
     if (sql.includes("SET status = 'retired'")) {
       const row = identities.find(item => item.id === values[0]);
@@ -228,6 +240,7 @@ function fakeStore() {
   };
   return {
     database, pool, appUsers, sessions, events,
+    identitiesList: () => identities,
     failNextSessionUpdate() { failSessionUpdate = true; },
   };
 }
@@ -433,4 +446,34 @@ test('manager removal disables the account at prepare, retiring the identity onl
   assert.equal(await getCurrentIdentityForUser(store.database, 'second-uid'), null);
   assert.ok(!(await listCurrentManagerIdentities(store.database)).some(item => item.managerIdentityId === second.managerIdentityId));
   assert.ok(store.events.some(event => event.action === 'manager.removal'));
+});
+
+test('legacy owner reconciliation fixes a stale identity owner flag without duplicating the identity', async () => {
+  const store = fakeStore();
+  const owner = await createIdentity(store, 'owner-uid', 'A');
+  // Simulate an identity created before the account was flagged as owner.
+  const row = store.identitiesList().find(item => item.id === owner.managerIdentityId);
+  assert.ok(row);
+  row.is_owner = false;
+  assert.equal((await listCurrentIdentitiesForUser(store.database, 'owner-uid')).length, 1);
+  assert.equal((await getCurrentIdentityForUser(store.database, 'owner-uid'))?.isOwner, false);
+
+  const reconciled = await reconcileLegacyOwnerIdentity(store.database, 'owner-uid', 'provisioning-cli');
+  assert.equal(reconciled.flagFixed, true);
+  assert.equal(reconciled.needsIdentity, false);
+  assert.equal(reconciled.identity?.managerIdentityId, owner.managerIdentityId);
+  assert.equal(reconciled.identity?.isOwner, true);
+  assert.equal((await listCurrentIdentitiesForUser(store.database, 'owner-uid')).length, 1);
+  assert.ok(store.events.some(event => event.action === 'owner.bootstrapped' && event.outcome === 'reconciled'));
+
+  const again = await reconcileLegacyOwnerIdentity(store.database, 'owner-uid', 'provisioning-cli');
+  assert.equal(again.flagFixed, false);
+
+  // A non-owner manager cannot be reconciled as owner, and an account with
+  // no identity yet reports needsIdentity instead of inventing one.
+  await assert.rejects(reconcileLegacyOwnerIdentity(store.database, 'third-uid', 'provisioning-cli'), /designated owner/);
+  store.appUsers.get('third-uid')!.isOwner = true;
+  const missing = await reconcileLegacyOwnerIdentity(store.database, 'third-uid', 'provisioning-cli');
+  assert.equal(missing.needsIdentity, true);
+  assert.equal(missing.identity, null);
 });

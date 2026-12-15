@@ -11,7 +11,7 @@ export type ManagerEventRecorder = (event: {
   actorUid: string | null;
   actorEmail: string | null;
   targetUid: string;
-  action: 'manager.onboarded' | 'manager.removed';
+  action: 'manager.onboarded' | 'manager.removed' | 'owner.bootstrapped';
   outcome: 'success' | 'failure';
 }) => Promise<void>;
 
@@ -58,6 +58,14 @@ export async function provisionManager(
     actorUid: null, actorEmail: null, targetUid: identity.uid,
     action: 'manager.onboarded', outcome: 'success',
   });
+  if (isOwner) {
+    // First-owner provisioning is a significant bootstrap event (issue #123),
+    // recorded alongside onboarding without any secret material.
+    await recordEvent({
+      actorUid: null, actorEmail: null, targetUid: identity.uid,
+      action: 'owner.bootstrapped', outcome: 'success',
+    });
+  }
   return { uid: identity.uid, email: identity.email, isOwner };
 }
 

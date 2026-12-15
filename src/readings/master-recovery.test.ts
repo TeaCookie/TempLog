@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import { unlockWithPassphrase, unlockWithRecoveryKey } from './admin-key-crypto.js';
 import {
   buildMasterRecoveryWraps,
+  createInitialOwnerKeyMaterial,
+  createMasterEnvelopeFromPrivateKey,
   createMasterRecoveryEnvelope,
   createSuccessorOwnerKeyMaterial,
   generateMasterRecoveryKey,
@@ -44,6 +46,26 @@ test('master recovery envelope unlocks only with the offline master key', async 
   const envelope = await createMasterRecoveryEnvelope(owner.privateKeyPem, masterKey);
   assert.equal(await unlockWithMasterRecoveryKey(envelope, masterKey), owner.privateKeyPem);
   await assert.rejects(unlockWithMasterRecoveryKey(envelope, generateMasterRecoveryKey()));
+});
+
+test('initial owner key material carries passphrase, personal recovery, and master envelopes', async () => {
+  const masterKey = generateMasterRecoveryKey();
+  const initial = await createInitialOwnerKeyMaterial({ passphrase: 'owner-passphrase-123', masterKey });
+  assert.equal(initial.keyId, await getManagerKeyId(initial.publicKeyPem));
+  assert.equal(await unlockWithPassphrase(initial.passphraseEnvelope, 'owner-passphrase-123'), initial.privateKeyPem);
+  assert.equal(await unlockWithRecoveryKey(initial.recoveryEnvelope, initial.personalRecoveryKey), initial.privateKeyPem);
+  assert.equal(await unlockWithMasterRecoveryKey(initial.masterRecoveryEnvelope, masterKey), initial.privateKeyPem);
+  await assert.rejects(unlockWithMasterRecoveryKey(initial.masterRecoveryEnvelope, generateMasterRecoveryKey()));
+});
+
+test('master envelope from an existing unlocked private key unlocks only with the operator master key', async () => {
+  const owner = await makeManager('manager-bootstrap-owner');
+  const masterKey = generateMasterRecoveryKey();
+  const envelope = await createMasterEnvelopeFromPrivateKey(owner.privateKeyPem, masterKey);
+  assert.equal(await unlockWithMasterRecoveryKey(envelope, masterKey), owner.privateKeyPem);
+  await assert.rejects(unlockWithMasterRecoveryKey(envelope, generateMasterRecoveryKey()));
+  // The envelope carries ciphertext only, never the master key itself.
+  assert.equal(JSON.stringify(envelope).includes(masterKey), false);
 });
 
 test('successor key material carries new passphrase, personal recovery, and master envelopes', async () => {

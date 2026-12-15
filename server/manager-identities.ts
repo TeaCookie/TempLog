@@ -344,6 +344,54 @@ export async function listCurrentManagerIdentities(database: IdentityDatabase): 
   return result.rows.map(identityRecordFromRow);
 }
 
+/** Every current identity row for one account (normally zero or one; more means legacy data needs manual reconciliation). */
+export async function listCurrentIdentitiesForUser(database: IdentityDatabase, uid: string): Promise<ManagerIdentityRecord[]> {
+  const result = await database.query(
+    `SELECT ${IDENTITY_COLUMNS} FROM manager_identities WHERE firebase_uid = $1 AND status = 'current' ORDER BY created_at ASC`,
+    [uid],
+  );
+  return result.rows.map(identityRecordFromRow);
+}
+
+/**
+ * Reconcile a legacy manager identity with a later provider-provisioned owner
+ * designation (issue #123). Identities created before the account was flagged
+ * `is_owner` in `app_users` carry a stale `is_owner = FALSE` on the identity
+ * row, so `GET /api/readings/public-key` would not show the designated owner.
+ * This fixes that flag in place on the existing current identity: it never
+ * creates a duplicate identity, never touches session payloads or wraps, and
+ * refuses to guess when more than one current identity exists for the account
+ * (retiring extras requires the verified rewrap process, not a flag flip).
+ */
+export async function reconcileLegacyOwnerIdentity(
+  database: IdentityDatabase,
+  uid: string,
+  actorUid: string,
+): Promise<{ identity: ManagerIdentityRecord | null; flagFixed: boolean; needsIdentity: boolean }> {
+  if (!(await isDesignatedOwner(database, uid))) {
+    throw new IdentityServiceError('Only the designated owner account can be reconciled as owner', 403);
+  }
+  const currents = await listCurrentIdentitiesForUser(database, uid);
+  if (currents.length > 1) {
+    throw new IdentityServiceError('Multiple current manager identities exist for this account; reconcile them through a verified rewrap before bootstrap', 409);
+  }
+  const identity = currents[0] ?? null;
+  if (!identity) return { identity: null, flagFixed: false, needsIdentity: true };
+  let flagFixed = false;
+  if (!identity.isOwner) {
+    await database.query(
+      "UPDATE manager_identities SET is_owner = TRUE, updated_at = NOW() WHERE id = $1 AND status = 'current'",
+      [identity.managerIdentityId],
+    );
+    flagFixed = true;
+  }
+  await writeSecurityEvent(database, {
+    actorUid, target: uid, action: 'owner.bootstrapped', outcome: 'reconciled',
+  });
+  const refreshed = await getIdentityById(database, identity.managerIdentityId);
+  return { identity: refreshed ?? identity, flagFixed, needsIdentity: false };
+}
+
 export async function createManagerIdentity(
   database: IdentityDatabase,
   uid: string,

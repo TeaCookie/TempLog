@@ -13,14 +13,19 @@ import {
   type KeyEnvelope,
 } from './manager-identities.js';
 import {
+  attachOwnerMasterRecoveryEnvelope,
   createSuccessorOwnerIdentity,
   deleteCompany,
   getCompanyTombstone,
+  getOwnerBootstrapStatus,
   getOwnerRecoveryAgreement,
   prepareOwnerRecoveryOperation,
   purgeTombstonedCompanyData,
+  reconcileLegacyOwner,
   recordOwnerRecoveryAgreement,
+  verifyOwnerBootstrap,
   verifyOwnerRecoveryWrapsStored,
+  verifyRecorderBootstrapState,
 } from './owner-recovery.js';
 
 type AppUser = { email: string; role: string; active: boolean; isOwner: boolean };
@@ -39,6 +44,7 @@ function fakeStore() {
   const appUsers = new Map<string, AppUser>([
     ['owner-uid', { email: 'owner@example.test', role: 'manager', active: true, isOwner: true }],
     ['second-uid', { email: 'second@example.test', role: 'manager', active: true, isOwner: false }],
+    ['recorder-uid', { email: 'recorder@example.test', role: 'recorder', active: true, isOwner: false }],
   ]);
   let identities: Array<Record<string, unknown>> = [];
   const operations = new Map<string, Record<string, unknown>>();
@@ -89,6 +95,10 @@ function fakeStore() {
       const valid = user?.active && user.role === 'manager';
       return { rows: valid ? [{ is_owner: user.isOwner }] : [], rowCount: valid ? 1 : 0 };
     }
+    if (sql.includes('SELECT role, active FROM app_users')) {
+      const user = appUsers.get(String(values[0]));
+      return user ? { rows: [{ role: user.role, active: user.active }], rowCount: 1 } : { rows: [], rowCount: 0 };
+    }
     if (sql.includes("role = 'manager' AND active = TRUE") && sql.includes('SELECT firebase_uid FROM app_users')) {
       const rows = [...appUsers.entries()].filter(([, u]) => u.active && u.role === 'manager').map(([uid]) => ({ firebase_uid: uid }));
       return { rows, rowCount: rows.length };
@@ -137,6 +147,10 @@ function fakeStore() {
       const row = identities.find(item => item.firebase_uid === values[0] && item.status === 'pending');
       return { rows: row ? [{ id: row.id }] : [], rowCount: row ? 1 : 0 };
     }
+    if (sql.includes('FROM manager_identities WHERE firebase_uid') && sql.includes("status = 'current'") && !sql.includes('LIMIT 1')) {
+      const rows = identities.filter(row => row.firebase_uid === values[0] && row.status === 'current');
+      return { rows, rowCount: rows.length };
+    }
     if (sql.includes('FROM manager_identities WHERE firebase_uid')) {
       const current = identities.filter(row => row.firebase_uid === values[0] && row.status === 'current');
       const row = current[current.length - 1];
@@ -162,6 +176,18 @@ function fakeStore() {
         }
       }
       return { rows: [], rowCount: count };
+    }
+    if (sql.includes('SET is_owner = TRUE')) {
+      const row = identities.find(item => item.id === values[0] && item.status === 'current');
+      if (!row) return { rows: [], rowCount: 0 };
+      row.is_owner = true;
+      return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes('master_recovery_encrypted_private_key = $1')) {
+      const row = identities.find(item => item.firebase_uid === values[4] && item.status === 'current');
+      if (!row) return { rows: [], rowCount: 0 };
+      [row.master_recovery_encrypted_private_key, row.master_recovery_salt, row.master_recovery_iv, row.master_recovery_kdf_iterations] = values.slice(0, 4);
+      return { rows: [{ id: row.id }], rowCount: 1 };
     }
     if (sql.includes("SET status = 'current'")) {
       const row = identities.find(item => item.id === values[0] && item.status === 'pending');
@@ -278,7 +304,7 @@ function fakeStore() {
       };
     },
   };
-  return { database, pool, sessions, events };
+  return { database, pool, sessions, events, identitiesList: () => identities };
 }
 
 function makePublicKeyPem(): string {
@@ -504,4 +530,106 @@ test('company deletion requires master-material destruction attestation, tombsto
   const fresh = fakeStore();
   assert.deepEqual(await purgeTombstonedCompanyData(fresh.database), { purged: false, deletedSessions: 0 });
   assert.equal(fresh.sessions.size, 3);
+});
+
+test('fresh owner bootstrap completes only after identity, recovery material, master envelope, and agreement are all established', async () => {
+  const store = fakeStore();
+  // Owner completes cryptographic identity setup first (no master envelope yet).
+  const identity = await createManagerIdentity(store.database, 'owner-uid', {
+    publicKeyPem: makePublicKeyPem(),
+    passphraseEnvelope: envelope('A'),
+    recoveryEnvelope: envelope('a'),
+  });
+  assert.equal(identity.isOwner, true);
+
+  let status = await getOwnerBootstrapStatus(store.database, 'owner-uid');
+  assert.equal(status.setupComplete, false);
+  assert.deepEqual(status.missing, ['master-recovery-envelope', 'recovery-agreement']);
+  await assert.rejects(verifyOwnerBootstrap(store.database, 'owner-uid', 'provisioning-cli'), /incomplete; missing: master-recovery-envelope, recovery-agreement/);
+  assert.ok(!store.events.some(event => event.action === 'owner.bootstrapped' && event.outcome === 'completed'));
+
+  // The master envelope cannot be attached before the advance agreement.
+  await assert.rejects(
+    attachOwnerMasterRecoveryEnvelope(store.database, 'owner-uid', envelope('M'), { recordedBy: 'provisioning-cli' }),
+    /advance recovery agreement/,
+  );
+  await recordOwnerRecoveryAgreement(store.database, 'owner-uid', { recordedBy: 'provisioning-cli' });
+
+  // A non-owner manager cannot hold a master recovery envelope.
+  await createIdentity(store, 'second-uid', 'B');
+  await assert.rejects(
+    attachOwnerMasterRecoveryEnvelope(store.database, 'second-uid', envelope('M'), { recordedBy: 'provisioning-cli' }),
+    /designated owner/,
+  );
+
+  const attached = await attachOwnerMasterRecoveryEnvelope(store.database, 'owner-uid', envelope('M'), { recordedBy: 'provisioning-cli' });
+  assert.equal(attached.masterRecoveryEnvelope?.encryptedPrivateKey, 'M'.repeat(1600));
+  assert.ok(store.events.some(event => event.action === 'owner.master-recovery' && event.outcome === 'attached' && event.event_class === 'significant'));
+
+  status = await getOwnerBootstrapStatus(store.database, 'owner-uid');
+  assert.equal(status.setupComplete, true);
+  assert.deepEqual(status.missing, []);
+  assert.equal(status.agreementDisclosureVersion, 'master-recovery-v1');
+  const verified = await verifyOwnerBootstrap(store.database, 'owner-uid', 'provisioning-cli');
+  assert.equal(verified.setupComplete, true);
+  assert.ok(store.events.some(event => event.action === 'owner.bootstrapped' && event.outcome === 'completed' && event.event_class === 'significant'));
+  // Audit rows carry metadata only, never envelope material.
+  assert.equal(JSON.stringify(store.events).includes('M'.repeat(1600)), false);
+});
+
+test('legacy test manager reconciles as designated owner without duplicate identities or session changes', async () => {
+  const store = fakeStore();
+  const legacy = await createManagerIdentity(store.database, 'owner-uid', {
+    publicKeyPem: makePublicKeyPem(),
+    passphraseEnvelope: envelope('A'),
+    recoveryEnvelope: envelope('a'),
+  });
+  // Simulate pre-flag creation: the identity row predates is_owner provisioning.
+  const row = store.identitiesList().find(item => item.id === legacy.managerIdentityId);
+  assert.ok(row);
+  row.is_owner = false;
+  assert.equal((await getOwnerBootstrapStatus(store.database, 'owner-uid')).missing.includes('identity-owner-flag'), true);
+
+  const sessionsBefore = JSON.stringify([...store.sessions.entries()]);
+  const result = await reconcileLegacyOwner(store.database, 'owner-uid', 'provisioning-cli');
+  assert.equal(result.flagFixed, true);
+  assert.equal(result.needsIdentity, false);
+  assert.equal(result.status.identityIsOwner, true);
+  assert.equal(result.status.hasRecoveryAgreement, true);
+  assert.equal((await listCurrentManagerIdentities(store.database)).filter(item => item.firebaseUid === 'owner-uid').length, 1);
+  assert.ok(store.events.some(event => event.action === 'owner.bootstrapped' && event.outcome === 'reconciled'));
+  // Retained sessions and their wraps are untouched by reconciliation.
+  assert.equal(JSON.stringify([...store.sessions.entries()]), sessionsBefore);
+  assert.equal(store.sessions.get(RETAINED_1)?.envelope_version, 1);
+
+  // Reconciling again is a no-op flag-wise and keeps exactly one identity.
+  const again = await reconcileLegacyOwner(store.database, 'owner-uid', 'provisioning-cli');
+  assert.equal(again.flagFixed, false);
+  assert.equal((await listCurrentManagerIdentities(store.database)).filter(item => item.firebaseUid === 'owner-uid').length, 1);
+
+  // A non-owner account cannot be reconciled as owner.
+  await assert.rejects(reconcileLegacyOwner(store.database, 'second-uid', 'provisioning-cli'), /designated owner/);
+});
+
+test('legacy reconcile reports a missing identity and blocks on duplicate current identities', async () => {
+  const store = fakeStore();
+  const missing = await reconcileLegacyOwner(store.database, 'owner-uid', 'provisioning-cli');
+  assert.equal(missing.needsIdentity, true);
+  assert.equal(missing.flagFixed, false);
+  assert.equal(missing.status.setupComplete, false);
+  assert.ok(missing.status.missing.includes('manager-identity'));
+
+  const duplicate = fakeStore();
+  const first = await createIdentity(duplicate, 'owner-uid', 'A');
+  duplicate.identitiesList().push({ ...duplicate.identitiesList().find(item => item.id === first.managerIdentityId), id: crypto.randomUUID() });
+  await assert.rejects(reconcileLegacyOwner(duplicate.database, 'owner-uid', 'provisioning-cli'), /Multiple current manager identities/);
+});
+
+test('recorder bootstrap state requires the pre-existing account to remain an active recorder', async () => {
+  const store = fakeStore();
+  assert.deepEqual(await verifyRecorderBootstrapState(store.database, 'recorder-uid'), {
+    uid: 'recorder-uid', role: 'recorder', active: true,
+  });
+  await assert.rejects(verifyRecorderBootstrapState(store.database, 'owner-uid'), /no longer an active recorder/);
+  await assert.rejects(verifyRecorderBootstrapState(store.database, 'missing-uid'), /not found/);
 });
