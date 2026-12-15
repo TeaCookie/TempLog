@@ -683,6 +683,45 @@ button[type="submit"]:hover:not(:disabled) {
   gap: 1.25rem;
 }
 
+/* Weekly recorder assignment grid (#120): reuses the manager readings
+   grid chrome; cells hold a recorder label instead of a reading. */
+.assignment-grid-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.assignment-grid-controls span {
+  font-weight: 600;
+}
+
+.assignment-grid-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.assignment-grid-toolbar > span {
+  margin-right: auto;
+}
+
+.assignment-grid-table td {
+  min-width: 5.2rem;
+}
+
+.assignment-grid-table thead th {
+  min-width: 5.2rem;
+}
+
+.assignment-grid-table .manager-grid-cell {
+  font-size: 0.78rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 @media (max-width: 52rem) {
   .manager-shell {
     grid-template-columns: 1fr;

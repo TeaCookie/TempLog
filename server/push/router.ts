@@ -3,6 +3,7 @@ import { Router } from 'express';
 import type { Pool } from 'pg';
 import type { RequestHandler } from 'express';
 import webpush from 'web-push';
+import { SINGLE_COMPANY_ID } from '../owner-recovery.js';
 
 /**
  * Web Push subscriptions, the new-upload alert (#33), and the daily
@@ -17,13 +18,15 @@ import webpush from 'web-push';
  *   src/push/background-decryption.ts); without opt-in the notice stays
  *   generic.
  * - `recording-reminder`: hourly reminder (plus one follow-up 15 minutes
- *   later) for the day's assigned recorder. Sent only to that recorder's
- *   devices, only while signed in (16-hour SMS session; manual sign-out
- *   clears the sign-in stamp via `POST /api/auth/logout-event`), and
- *   suppressed when the hour is already uploaded by any recorder or no
- *   assignment exists. The server sends the reminder text only. No store
- *   hours are configured anywhere: the assignment is per UTC date and
- *   reminders run until sign-out.
+ *   later) for the recorder assigned to that specific hour (#120). Sent
+ *   only to that recorder's devices, only while signed in (16-hour SMS
+ *   session; manual sign-out clears the sign-in stamp via
+ *   `POST /api/auth/logout-event`), and suppressed when the hour is
+ *   already uploaded by any recorder or no assignment exists for that
+ *   hour. The server sends the reminder text only. Assignments are keyed
+ *   by (company, store-local date, hour) in the server-configured store
+ *   timezone (`STORE_TIMEZONE`, default UTC), never the browser timezone.
+ *   Reminders run until sign-out; there are no configured store hours.
  * - `test`: the legacy #5 closed-app proof path (PUSH_TEST_TOKEN gated).
  *
  * Subscriptions are bound to the authenticated account that created them
@@ -48,6 +51,9 @@ export type PushRouterDeps = {
   requireManager?: RequestHandler;
   now?: () => Date;
   sendPush?: PushSend;
+  /** IANA store timezone for per-hour assignments; defaults to STORE_TIMEZONE env, then UTC. */
+  storeTimeZone?: string;
+  companyId?: string;
 };
 
 export type ReminderKind = 'hourly' | 'follow-up';
@@ -87,10 +93,94 @@ function hasTestToken(requestToken: string | undefined): boolean {
   return expected.length === provided.length && timingSafeEqual(expected, provided);
 }
 
+/** A YYYY-MM-DD calendar date. For assignments this is a store-local date (#120). */
 function isValidUtcDate(value: unknown): value is string {
   if (typeof value !== 'string' || !DATE_PATTERN.test(value)) return false;
   const parsed = new Date(`${value}T00:00:00.000Z`);
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+/**
+ * The configured store timezone: an explicit dep wins, then STORE_TIMEZONE
+ * (or STORE_TZ), then UTC. An unrecognised zone falls back to UTC so the
+ * reminder sweep never derives slots from the manager browser timezone.
+ * Read per call so a deployment change needs no router rebuild.
+ */
+export function storeTimeZone(deps: PushRouterDeps = {}): string {
+  const raw = deps.storeTimeZone ?? process.env.STORE_TIMEZONE ?? process.env.STORE_TZ ?? 'UTC';
+  try {
+    Intl.DateTimeFormat('en-US', { timeZone: raw });
+    return raw;
+  } catch {
+    return 'UTC';
+  }
+}
+
+function timeZoneParts(instant: Date, timeZone: string) {
+  const parts = Intl.DateTimeFormat('en-US', {
+    timeZone,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).formatToParts(instant);
+  const value = (type: string) => parts.find(part => part.type === type)?.value ?? '';
+  return {
+    year: Number(value('year')),
+    month: Number(value('month')),
+    day: Number(value('day')),
+    hour: Number(value('hour')) % 24,
+    minute: Number(value('minute')),
+    second: Number(value('second')),
+  };
+}
+
+/** Wall-clock date, hour and minute of an instant in the store timezone. */
+export function storeDateTimeParts(instant: Date, timeZone: string): { date: string; hour: number; minute: number } {
+  const parts = timeZoneParts(instant, timeZone);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return {
+    date: `${parts.year}-${pad(parts.month)}-${pad(parts.day)}`,
+    hour: parts.hour,
+    minute: parts.minute,
+  };
+}
+
+function timeZoneOffsetMs(instant: Date, timeZone: string): number {
+  const parts = timeZoneParts(instant, timeZone);
+  const wallAsUtc = Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour, parts.minute, parts.second);
+  return wallAsUtc - Math.floor(instant.getTime() / 1000) * 1000;
+}
+
+/**
+ * The UTC instant a store-local (date, hour) starts. Returns null for a
+ * wall hour that does not exist (spring-forward gap); for an ambiguous
+ * fall-back hour returns the first occurrence. Probing offsets on both
+ * sides of the guess is what distinguishes those two cases.
+ */
+export function storeHourStartUtc(date: string, hour: number, timeZone: string): Date | null {
+  if (!isValidUtcDate(date) || !Number.isInteger(hour) || hour < 0 || hour > 23) return null;
+  const [year, month, day] = date.split('-').map(Number);
+  const guess = Date.UTC(year, month - 1, day, hour);
+  const candidates = new Set<number>();
+  for (const deltaHours of [-6, -3, 0, 3, 6]) {
+    const probe = new Date(guess + deltaHours * 3_600_000);
+    const candidate = new Date(guess - timeZoneOffsetMs(probe, timeZone));
+    const parts = storeDateTimeParts(candidate, timeZone);
+    if (parts.date === date && parts.hour === hour && parts.minute === 0) candidates.add(candidate.getTime());
+  }
+  if (!candidates.size) return null;
+  return new Date(Math.min(...candidates));
+}
+
+/** Sorted, de-duplicated assignment hours, or null when the value is not valid hours. */
+export function normalizeAssignmentHours(value: unknown): number[] | null {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  if (!value.every(hour => Number.isInteger(hour) && (hour as number) >= 0 && (hour as number) <= 23)) return null;
+  return [...new Set(value as number[])].sort((a, b) => a - b);
 }
 
 export function buildNewUploadPayload(sessionId: string): Record<string, unknown> {
@@ -201,12 +291,13 @@ export type ReminderSweepResult = {
 };
 
 /**
- * #32: one reminder-sweep tick. Sends at most one reminder: the hourly
- * reminder for the current hour slot to today's assigned recorder, plus
- * one follow-up 15 minutes later. Suppressed (counted, nothing sent) when
- * there is no assignment for today, the recorder is signed out or
- * inactive, the hour is already uploaded, the device has no
- * subscription, or the due reminder was already sent.
+ * #32+#120: one reminder-sweep tick. Sends at most one reminder: the hourly
+ * reminder for the current store-local hour to the recorder assigned to
+ * that exact hour, plus one follow-up 15 minutes later in the same store
+ * hour. Suppressed (counted, nothing sent) when that hour is unassigned,
+ * the recorder is signed out or inactive, the hour is already uploaded,
+ * the device has no subscription, or the due reminder was already sent.
+ * The ack shape is unchanged.
  */
 export async function runReminderSweep(
   pool: Pool,
@@ -217,13 +308,22 @@ export async function runReminderSweep(
   const send = resolvePushSend(deps);
   if (!send) return { ...empty, skipped: 'push-not-configured' };
 
-  const dateUtc = nowDate.toISOString().slice(0, 10);
-  const slot = new Date(nowDate);
-  slot.setUTCMinutes(0, 0, 0);
-  const slotIso = slot.toISOString();
+  const timeZone = storeTimeZone(deps);
+  const companyId = deps.companyId ?? SINGLE_COMPANY_ID;
+  const storeParts = storeDateTimeParts(nowDate, timeZone);
+  const dateUtc = storeParts.date;
+  // A real instant's own wall hour always exists; the UTC truncation is
+  // only a defensive dedup key if the zone ever disagrees.
+  const slotStart = storeHourStartUtc(storeParts.date, storeParts.hour, timeZone) ?? new Date(nowDate);
+  if (slotStart === nowDate || storeDateTimeParts(slotStart, timeZone).hour !== storeParts.hour) {
+    slotStart.setUTCMinutes(0, 0, 0);
+  }
+  const slotIso = slotStart.toISOString();
+  const slotEndIso = new Date(slotStart.getTime() + 3_600_000).toISOString();
 
   const assignment = await pool.query<{ recorder_uid: string }>(
-    'SELECT recorder_uid FROM daily_assignments WHERE date_utc = $1', [dateUtc],
+    'SELECT recorder_uid FROM hourly_assignments WHERE company_id = $1 AND date_store = $2 AND hour = $3',
+    [companyId, dateUtc, storeParts.hour],
   );
   const recorderUid = assignment.rows[0]?.recorder_uid;
   if (!recorderUid) return empty;
@@ -238,9 +338,12 @@ export async function runReminderSweep(
 
   // Any recorder's upload fills the hour (another recorder may help), so
   // the assigned recorder is not reminded for an already-uploaded hour.
+  // Sessions are slotted on UTC hour boundaries, so a store hour is the
+  // half-open UTC range it spans (identical to one UTC slot for
+  // whole-hour store offsets).
   const uploaded = await pool.query<{ id: string }>(
-    'SELECT id FROM sessions WHERE hour_slot = $1 AND ciphertext IS NOT NULL',
-    [slotIso],
+    'SELECT id FROM sessions WHERE hour_slot >= $1 AND hour_slot < $2 AND ciphertext IS NOT NULL',
+    [slotIso, slotEndIso],
   );
   if (uploaded.rowCount) return { ...result, suppressed: 1 };
 
@@ -257,7 +360,7 @@ export async function runReminderSweep(
   );
   const sentKinds = new Set(alreadySent.rows.map(row => row.kind));
   const kind = reminderKindDue({
-    minute: nowDate.getUTCMinutes(),
+    minute: storeParts.minute,
     hourlySent: sentKinds.has('hourly'),
     followUpSent: sentKinds.has('follow-up'),
   });
@@ -321,6 +424,47 @@ export function createPushRouter(pool: Pool, deps: PushRouterDeps = {}): Router 
           updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
         )
       `);
+      // #120: per-hour assignments keyed by (company, store-local date,
+      // hour), replacing daily_assignments semantics. The version table
+      // is the single optimistic-concurrency guard: every mutation of a
+      // date bumps its version, and a PUT carrying a stale
+      // expectedVersion is rejected instead of overwriting newer edits.
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS hourly_assignments (
+          company_id TEXT NOT NULL,
+          date_store TEXT NOT NULL,
+          hour INTEGER NOT NULL CHECK (hour >= 0 AND hour <= 23),
+          recorder_uid TEXT NOT NULL,
+          assigned_by TEXT,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (company_id, date_store, hour)
+        )
+      `);
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS hourly_assignment_versions (
+          company_id TEXT NOT NULL,
+          date_store TEXT NOT NULL,
+          version INTEGER NOT NULL DEFAULT 1,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+          PRIMARY KEY (company_id, date_store)
+        )
+      `);
+      // One-time expansion of legacy daily rows to all 24 store hours of
+      // the same calendar date; idempotent via the conflict clause.
+      await pool.query(`
+        /* hourly-assignments-migrate-daily */
+        INSERT INTO hourly_assignments (company_id, date_store, hour, recorder_uid, assigned_by)
+        SELECT $1, d.date_utc, h.hour, d.recorder_uid, d.assigned_by
+        FROM daily_assignments d CROSS JOIN generate_series(0, 23) AS h(hour)
+        ON CONFLICT (company_id, date_store, hour) DO NOTHING
+      `, [deps.companyId ?? SINGLE_COMPANY_ID]);
+      await pool.query(`
+        /* hourly-assignments-migrate-daily */
+        INSERT INTO hourly_assignment_versions (company_id, date_store, version)
+        SELECT $1, date_utc, 1 FROM daily_assignments
+        ON CONFLICT (company_id, date_store) DO NOTHING
+      `, [deps.companyId ?? SINGLE_COMPANY_ID]);
       await pool.query(`
         CREATE TABLE IF NOT EXISTS reminder_sends (
           date_utc TEXT NOT NULL,
@@ -514,67 +658,155 @@ export function createPushRouter(pool: Pool, deps: PushRouterDeps = {}): Router 
     }
   });
 
-  // Daily assignment (#32): the manager names one recorder per UTC date.
-  // No assignment means no reminders; there are no store hours to consult.
+  // Per-hour assignments (#120, replacing the #32 daily assignment): the
+  // manager names a recorder per store-local (date, hour). Daily compat:
+  // a PUT without `hours` applies to all 24 hours and keeps the
+  // {assignment:{date,recorderUid}} ack; a PUT with `hours:[...]` applies
+  // to exactly those hours and acks {assignment:{date,hours,recorderUid}}
+  // with recorderUid null when unassigning. `expectedVersion` (or its
+  // alias `version`) is the stale-view guard: when supplied it must equal
+  // the date's current version from GET, else 409 and nothing changes.
   router.put('/assignments', ...managerGuard, async (request, response) => {
-    const body = request.body as { date?: unknown; recorderUid?: unknown } | undefined;
+    const body = request.body as {
+      date?: unknown; hours?: unknown; recorderUid?: unknown;
+      expectedVersion?: unknown; version?: unknown;
+    } | undefined;
     if (!isValidUtcDate(body?.date)) {
       response.status(400).json({ error: 'A date in YYYY-MM-DD format is required' });
       return;
     }
-    const dateUtc = body.date;
-    if (body.recorderUid === null) {
-      try {
-        await pool.query('DELETE FROM daily_assignments WHERE date_utc = $1', [dateUtc]);
-        response.json({ saved: true, cleared: true, assignment: null });
-      } catch {
-        response.status(503).json({ error: 'Could not clear the daily assignment' });
-      }
+    const dateStore = body.date;
+    const perHour = body.hours !== undefined;
+    const hours = perHour ? normalizeAssignmentHours(body.hours) : [...Array(24).keys()];
+    if (!hours) {
+      response.status(400).json({ error: 'Hours must be whole hours from 0 to 23' });
       return;
     }
-    if (typeof body.recorderUid !== 'string' || !body.recorderUid) {
+    const expectedRaw = body.expectedVersion ?? body.version;
+    let expectedVersion: number | undefined;
+    if (expectedRaw !== undefined) {
+      if (!Number.isInteger(expectedRaw) || (expectedRaw as number) < 0) {
+        response.status(400).json({ error: 'expectedVersion must be a non-negative integer' });
+        return;
+      }
+      expectedVersion = expectedRaw as number;
+    }
+    if (body.recorderUid !== null && (typeof body.recorderUid !== 'string' || !body.recorderUid)) {
       response.status(400).json({ error: 'A recorder account is required' });
       return;
     }
+    const recorderUid = body.recorderUid as string | null;
+    const companyId = deps.companyId ?? SINGLE_COMPANY_ID;
+    const timeZone = storeTimeZone(deps);
     try {
-      const recorder = await pool.query(
-        "SELECT firebase_uid FROM app_users WHERE firebase_uid = $1 AND role = 'recorder' AND active = TRUE",
-        [body.recorderUid],
+      if (recorderUid !== null) {
+        const recorder = await pool.query(
+          "SELECT firebase_uid FROM app_users WHERE firebase_uid = $1 AND role = 'recorder' AND active = TRUE",
+          [recorderUid],
+        );
+        if (!recorder.rowCount) {
+          response.status(400).json({ error: 'That account is not an active recorder' });
+          return;
+        }
+      }
+      const current = await pool.query<{ version: number }>(
+        'SELECT version FROM hourly_assignment_versions WHERE company_id = $1 AND date_store = $2',
+        [companyId, dateStore],
       );
-      if (!recorder.rowCount) {
-        response.status(400).json({ error: 'That account is not an active recorder' });
+      const currentVersion = current.rows[0]?.version ?? 0;
+      if (expectedVersion !== undefined && expectedVersion !== currentVersion) {
+        response.status(409).json({
+          error: 'Assignments changed since this view was loaded; reload the week and try again',
+          version: currentVersion,
+        });
         return;
       }
-      await pool.query(
-        `INSERT INTO daily_assignments (date_utc, recorder_uid, assigned_by)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (date_utc) DO UPDATE SET recorder_uid = EXCLUDED.recorder_uid,
-           assigned_by = EXCLUDED.assigned_by, updated_at = NOW()`,
-        [dateUtc, body.recorderUid, request.authUser?.uid ?? null],
+      const bumped = await pool.query<{ version: number }>(
+        `INSERT INTO hourly_assignment_versions (company_id, date_store, version)
+         VALUES ($1, $2, 1)
+         ON CONFLICT (company_id, date_store) DO UPDATE SET
+           version = hourly_assignment_versions.version + 1, updated_at = NOW()
+         RETURNING version`,
+        [companyId, dateStore],
       );
-      response.json({ saved: true, assignment: { date: dateUtc, recorderUid: body.recorderUid } });
+      const version = bumped.rows[0]?.version ?? currentVersion + 1;
+      if (recorderUid === null) {
+        for (const hour of hours) {
+          await pool.query(
+            'DELETE FROM hourly_assignments WHERE company_id = $1 AND date_store = $2 AND hour = $3',
+            [companyId, dateStore, hour],
+          );
+        }
+        response.json(perHour
+          ? { saved: true, cleared: true, assignment: { date: dateStore, hours, recorderUid: null }, version, timezone: timeZone }
+          : { saved: true, cleared: true, assignment: null, version, timezone: timeZone });
+        return;
+      }
+      for (const hour of hours) {
+        await pool.query(
+          `INSERT INTO hourly_assignments (company_id, date_store, hour, recorder_uid, assigned_by)
+           VALUES ($1, $2, $3, $4, $5)
+           ON CONFLICT (company_id, date_store, hour) DO UPDATE SET recorder_uid = EXCLUDED.recorder_uid,
+             assigned_by = EXCLUDED.assigned_by, updated_at = NOW()`,
+          [companyId, dateStore, hour, recorderUid, request.authUser?.uid ?? null],
+        );
+      }
+      response.json(perHour
+        ? { saved: true, assignment: { date: dateStore, hours, recorderUid }, version, timezone: timeZone }
+        : { saved: true, assignment: { date: dateStore, recorderUid }, version, timezone: timeZone });
     } catch {
-      response.status(503).json({ error: 'Could not save the daily assignment' });
+      response.status(503).json({ error: 'Could not save the assignment' });
     }
   });
 
   router.get('/assignments', ...authGuard, async (request, response) => {
     const dateParam = request.query.date;
-    const dateUtc = Array.isArray(dateParam) ? dateParam[0] : dateParam;
-    if (!isValidUtcDate(dateUtc)) {
+    const dateStore = Array.isArray(dateParam) ? dateParam[0] : dateParam;
+    if (!isValidUtcDate(dateStore)) {
       response.status(400).json({ error: 'A date in YYYY-MM-DD format is required' });
       return;
     }
+    const companyId = deps.companyId ?? SINGLE_COMPANY_ID;
+    const timeZone = storeTimeZone(deps);
     try {
-      const result = await pool.query<{ recorder_uid: string }>(
-        'SELECT recorder_uid FROM daily_assignments WHERE date_utc = $1', [dateUtc],
+      const result = await pool.query<{ hour: number; recorder_uid: string }>(
+        'SELECT hour, recorder_uid FROM hourly_assignments WHERE company_id = $1 AND date_store = $2 ORDER BY hour',
+        [companyId, dateStore],
       );
-      const recorderUid = result.rows[0]?.recorder_uid ?? null;
-      const visible = recorderUid !== null &&
-        (request.authUser?.role === 'manager' || request.authUser?.uid === recorderUid);
-      response.json({ assignment: visible ? { date: dateUtc, recorderUid } : null });
+      const versionResult = await pool.query<{ version: number; updated_at: Date | string }>(
+        'SELECT version, updated_at FROM hourly_assignment_versions WHERE company_id = $1 AND date_store = $2',
+        [companyId, dateStore],
+      );
+      const isManager = request.authUser?.role === 'manager';
+      const viewerUid = request.authUser?.uid;
+      const hours: Record<string, string | null> = {};
+      for (const hour of [...Array(24).keys()]) hours[String(hour)] = null;
+      const assignments: Array<{ hour: number; recorderUid: string }> = [];
+      for (const row of result.rows) {
+        if (isManager || viewerUid === row.recorder_uid) {
+          hours[String(row.hour)] = row.recorder_uid;
+          assignments.push({ hour: row.hour, recorderUid: row.recorder_uid });
+        }
+      }
+      // Daily compat: a single assignment only when every hour that day
+      // is visibly assigned to the same recorder.
+      const firstRecorder = assignments[0]?.recorderUid;
+      const uniformRecorder = assignments.length === 24 && firstRecorder !== undefined &&
+        assignments.every(row => row.recorderUid === firstRecorder)
+        ? firstRecorder
+        : null;
+      const updatedAtRaw = versionResult.rows[0]?.updated_at;
+      response.json({
+        date: dateStore,
+        timezone: timeZone,
+        version: versionResult.rows[0]?.version ?? 0,
+        updatedAt: updatedAtRaw instanceof Date ? updatedAtRaw.toISOString() : (updatedAtRaw ?? null),
+        assignment: uniformRecorder ? { date: dateStore, recorderUid: uniformRecorder } : null,
+        hours,
+        assignments,
+      });
     } catch {
-      response.status(503).json({ error: 'Could not load the daily assignment' });
+      response.status(503).json({ error: 'Could not load the assignment' });
     }
   });
 

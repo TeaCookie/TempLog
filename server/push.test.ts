@@ -4,7 +4,7 @@ import type { Server } from 'node:http';
 import type { Pool } from 'pg';
 import { createApp } from './app.js';
 import { createFakeAuthService } from './auth.js';
-import { buildNewUploadPayload, buildReminderPayload, isSignedOut, reminderKindDue } from './push/router.js';
+import { buildNewUploadPayload, buildReminderPayload, isSignedOut, normalizeAssignmentHours, reminderKindDue, storeDateTimeParts, storeHourStartUtc, storeTimeZone } from './push/router.js';
 
 process.env.NODE_ENV = 'test';
 process.env.CRON_SECRET = 'test-cron-secret';
@@ -25,7 +25,8 @@ type FakeSession = {
 const users = new Map<string, FakeUser>();
 const subscriptions = new Map<string, FakeSubscription>();
 const sessions = new Map<string, FakeSession>();
-const assignments = new Map<string, string>();
+const hourlyAssignments = new Map<string, string>();
+const hourlyVersions = new Map<string, { version: number; updatedAt: string }>();
 const reminderSends = new Set<string>();
 const reminderInsertSql: string[] = [];
 const reminderSchemaSql: string[] = [];
@@ -109,18 +110,40 @@ const database = {
       const rows = [...subscriptions.values()].map(row => ({ endpoint: row.endpoint, subscription: row.subscription }));
       return { rows, rowCount: rows.length };
     }
-    // --- assignments and reminder sends ---
-    if (sql.includes('INSERT INTO daily_assignments')) {
-      assignments.set(String(values[0]), String(values[1]));
+    // --- per-hour assignments (#120) and reminder sends ---
+    if (sql.includes('hourly-assignments-migrate-daily')) {
+      return { rows: [], rowCount: 0 };
+    }
+    if (sql.includes('INSERT INTO hourly_assignment_versions')) {
+      const key = `${String(values[0])}|${String(values[1])}`;
+      const version = (hourlyVersions.get(key)?.version ?? 0) + 1;
+      hourlyVersions.set(key, { version, updatedAt: new Date().toISOString() });
+      return { rows: [{ version }], rowCount: 1 };
+    }
+    if (sql.includes('FROM hourly_assignment_versions') && sql.includes('SELECT version')) {
+      const row = hourlyVersions.get(`${String(values[0])}|${String(values[1])}`);
+      return { rows: row ? [{ version: row.version, updated_at: row.updatedAt }] : [], rowCount: row ? 1 : 0 };
+    }
+    if (sql.includes('INSERT INTO hourly_assignments')) {
+      const [companyId, dateStore, hour, recorderUid] = values as [string, string, number, string];
+      hourlyAssignments.set(`${companyId}|${dateStore}|${hour}`, recorderUid);
       return { rows: [], rowCount: 1 };
     }
-    if (sql.includes('DELETE FROM daily_assignments WHERE date_utc')) {
-      const removed = assignments.delete(String(values[0]));
+    if (sql.includes('DELETE FROM hourly_assignments') && sql.includes('AND hour = $3')) {
+      const removed = hourlyAssignments.delete(`${String(values[0])}|${String(values[1])}|${String(values[2])}`);
       return { rows: [], rowCount: removed ? 1 : 0 };
     }
-    if (sql.includes('SELECT recorder_uid FROM daily_assignments')) {
-      const recorderUid = assignments.get(String(values[0]));
+    if (sql.includes('SELECT recorder_uid FROM hourly_assignments')) {
+      const recorderUid = hourlyAssignments.get(`${String(values[0])}|${String(values[1])}|${String(values[2])}`);
       return { rows: recorderUid ? [{ recorder_uid: recorderUid }] : [], rowCount: recorderUid ? 1 : 0 };
+    }
+    if (sql.includes('SELECT hour, recorder_uid FROM hourly_assignments')) {
+      const prefix = `${String(values[0])}|${String(values[1])}|`;
+      const rows = [...hourlyAssignments.entries()]
+        .filter(([key]) => key.startsWith(prefix))
+        .map(([key, recorder_uid]) => ({ hour: Number(key.slice(prefix.length)), recorder_uid }))
+        .sort((a, b) => a.hour - b.hour);
+      return { rows, rowCount: rows.length };
     }
     if (sql.includes('SELECT kind FROM reminder_sends')) {
       const rows = [...reminderSends]
@@ -201,9 +224,11 @@ const database = {
       row.updated_at = new Date();
       return { rows: [row], rowCount: 1 };
     }
-    if (sql.includes('FROM sessions WHERE hour_slot = $1 AND ciphertext IS NOT NULL')) {
-      const row = [...sessions.values()].find(item => item.hour_slot === values[0] && item.ciphertext !== null);
-      return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    if (sql.includes('FROM sessions WHERE hour_slot >= $1') && sql.includes('ciphertext IS NOT NULL')) {
+      const [start, end] = values as [string, string];
+      const rows = [...sessions.values()]
+        .filter(item => item.hour_slot >= start && item.hour_slot < end && item.ciphertext !== null);
+      return { rows, rowCount: rows.length };
     }
     if (sql.includes('hour_slot = $2')) {
       const row = [...sessions.values()].find(item => item.account_uid === values[0] && item.hour_slot === values[1]);
@@ -597,4 +622,224 @@ test('manual sign-out ends the recorder session so reminders stop until re-sign-
   const restoredBody = await (await sweep()).json() as { sent: number; hourly: number };
   assert.equal(restoredBody.hourly, 1);
   assert.equal(sentPushes.at(-1)!.endpoint, recorderEndpoint);
+});
+
+// --- #120 per-hour assignments across a week ---
+
+test('store timezone helpers map wall hours to UTC slots across DST boundaries', () => {
+  assert.equal(storeTimeZone({ storeTimeZone: 'America/New_York' }), 'America/New_York');
+  assert.equal(storeTimeZone({ storeTimeZone: 'Nope/Nowhere' }), 'UTC');
+
+  assert.deepEqual(storeDateTimeParts(new Date('2026-12-07T14:05:00.000Z'), 'America/New_York'),
+    { date: '2026-12-07', hour: 9, minute: 5 });
+  assert.deepEqual(storeDateTimeParts(new Date('2026-12-07T03:15:00.000Z'), 'Asia/Kathmandu'),
+    { date: '2026-12-07', hour: 9, minute: 0 });
+  // The UTC date differs from the store date near midnight.
+  assert.deepEqual(storeDateTimeParts(new Date('2026-12-07T02:00:00.000Z'), 'America/New_York'),
+    { date: '2026-12-06', hour: 21, minute: 0 });
+
+  assert.equal(storeHourStartUtc('2026-12-07', 9, 'UTC')?.toISOString(), '2026-12-07T09:00:00.000Z');
+  assert.equal(storeHourStartUtc('2026-12-07', 9, 'America/New_York')?.toISOString(), '2026-12-07T14:00:00.000Z');
+  assert.equal(storeHourStartUtc('2026-12-07', 9, 'Asia/Kathmandu')?.toISOString(), '2026-12-07T03:15:00.000Z');
+  // Spring forward 2026-03-08 in New York: 02:00 does not exist, 03:00 is EDT.
+  assert.equal(storeHourStartUtc('2026-03-08', 2, 'America/New_York'), null);
+  assert.equal(storeHourStartUtc('2026-03-08', 3, 'America/New_York')?.toISOString(), '2026-03-08T07:00:00.000Z');
+  // Fall back 2026-11-01: the first 01:00 (EDT) starts the ambiguous hour.
+  assert.equal(storeHourStartUtc('2026-11-01', 1, 'America/New_York')?.toISOString(), '2026-11-01T05:00:00.000Z');
+  assert.equal(storeHourStartUtc('2026-11-01', 2, 'America/New_York')?.toISOString(), '2026-11-01T07:00:00.000Z');
+  assert.equal(storeHourStartUtc('2026-13-01', 9, 'UTC'), null);
+  assert.equal(storeHourStartUtc('2026-12-07', 24, 'UTC'), null);
+
+  assert.deepEqual(normalizeAssignmentHours([9, 9, 10]), [9, 10]);
+  assert.deepEqual(normalizeAssignmentHours([23, 0]), [0, 23]);
+  assert.equal(normalizeAssignmentHours([24]), null);
+  assert.equal(normalizeAssignmentHours([-1]), null);
+  assert.equal(normalizeAssignmentHours([1.5]), null);
+  assert.equal(normalizeAssignmentHours([]), null);
+  assert.equal(normalizeAssignmentHours('9'), null);
+  assert.equal(normalizeAssignmentHours(undefined), null);
+});
+
+type AssignmentDay = {
+  date: string; timezone: string; version: number; updatedAt: string | null;
+  assignment: { date: string; recorderUid: string } | null;
+  hours: Record<string, string | null>;
+  assignments: Array<{ hour: number; recorderUid: string }>;
+};
+
+const putHours = (token: string, body: unknown) => fetch(`${baseUrl}/api/push/assignments`, {
+  method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+});
+const getDay = async (token: string, date: string): Promise<AssignmentDay> => {
+  const response = await fetch(`${baseUrl}/api/push/assignments?date=${date}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(response.status, 200);
+  return await response.json() as AssignmentDay;
+};
+
+test('bulk per-hour assignment, visibility and unassignment are manager-controlled', async () => {
+  const recorderUid = 'recorder@example.test';
+  const date = '2026-12-14';
+
+  // Recorders cannot write, and malformed hours are rejected.
+  assert.equal((await putHours(recorderToken, { date, hours: [9], recorderUid })).status, 403);
+  assert.equal((await putHours(managerToken, { date, hours: [24], recorderUid })).status, 400);
+  assert.equal((await putHours(managerToken, { date, hours: [-1], recorderUid })).status, 400);
+  assert.equal((await putHours(managerToken, { date, hours: [1.5], recorderUid })).status, 400);
+  assert.equal((await putHours(managerToken, { date, hours: [], recorderUid })).status, 400);
+  assert.equal((await putHours(managerToken, { date, hours: ['9'], recorderUid })).status, 400);
+  assert.equal((await putHours(managerToken, { date, hours: [9], recorderUid: 'manager@example.test' })).status, 400);
+  assert.equal((await fetch(`${baseUrl}/api/push/assignments?date=${date}`)).status, 401);
+
+  const saved = await putHours(managerToken, { date, hours: [10, 9, 9], recorderUid });
+  assert.equal(saved.status, 200);
+  assert.deepEqual((await saved.json() as { assignment: unknown }).assignment,
+    { date, hours: [9, 10], recorderUid });
+
+  const asManager = await getDay(managerToken, date);
+  assert.equal(asManager.hours['9'], recorderUid);
+  assert.equal(asManager.hours['10'], recorderUid);
+  assert.equal(asManager.hours['8'], null);
+  assert.equal(asManager.assignment, null);
+  assert.deepEqual(asManager.assignments, [
+    { hour: 9, recorderUid }, { hour: 10, recorderUid },
+  ]);
+  assert.ok(asManager.version >= 1);
+
+  // Another recorder sees none of it; the assigned recorder sees only theirs.
+  // (Re-login: the second recorder's original test token has expired by now.)
+  recorder2Token = await login('recorder2@example.test', 'recorder2-password');
+  const asOther = await getDay(recorder2Token, date);
+  assert.equal(asOther.hours['9'], null);
+  assert.deepEqual(asOther.assignments, []);
+  assert.equal(asOther.assignment, null);
+  const asAssigned = await getDay(recorderToken, date);
+  assert.equal(asAssigned.hours['9'], recorderUid);
+  assert.equal(asAssigned.hours['10'], recorderUid);
+
+  // Unassigning one hour leaves the neighbouring hour untouched.
+  const cleared = await putHours(managerToken, { date, hours: [9], recorderUid: null });
+  assert.equal(cleared.status, 200);
+  assert.deepEqual((await cleared.json() as { assignment: unknown }).assignment,
+    { date, hours: [9], recorderUid: null });
+  const afterClear = await getDay(managerToken, date);
+  assert.equal(afterClear.hours['9'], null);
+  assert.equal(afterClear.hours['10'], recorderUid);
+});
+
+test('daily compat PUT still assigns all 24 hours and clears the whole day', async () => {
+  const recorderUid = 'recorder2@example.test';
+  const date = '2026-12-15';
+
+  const saved = await putHours(managerToken, { date, recorderUid });
+  assert.equal(saved.status, 200);
+  assert.deepEqual((await saved.json() as { assignment: unknown }).assignment, { date, recorderUid });
+
+  const loaded = await getDay(managerToken, date);
+  assert.deepEqual(loaded.assignment, { date, recorderUid });
+  assert.equal(loaded.assignments.length, 24);
+  assert.ok([...Array(24).keys()].every(hour => loaded.hours[String(hour)] === recorderUid));
+
+  const cleared = await putHours(managerToken, { date, recorderUid: null });
+  assert.equal(cleared.status, 200);
+  assert.equal((await cleared.json() as { assignment: unknown }).assignment, null);
+  const afterClear = await getDay(managerToken, date);
+  assert.deepEqual(afterClear.assignments, []);
+  assert.equal(afterClear.assignment, null);
+});
+
+test('a stale expectedVersion is rejected with 409 and changes nothing', async () => {
+  const date = '2026-12-17';
+  const recorderUid = 'recorder@example.test';
+
+  const before = await getDay(managerToken, date);
+  assert.equal(before.version, 0);
+
+  assert.equal((await putHours(managerToken, { date, hours: [9], recorderUid, expectedVersion: 'soon' })).status, 400);
+  assert.equal((await putHours(managerToken, { date, hours: [9], recorderUid, expectedVersion: -1 })).status, 400);
+
+  // A writer with the loaded version succeeds; replaying it must not.
+  const first = await putHours(managerToken, { date, hours: [9], recorderUid, expectedVersion: before.version });
+  assert.equal(first.status, 200);
+  const firstVersion = (await first.json() as { version: number }).version;
+  assert.equal(firstVersion, before.version + 1);
+
+  const replay = await putHours(managerToken, { date, hours: [10], recorderUid: 'recorder2@example.test', expectedVersion: before.version });
+  assert.equal(replay.status, 409);
+  assert.equal((await replay.json() as { version: number }).version, firstVersion);
+
+  const loaded = await getDay(managerToken, date);
+  assert.equal(loaded.hours['9'], recorderUid);
+  assert.equal(loaded.hours['10'], null);
+  assert.equal(loaded.version, firstVersion);
+
+  // The `version` alias is the same guard, and omitting it keeps daily
+  // compat writes working without a view version.
+  assert.equal((await putHours(managerToken, { date, hours: [10], recorderUid, version: firstVersion })).status, 200);
+  assert.equal((await putHours(managerToken, { date, hours: [11], recorderUid })).status, 200);
+  assert.equal((await getDay(managerToken, date)).hours['11'], recorderUid);
+});
+
+test('reminder sweep targets the recorder assigned to the current store hour', async () => {
+  process.env.STORE_TIMEZONE = 'America/New_York';
+  try {
+    const date = '2026-12-16';
+    assert.equal((await putHours(managerToken, { date, hours: [9], recorderUid: 'recorder@example.test' })).status, 200);
+    assert.equal((await putHours(managerToken, { date, hours: [10], recorderUid: 'recorder2@example.test' })).status, 200);
+    assert.equal((await putHours(managerToken, { date, hours: [12], recorderUid: 'recorder@example.test' })).status, 200);
+    const loaded = await getDay(managerToken, date);
+    assert.equal(loaded.timezone, 'America/New_York');
+
+    const stamp = Math.floor(Date.parse('2026-12-16T12:00:00.000Z') / 1000);
+    users.get('recorder@example.test')!.stamp = stamp;
+    users.get('recorder2@example.test')!.stamp = stamp;
+
+    // 14:05Z is 09:05 in New York: hour 9 belongs to the first recorder.
+    await setClock('2026-12-16T14:05:00.000Z');
+    let body = await (await sweep()).json() as { sent: number; hourly: number; assignments: number };
+    assert.equal(body.assignments, 1);
+    assert.equal(body.hourly, 1);
+    assert.equal(sentPushes.at(-1)!.endpoint, recorderEndpoint);
+
+    // The 15-minute follow-up goes to that same hour's recorder.
+    await setClock('2026-12-16T14:16:00.000Z');
+    body = await (await sweep()).json() as { sent: number; hourly: number; assignments: number };
+    assert.equal(body.sent, 1);
+    assert.equal(sentPushes.at(-1)!.endpoint, recorderEndpoint);
+    assert.equal(sentPushes.at(-1)!.payload.kind, 'follow-up');
+
+    // 15:05Z is 10:05 store time: hour 10 belongs to the second recorder,
+    // even though the UTC hour is 15.
+    await setClock('2026-12-16T15:05:00.000Z');
+    body = await (await sweep()).json() as { sent: number; hourly: number; assignments: number };
+    assert.equal(body.hourly, 1);
+    assert.equal(sentPushes.at(-1)!.endpoint, recorder2Endpoint);
+
+    // 11:00 store hour is unassigned: no reminder at all.
+    await setClock('2026-12-16T16:05:00.000Z');
+    const beforeSends = sentPushes.length;
+    body = await (await sweep()).json() as { sent: number; hourly: number; assignments: number };
+    assert.equal(body.assignments, 0);
+    assert.equal(body.sent, 0);
+    assert.equal(sentPushes.length, beforeSends);
+
+    // Hour 12 is assigned but already uploaded by the other recorder.
+    sessions.set('33333333-3333-4333-8333-333333333333', {
+      id: '33333333-3333-4333-8333-333333333333', account_uid: 'recorder2@example.test', device_id: deviceId,
+      hour_slot: '2026-12-16T17:00:00.000Z', recording_status: 'finalized', sync_status: 'pending',
+      snapshot_version: 1, finalized_at: new Date(), finalization_reason: 'finish', sync_completed_at: null,
+      wrapped_key: 'W'.repeat(342), iv: 'I'.repeat(16), ciphertext: 'C'.repeat(87_403),
+      envelope_version: 1, key_wraps: null, uploaded_at: new Date(), updated_at: new Date(),
+    });
+    await setClock('2026-12-16T17:05:00.000Z');
+    const suppressed = await (await sweep()).json() as { sent: number; suppressed: number; assignments: number };
+    assert.equal(suppressed.assignments, 1);
+    assert.equal(suppressed.suppressed, 1);
+    assert.equal(suppressed.sent, 0);
+    assert.equal(sentPushes.length, beforeSends);
+  } finally {
+    delete process.env.STORE_TIMEZONE;
+  }
 });
