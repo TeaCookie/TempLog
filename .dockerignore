@@ -1,3 +1,8 @@
 node_modules
 dist
 .git
+.worktrees
+.agents
+proofs
+docs
+.github
