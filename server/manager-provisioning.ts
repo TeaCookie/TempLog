@@ -26,6 +26,13 @@ export type ProvisionManagerOptions = {
   isOwner?: boolean;
 };
 
+// PowerShell drops the `--` separator before npm.ps1 runs, so npm treats
+// `--owner` as its own unknown config flag and discards it, while bare
+// positional words (`owner`) are forwarded. Accept both forms.
+export function isOwnerProvisionFlag(flag: string | undefined): boolean {
+  return flag === '--owner' || flag === 'owner';
+}
+
 /**
  * Provision a manager account. Owner designation is sticky: re-provisioning the
  * current owner without `isOwner` never clears the flag, and flagging a second

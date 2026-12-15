@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import { getApps, initializeApp, cert } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
-import { provisionManager, revokeManager } from './manager-provisioning.js';
+import { isOwnerProvisionFlag, provisionManager, revokeManager } from './manager-provisioning.js';
 import { ensureSecurityEventSchema, recordSecurityEvent } from './security-events.js';
 import {
   attachOwnerMasterRecoveryEnvelope,
@@ -17,9 +17,9 @@ import {
 const { Pool } = pg;
 const [action, uid, flag] = process.argv.slice(2);
 const ACTIONS = ['provision', 'revoke', 'attach-master', 'verify-owner', 'reconcile-owner', 'verify-recorder'];
-const USAGE = 'Usage: npm run manager:access -- <provision|revoke|attach-master|verify-owner|reconcile-owner|verify-recorder> <firebase-uid> [--owner|<envelope-file>]';
+const USAGE = 'Usage: npm run manager:access -- <provision|revoke|attach-master|verify-owner|reconcile-owner|verify-recorder> <firebase-uid> [owner|--owner|<envelope-file>]';
 if (!ACTIONS.includes(action) || !uid ||
-  (flag !== undefined && action === 'provision' && flag !== '--owner') ||
+  (flag !== undefined && action === 'provision' && !isOwnerProvisionFlag(flag)) ||
   (flag !== undefined && action !== 'provision' && action !== 'attach-master') ||
   (action === 'attach-master' && !flag)) {
   throw new Error(USAGE);
@@ -47,7 +47,7 @@ try {
   await database.query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS is_owner BOOLEAN NOT NULL DEFAULT FALSE');
   await database.query('CREATE UNIQUE INDEX IF NOT EXISTS app_users_single_owner_uidx ON app_users (is_owner) WHERE is_owner');
   if (action === 'provision') {
-    const manager = await provisionManager(auth, database, uid, { isOwner: flag === '--owner' }, recordEvent);
+    const manager = await provisionManager(auth, database, uid, { isOwner: isOwnerProvisionFlag(flag) }, recordEvent);
     if (manager.isOwner) {
       // Provisioning captures the advance exceptional-recovery agreement and
       // disclosure (spec 7.2); recovery is gated on this record server-side.

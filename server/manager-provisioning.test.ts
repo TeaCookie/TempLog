@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { provisionManager, revokeManager } from './manager-provisioning.js';
+import { isOwnerProvisionFlag, provisionManager, revokeManager } from './manager-provisioning.js';
 
 function fakeDatabase() {
   const assignments = new Map<string, { email: string; role: string; active: boolean; isOwner: boolean }>();
@@ -43,6 +43,14 @@ function fakeAuth(identities: Map<string, { uid: string; email?: string; disable
     return identity;
   } };
 }
+
+test('owner provision flag accepts --owner and the bare owner word that survives PowerShell npm', () => {
+  assert.equal(isOwnerProvisionFlag('--owner'), true);
+  assert.equal(isOwnerProvisionFlag('owner'), true);
+  assert.equal(isOwnerProvisionFlag(undefined), false);
+  assert.equal(isOwnerProvisionFlag(''), false);
+  assert.equal(isOwnerProvisionFlag('--bogus'), false);
+});
 
 test('provider provisioning verifies Firebase identity and supports multiple equal managers', async () => {
   const database = fakeDatabase();
