@@ -282,7 +282,9 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
       resetUnlockBackoff(backoffStorage, created.identity?.managerIdentityId ?? 'current-admin-key');
       // storedKey state is still null in this closure on first setup, so
       // pass the just-created public key explicitly (see accept below).
-      acceptUnlockedPrivateKey(privatePem, publicKeyPem);
+      // Await pair verification so the recovery-key print screen only
+      // follows a proven unlock.
+      await acceptUnlockedPrivateKey(privatePem, publicKeyPem);
       setRecoveryKeyToPrint(recoveryKey);
       setPassphrase('');
       setConfirmation('');
@@ -563,6 +565,9 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
       <section className="admin-key" aria-label="Admin key vault">
         <h2>Admin encryption key</h2>
         <p role="status">{status}</p>
+        {keyLoadFailed && (
+          <button type="button" onClick={() => window.location.reload()}>Retry loading admin key</button>
+        )}
       </section>
     );
   }

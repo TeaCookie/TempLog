@@ -20,8 +20,15 @@ the owner Firebase account exists (email/password plus phone for SMS MFA).
    and `owner.bootstrapped` security events:
 
    ```bash
-   npm run manager:access -- provision <owner-firebase-uid> --owner
+   npm run manager:access -- provision <owner-firebase-uid> owner
    ```
+
+   Use the bare word `owner`, not `--owner`, when running through npm in
+   PowerShell: PowerShell drops the `--` separator before npm.ps1 runs, so
+   npm treats `--owner` as its own unknown config flag and discards it
+   (the command then provisions a plain manager with no warning beyond an
+   easily missed npm notice). Both forms are accepted by the CLI; `--owner`
+   works in cmd/POSIX shells and via direct `npx tsx` invocation.
 
 2. The owner signs in with email/password and completes SMS MFA, then opens
    the admin key page and creates their cryptographic identity: they choose
@@ -77,7 +84,7 @@ For a company whose manager account and identity predate the owner model:
    provisioning command; re-provisioning keeps existing assignments):
 
    ```bash
-   npm run manager:access -- provision <existing-manager-firebase-uid> --owner
+   npm run manager:access -- provision <existing-manager-firebase-uid> owner
    ```
 
 2. Reconcile the existing identity with that designation. This fixes a
