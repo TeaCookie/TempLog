@@ -4,14 +4,18 @@ import {
   ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY,
   MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY,
   extractFingerprints,
-  fingerprintSetMatches,
   normalizeFingerprint,
-  parsePinnedManagerKeys,
-  pinnedManagerKeysMatch,
   serializePinnedManagerKeys,
   type PinnedManagerKey,
 } from './admin-key-crypto';
 import { getManagerKeyId, type SessionKeyRecipient } from './session-crypto';
+import {
+  WAITING_FOR_SIGN_IN_MESSAGE,
+  evaluateFingerprintVerification,
+  planManagerKeyLoad,
+  trustStateForDownloadedKeys,
+  type KeyTrustStatus,
+} from './key-trust-state';
 
 /**
  * Manager public-key trust for the recorder form (issue #68 extraction,
@@ -20,13 +24,25 @@ import { getManagerKeyId, type SessionKeyRecipient } from './session-crypto';
  * session encryption depends on; the session hook only calls
  * `getUploadRecipients(token)`. When verification is not required, the
  * downloaded manager list is cached for the app session.
+ *
+ * Issue #121: after SMS MFA the API token can lag the mounted form, so
+ * a missing token is a recoverable `loading` wait that re-probes until
+ * sign-in is ready (never the old dead-end error with no entry field).
+ * Pure trust decisions live in key-trust-state.ts.
  */
 
-export type KeyTrustStatus = 'loading' | 'unverified' | 'trusted' | 'changed' | 'error';
+export type { KeyTrustStatus } from './key-trust-state';
 
 export type DownloadedManagerKey = { managerIdentityId: string; publicKeyPem: string; keyId: string };
 
 let cachedManagers: SessionKeyRecipient[] | undefined;
+
+/** How often the token-waiting loop re-probes getApiToken() after SMS MFA. */
+const TOKEN_WAIT_INTERVAL_MS = 1000;
+
+function waitForTokenRetry(): Promise<void> {
+  return new Promise((resolve) => { setTimeout(resolve, TOKEN_WAIT_INTERVAL_MS); });
+}
 
 export function useAdminKeyTrust(requireKeyVerification: boolean) {
   const [managers, setManagers] = useState<DownloadedManagerKey[]>([]);
@@ -35,6 +51,7 @@ export function useAdminKeyTrust(requireKeyVerification: boolean) {
     requireKeyVerification ? 'loading' : 'trusted',
   );
   const [keyTrustMessage, setKeyTrustMessage] = useState('');
+  const [loadAttempt, setLoadAttempt] = useState(0);
 
   // Latest trust state for the stable getUploadRecipients callback below.
   const managersRef = useRef(managers);
@@ -47,8 +64,19 @@ export function useAdminKeyTrust(requireKeyVerification: boolean) {
     let active = true;
     void (async () => {
       try {
-        const token = await getApiToken();
-        if (!token) throw new Error('Sign-in is required to verify the manager key.');
+        // Delayed token after SMS MFA: stay in `loading` and keep
+        // re-probing while mounted instead of failing dead-end. The
+        // form only mounts for a signed-in recorder, so waiting here
+        // ends as soon as Firebase/local auth publishes the token.
+        let token = await getApiToken();
+        while (active && planManagerKeyLoad(token).action === 'wait-for-token') {
+          setKeyTrustStatus('loading');
+          setKeyTrustMessage(WAITING_FOR_SIGN_IN_MESSAGE);
+          await waitForTokenRetry();
+          if (!active) return;
+          token = await getApiToken();
+        }
+        if (!active || !token) return;
         const response = await fetch('/api/readings/public-key', {
           headers: { Authorization: `Bearer ${token}` },
           cache: 'no-store',
@@ -77,22 +105,13 @@ export function useAdminKeyTrust(requireKeyVerification: boolean) {
         cachedManagers = downloaded.map(manager => ({
           managerIdentityId: manager.managerIdentityId, publicKeyPem: manager.publicKeyPem, keyId: manager.keyId,
         }));
-        const pinned = parsePinnedManagerKeys(localStorage.getItem(MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY));
-        const legacyPinned = localStorage.getItem(ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY);
-        if (pinned.length) {
-          if (pinnedManagerKeysMatch(pinned, downloaded)) {
-            setKeyTrustStatus('trusted');
-            setKeyTrustMessage('This device has already verified the full manager fingerprint set.');
-          } else {
-            setKeyTrustStatus('changed');
-            setKeyTrustMessage('The manager fingerprint set offered by the server has changed since this device trusted it. Get the new set from your managers through a separate trusted channel and enter it below. If nobody told you about a change, stop and contact your manager before continuing.');
-          }
-        } else {
-          setKeyTrustStatus('unverified');
-          setKeyTrustMessage(legacyPinned
-            ? 'This device verified a single manager key previously. Get the full current fingerprint set from your managers through a separate trusted channel, then enter every value below.'
-            : 'Get the full manager fingerprint set from your managers through a separate trusted channel, then enter every value below.');
-        }
+        const trust = trustStateForDownloadedKeys(
+          downloaded,
+          localStorage.getItem(MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY),
+          localStorage.getItem(ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY),
+        );
+        setKeyTrustStatus(trust.status);
+        setKeyTrustMessage(trust.message);
       } catch (error) {
         if (!active) return;
         setKeyTrustStatus('error');
@@ -100,7 +119,14 @@ export function useAdminKeyTrust(requireKeyVerification: boolean) {
       }
     })();
     return () => { active = false; };
-  }, [requireKeyVerification]);
+  }, [requireKeyVerification, loadAttempt]);
+
+  /** Re-run the public-key load (panel Retry in the error state); never pins or trusts by itself. */
+  const retryManagerKeyLoad = useCallback(() => {
+    setKeyTrustStatus('loading');
+    setKeyTrustMessage('');
+    setLoadAttempt((attempt) => attempt + 1);
+  }, []);
 
   function verifyAdminPublicKey(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -108,8 +134,9 @@ export function useAdminKeyTrust(requireKeyVerification: boolean) {
     const current: PinnedManagerKey[] = managers.map(manager => ({
       managerIdentityId: manager.managerIdentityId, keyId: manager.keyId,
     }));
-    if (!fingerprintSetMatches(entered, current.map(manager => manager.keyId))) {
-      setKeyTrustMessage('The entered fingerprints do not match the full manager set offered by the server. Check the values your manager gave you and try again. Do not copy fingerprints from this device: that would prove nothing.');
+    const outcome = evaluateFingerprintVerification(entered, current.map(manager => manager.keyId));
+    if (!outcome.accepted) {
+      setKeyTrustMessage(outcome.message);
       return;
     }
     try {
@@ -161,6 +188,7 @@ export function useAdminKeyTrust(requireKeyVerification: boolean) {
     keyTrustStatus,
     keyTrustMessage,
     verifyAdminPublicKey,
+    retryManagerKeyLoad,
     getUploadRecipients,
   };
 }

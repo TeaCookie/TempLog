@@ -1,0 +1,72 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { serializePinnedManagerKeys } from './admin-key-crypto';
+import {
+  FINGERPRINT_SET_MISMATCH_MESSAGE,
+  MANAGER_KEYS_NOT_LOADED_MESSAGE,
+  WAITING_FOR_SIGN_IN_MESSAGE,
+  evaluateFingerprintVerification,
+  fingerprintEntryReachable,
+  planManagerKeyLoad,
+  trustStateForDownloadedKeys,
+} from './key-trust-state';
+
+const DEAD_END_MESSAGE = 'Sign-in is required to verify the manager key.';
+
+test('missing API token after SMS MFA waits for sign-in instead of dead-ending', () => {
+  // The reported #121 flow: SMS 2FA completed but getApiToken() has no
+  // token yet when the key-trust hook first probes. That must plan a
+  // recoverable wait, never the old error with no entry field.
+  assert.deepEqual(planManagerKeyLoad(null), { action: 'wait-for-token' });
+  assert.deepEqual(planManagerKeyLoad('token'), { action: 'fetch' });
+  assert.notEqual(WAITING_FOR_SIGN_IN_MESSAGE, DEAD_END_MESSAGE);
+  assert.equal(WAITING_FOR_SIGN_IN_MESSAGE.includes(DEAD_END_MESSAGE), false);
+  assert.match(WAITING_FOR_SIGN_IN_MESSAGE, /sign-in/i);
+});
+
+test('fingerprint entry stays reachable in loading and error states', () => {
+  for (const status of ['loading', 'unverified', 'changed', 'error'] as const) {
+    assert.equal(fingerprintEntryReachable(status), true, status);
+  }
+  assert.equal(fingerprintEntryReachable('trusted'), false);
+});
+
+test('downloaded keys trust only against the complete pinned set', () => {
+  const owner = { managerIdentityId: 'manager-owner', keyId: 'A'.repeat(64) };
+  const second = { managerIdentityId: 'manager-second', keyId: 'B'.repeat(64) };
+  const pinned = serializePinnedManagerKeys([owner, second]);
+
+  assert.equal(trustStateForDownloadedKeys([owner, second], pinned, null).status, 'trusted');
+  // Added, removed, or rotated managers must re-verify, never auto-trust.
+  assert.equal(trustStateForDownloadedKeys([owner], pinned, null).status, 'changed');
+  assert.equal(
+    trustStateForDownloadedKeys([owner, { managerIdentityId: 'manager-second', keyId: 'C'.repeat(64) }], pinned, null).status,
+    'changed',
+  );
+  // First use on this device (new or legacy account) requires entry.
+  assert.equal(trustStateForDownloadedKeys([owner, second], null, null).status, 'unverified');
+  const legacy = trustStateForDownloadedKeys([owner, second], null, 'legacy-pin');
+  assert.equal(legacy.status, 'unverified');
+  assert.match(legacy.message, /single manager key previously/);
+});
+
+test('verification before keys load is actionable and never pins a partial set', () => {
+  const owner = 'A'.repeat(64);
+  const second = 'B'.repeat(64);
+
+  const notLoaded = evaluateFingerprintVerification([owner, second], []);
+  assert.deepEqual(notLoaded, { accepted: false, message: MANAGER_KEYS_NOT_LOADED_MESSAGE });
+  assert.equal(MANAGER_KEYS_NOT_LOADED_MESSAGE.includes(DEAD_END_MESSAGE), false);
+
+  // Missing one manager or substituting a key never verifies (#69 full-set rule).
+  assert.deepEqual(evaluateFingerprintVerification([owner], [owner, second]), {
+    accepted: false,
+    message: FINGERPRINT_SET_MISMATCH_MESSAGE,
+  });
+  assert.equal(evaluateFingerprintVerification([owner, 'C'.repeat(64)], [owner, second]).accepted, false);
+  assert.equal(evaluateFingerprintVerification([], [owner]).accepted, false);
+
+  // The complete current set, in any order, verifies.
+  assert.deepEqual(evaluateFingerprintVerification([second, owner], [owner, second]), { accepted: true });
+  assert.deepEqual(evaluateFingerprintVerification([owner], [owner]), { accepted: true });
+});
