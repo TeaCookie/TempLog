@@ -1,6 +1,7 @@
 import { deleteApp, getApp, getApps, initializeApp } from 'firebase/app';
 import { createSmsMfaEnrollment, type RecorderMfaStep, type SmsMfaStep } from './recorder-mfa.js';
 import {
+  confirmPasswordReset as firebaseConfirmPasswordReset,
   getAuth,
   inMemoryPersistence,
   getMultiFactorResolver,
@@ -11,10 +12,17 @@ import {
   PhoneMultiFactorGenerator,
   RecaptchaVerifier,
   sendEmailVerification,
+  sendPasswordResetEmail as firebaseSendPasswordResetEmail,
   setPersistence,
   signInWithEmailAndPassword,
   signOut,
+  verifyPasswordResetCode as firebaseVerifyPasswordResetCode,
 } from 'firebase/auth';
+import {
+  createPasswordResetService,
+  passwordResetRedirectUrl,
+  type PasswordResetAdapter,
+} from './password-reset.js';
 
 export type SignedInUser = { uid: string; email: string; role: 'manager' | 'recorder'; sessionExpiresAt: number };
 
@@ -296,4 +304,88 @@ export function observeUser(callback: (user: SignedInUser | null) => void): () =
 export async function getApiToken(): Promise<string | null> {
   if (useFakeProvider) return localStorage.getItem(fakeTokenKey);
   return firebaseAuth().currentUser?.getIdToken() ?? null;
+}
+
+// Self-service login password reset (#122). Client-only: no server
+// endpoint. The Firebase adapter sends the provider reset email with the
+// app origin as the continue URL; confirming a code changes only the
+// Firebase login password. It never touches the cryptographic passphrase,
+// recovery keys, manager identities, or session-key envelopes, and SMS MFA
+// enrollment is unchanged, so sign-in still requires the SMS second factor.
+const firebasePasswordResetAdapter: PasswordResetAdapter = {
+  sendPasswordResetEmail: (email, redirectUrl) =>
+    firebaseSendPasswordResetEmail(firebaseAuth(), email, { url: redirectUrl, handleCodeInApp: false }),
+  verifyPasswordResetCode: (oobCode) => firebaseVerifyPasswordResetCode(firebaseAuth(), oobCode),
+  confirmPasswordReset: (oobCode, newPassword) =>
+    firebaseConfirmPasswordReset(firebaseAuth(), oobCode, newPassword),
+};
+
+// Local test seam for the fake provider (local development only; the
+// server refuses the fake provider in production). There is no mail
+// transport and, by design, no server endpoint to apply a new password to,
+// so this adapter only models the reset-link lifecycle (single-use codes
+// with expiry) in localStorage. The deployed Firebase path above is the
+// authoritative reset; the injected-adapter tests in
+// password-reset.test.ts model a provider account store end to end.
+const fakePasswordResetCodesKey = 'templog.fake-password-reset-codes';
+type FakePasswordResetRecord = { email: string; expiresAt: number; used: boolean };
+
+function readFakePasswordResetCodes(): Record<string, FakePasswordResetRecord> {
+  try {
+    return JSON.parse(localStorage.getItem(fakePasswordResetCodesKey) ?? '{}') as Record<string, FakePasswordResetRecord>;
+  } catch {
+    return {};
+  }
+}
+
+function writeFakePasswordResetCodes(codes: Record<string, FakePasswordResetRecord>): void {
+  localStorage.setItem(fakePasswordResetCodesKey, JSON.stringify(codes));
+}
+
+function fakePasswordResetError(code: string): Error {
+  return Object.assign(new Error(code), { code });
+}
+
+const fakePasswordResetAdapter: PasswordResetAdapter = {
+  async sendPasswordResetEmail(email) {
+    const codes = readFakePasswordResetCodes();
+    codes[crypto.randomUUID()] = { email, expiresAt: Date.now() + 60 * 60 * 1000, used: false };
+    writeFakePasswordResetCodes(codes);
+  },
+  async verifyPasswordResetCode(oobCode) {
+    const record = readFakePasswordResetCodes()[oobCode];
+    if (!record || record.used) throw fakePasswordResetError('auth/invalid-action-code');
+    if (record.expiresAt <= Date.now()) throw fakePasswordResetError('auth/expired-action-code');
+    return record.email;
+  },
+  async confirmPasswordReset(oobCode) {
+    const codes = readFakePasswordResetCodes();
+    const record = codes[oobCode];
+    if (!record || record.used) throw fakePasswordResetError('auth/invalid-action-code');
+    if (record.expiresAt <= Date.now()) throw fakePasswordResetError('auth/expired-action-code');
+    codes[oobCode] = { ...record, used: true };
+    writeFakePasswordResetCodes(codes);
+  },
+};
+
+function passwordResetService() {
+  const origin = typeof window === 'undefined' ? 'http://localhost:3000' : window.location.origin;
+  return createPasswordResetService(
+    useFakeProvider ? fakePasswordResetAdapter : firebasePasswordResetAdapter,
+    { redirectUrl: passwordResetRedirectUrl(origin) },
+  );
+}
+
+// Returns the identical non-enumerating confirmation whether or not the
+// email belongs to a manager or recorder account.
+export async function sendPasswordResetEmail(email: string): Promise<{ message: string }> {
+  return passwordResetService().requestPasswordReset(email);
+}
+
+export async function verifyPasswordResetLink(oobCode: string): Promise<{ email: string }> {
+  return passwordResetService().verifyResetLink(oobCode);
+}
+
+export async function completePasswordReset(oobCode: string, newPassword: string): Promise<void> {
+  await passwordResetService().completePasswordReset(oobCode, newPassword);
 }

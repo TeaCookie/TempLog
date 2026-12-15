@@ -4,7 +4,8 @@ import './style.css';
 import { PushProof } from './push/PushProof';
 import { AdminKeySetup } from './readings/AdminKeySetup';
 import { ManagerDashboard } from './readings/ManagerDashboard';
-import { beginManagerSmsEnrollment, completeManagerSmsEnrollment, observeUser, sendManagerSmsEnrollment, signIn, signOutUser, SmsEnrollmentRequired, SmsSecondFactorRequired, type SignedInUser } from './auth';
+import { beginManagerSmsEnrollment, completeManagerSmsEnrollment, completePasswordReset, observeUser, sendManagerSmsEnrollment, sendPasswordResetEmail, signIn, signOutUser, SmsEnrollmentRequired, SmsSecondFactorRequired, verifyPasswordResetLink, type SignedInUser } from './auth';
+import { PASSWORD_RESET_LINK_GUIDANCE_MESSAGE, parsePasswordResetLink, PasswordResetLinkError } from './password-reset';
 import { ReadingForm } from './readings/ReadingForm';
 
 function App() {
@@ -26,6 +27,15 @@ function App() {
   const [managerEnrollStep, setManagerEnrollStep] = React.useState<'email' | 'sms' | null>(null);
   const [managerEnrollStatus, setManagerEnrollStatus] = React.useState('');
   const [managerEnrollBusy, setManagerEnrollBusy] = React.useState(false);
+  const [forgotPasswordOpen, setForgotPasswordOpen] = React.useState(false);
+  const [forgotEmail, setForgotEmail] = React.useState('');
+  const [forgotStatus, setForgotStatus] = React.useState('');
+  const [forgotBusy, setForgotBusy] = React.useState(false);
+  const [resetLinkCode, setResetLinkCode] = React.useState<string | null>(null);
+  const [resetLinkEmail, setResetLinkEmail] = React.useState('');
+  const [resetNewPassword, setResetNewPassword] = React.useState('');
+  const [resetStatus, setResetStatus] = React.useState('');
+  const [resetBusy, setResetBusy] = React.useState(false);
 
   React.useEffect(() => {
     const stopObserving = observeUser((signedInUser) => {
@@ -48,6 +58,40 @@ function App() {
       active = false;
       stopObserving();
     };
+  }, []);
+
+  // A reset link that lands back in the app (custom action URL) carries
+  // mode=resetPassword and oobCode. Verify it once, then strip the code
+  // from the URL so it does not linger in history or referrers. The
+  // default Firebase-hosted reset page completes the reset itself and
+  // continues back to this origin; expired or used codes there are
+  // reported by Firebase, and the same guidance is shown here.
+  React.useEffect(() => {
+    const link = parsePasswordResetLink(window.location.search);
+    if (!link) return;
+    setResetLinkCode(link.oobCode);
+    let active = true;
+    const stripResetLinkFromUrl = () => {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('mode');
+      url.searchParams.delete('oobCode');
+      url.searchParams.delete('apiKey');
+      url.searchParams.delete('lang');
+      window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    };
+    void verifyPasswordResetLink(link.oobCode)
+      .then(({ email }) => {
+        if (!active) return;
+        setResetLinkEmail(email);
+        stripResetLinkFromUrl();
+      })
+      .catch(() => {
+        if (!active) return;
+        setResetLinkCode(null);
+        setResetStatus(PASSWORD_RESET_LINK_GUIDANCE_MESSAGE);
+        stripResetLinkFromUrl();
+      });
+    return () => { active = false; };
   }, []);
 
   React.useEffect(() => {
@@ -81,6 +125,46 @@ function App() {
       } else {
         setAuthError(error instanceof Error ? error.message : 'Sign-in failed');
       }
+    }
+  }
+
+  async function submitForgotPassword(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setForgotStatus('');
+    setForgotBusy(true);
+    try {
+      // Identical confirmation for manager and recorder accounts, and for
+      // emails with no account, so this cannot be used to enumerate users.
+      const result = await sendPasswordResetEmail(forgotEmail);
+      setForgotStatus(result.message);
+    } catch (error) {
+      setForgotStatus(error instanceof Error ? error.message : 'We could not send the password reset email right now. Try again later.');
+    } finally {
+      setForgotBusy(false);
+    }
+  }
+
+  async function submitResetPassword(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!resetLinkCode) return;
+    setResetStatus('');
+    setResetBusy(true);
+    try {
+      await completePasswordReset(resetLinkCode, resetNewPassword);
+      setResetStatus('Your login password has been updated. Sign in with your new password. Your cryptographic passphrase, recovery key, and SMS verification setup are unchanged.');
+      setResetLinkCode(null);
+      setResetLinkEmail('');
+      setResetNewPassword('');
+    } catch (error) {
+      setResetStatus(error instanceof PasswordResetLinkError
+        ? PASSWORD_RESET_LINK_GUIDANCE_MESSAGE
+        : error instanceof Error ? error.message : PASSWORD_RESET_LINK_GUIDANCE_MESSAGE);
+      if (error instanceof PasswordResetLinkError) {
+        setResetLinkCode(null);
+        setResetLinkEmail('');
+      }
+    } finally {
+      setResetBusy(false);
     }
   }
 
@@ -212,6 +296,43 @@ function App() {
             {authError && <p role="alert">{authError}</p>}
             <button type="submit">{smsRequired ? 'Verify code' : 'Sign in'}</button>
           </form>
+          {resetLinkCode !== null && (
+            <form className="panel stack-form auth-form" aria-label="Reset password" onSubmit={(event) => void submitResetPassword(event)}>
+              <h2>Reset password</h2>
+              {resetLinkEmail
+                ? <p>Choose a new login password for {resetLinkEmail}. This changes only your sign-in password, not your cryptographic passphrase or recovery key. SMS verification is still required when you sign in.</p>
+                : <p>Check your sign-in email, then choose a new login password. This changes only your sign-in password, not your cryptographic passphrase or recovery key.</p>}
+              <label>
+                New login password
+                <input autoComplete="new-password" type="password" value={resetNewPassword} onChange={(event) => setResetNewPassword(event.target.value)} required disabled={resetBusy} />
+              </label>
+              {resetStatus && <p role="status">{resetStatus}</p>}
+              <button type="submit" disabled={resetBusy}>{resetBusy ? 'Working…' : 'Set new password'}</button>
+            </form>
+          )}
+          {resetLinkCode === null && resetStatus && (
+            <div className="panel stack-form auth-form" role="status">
+              <p>{resetStatus}</p>
+              <button type="button" onClick={() => { setForgotPasswordOpen(true); setForgotEmail(resetLinkEmail || email); setForgotStatus(''); }}>
+                Request a new password reset email
+              </button>
+            </div>
+          )}
+          <button type="button" className="enroll-toggle" onClick={() => { setForgotPasswordOpen(!forgotPasswordOpen); if (!forgotPasswordOpen) setForgotEmail(email); setForgotStatus(''); }}>
+            {forgotPasswordOpen ? 'Hide password reset' : 'Forgot password?'}
+          </button>
+          {forgotPasswordOpen && (
+            <form className="panel stack-form auth-form" aria-label="Forgot password" onSubmit={(event) => void submitForgotPassword(event)}>
+              <h2>Forgot password</h2>
+              <p>Enter your account email and we will send a password reset link. This resets only your login password. It does not change your cryptographic passphrase, recovery key, or SMS verification setup.</p>
+              <label>
+                Email
+                <input autoComplete="email" type="email" value={forgotEmail} onChange={(event) => setForgotEmail(event.target.value)} required />
+              </label>
+              {forgotStatus && <p role="status">{forgotStatus}</p>}
+              <button type="submit" disabled={forgotBusy}>{forgotBusy ? 'Working…' : 'Send password reset email'}</button>
+            </form>
+          )}
           <button type="button" className="enroll-toggle" onClick={() => { setManagerEnrollmentOpen(!managerEnrollmentOpen); setManagerEnrollStatus(''); }}>
             {managerEnrollmentOpen ? 'Hide manager SMS enrollment' : 'New manager? Enroll SMS verification'}
           </button>
