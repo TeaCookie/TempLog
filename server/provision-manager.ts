@@ -1,14 +1,28 @@
+import { readFile } from 'node:fs/promises';
 import pg from 'pg';
 import { getApps, initializeApp, cert } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { provisionManager, revokeManager } from './manager-provisioning.js';
 import { ensureSecurityEventSchema, recordSecurityEvent } from './security-events.js';
-import { ensureOwnerRecoverySchema, recordOwnerRecoveryAgreement } from './owner-recovery.js';
+import {
+  attachOwnerMasterRecoveryEnvelope,
+  ensureOwnerRecoverySchema,
+  getOwnerBootstrapStatus,
+  recordOwnerRecoveryAgreement,
+  reconcileLegacyOwner,
+  verifyOwnerBootstrap,
+  verifyRecorderBootstrapState,
+} from './owner-recovery.js';
 
 const { Pool } = pg;
 const [action, uid, flag] = process.argv.slice(2);
-if (!['provision','revoke'].includes(action) || !uid || (flag !== undefined && flag !== '--owner')) {
-  throw new Error('Usage: npm run manager:access -- <provision|revoke> <firebase-uid> [--owner]');
+const ACTIONS = ['provision', 'revoke', 'attach-master', 'verify-owner', 'reconcile-owner', 'verify-recorder'];
+const USAGE = 'Usage: npm run manager:access -- <provision|revoke|attach-master|verify-owner|reconcile-owner|verify-recorder> <firebase-uid> [--owner|<envelope-file>]';
+if (!ACTIONS.includes(action) || !uid ||
+  (flag !== undefined && action === 'provision' && flag !== '--owner') ||
+  (flag !== undefined && action !== 'provision' && action !== 'attach-master') ||
+  (action === 'attach-master' && !flag)) {
+  throw new Error(USAGE);
 }
 const { FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY, DATABASE_URL } = process.env;
 if (!FIREBASE_PROJECT_ID || !FIREBASE_CLIENT_EMAIL || !FIREBASE_PRIVATE_KEY || !DATABASE_URL) {
@@ -41,8 +55,32 @@ try {
       await recordOwnerRecoveryAgreement(database, manager.uid, { recordedBy: 'provisioning-cli' });
     }
     console.log(`Provisioned manager role for ${manager.email} (${manager.uid})${manager.isOwner ? ' as designated owner' : ''}`);
-  } else {
+  } else if (action === 'revoke') {
     const manager = await revokeManager(database, uid, recordEvent);
     console.log(`Revoked manager role for ${manager.email} (${manager.uid})`);
+  } else if (action === 'attach-master') {
+    // Offline operator handoff (issue #123): the file holds only the
+    // ciphertext master-recovery envelope created in the owner browser while
+    // the operator was present. The raw master recovery key never enters
+    // this process, the database, or server configuration.
+    await ensureOwnerRecoverySchema(database);
+    const parsed = JSON.parse(await readFile(flag!, 'utf8')) as { masterEnvelope?: unknown } & Record<string, unknown>;
+    const envelope = parsed.masterEnvelope ?? parsed;
+    const identity = await attachOwnerMasterRecoveryEnvelope(database, uid, envelope, { recordedBy: 'provisioning-cli' });
+    console.log(`Attached master recovery envelope to owner identity ${identity.managerIdentityId} (key ${identity.keyId})`);
+    console.log(JSON.stringify(await getOwnerBootstrapStatus(database, uid)));
+  } else if (action === 'verify-owner') {
+    await ensureOwnerRecoverySchema(database);
+    const status = await verifyOwnerBootstrap(database, uid, 'provisioning-cli');
+    console.log(`Owner bootstrap complete for ${uid} (key ${status.keyId}, agreement ${status.agreementDisclosureVersion})`);
+    console.log(JSON.stringify(status));
+  } else if (action === 'reconcile-owner') {
+    await ensureOwnerRecoverySchema(database);
+    const result = await reconcileLegacyOwner(database, uid, 'provisioning-cli');
+    console.log(`Reconciled legacy owner ${uid}: owner flag ${result.flagFixed ? 'fixed' : 'already correct'}, identity ${result.needsIdentity ? 'still needs setup' : 'present'}`);
+    console.log(JSON.stringify(result.status));
+  } else {
+    const recorder = await verifyRecorderBootstrapState(database, uid);
+    console.log(`Recorder bootstrap verified for ${recorder.uid}: role=${recorder.role}, active=${recorder.active}`);
   }
 } finally { await database.end(); }

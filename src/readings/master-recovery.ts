@@ -57,6 +57,33 @@ export function createMasterRecoveryEnvelope(privateKeyPem: string, masterKey: s
   return createRecoveryEnvelope(privateKeyPem, masterKey);
 }
 
+/**
+ * Create the master-recovery envelope for an existing, unlocked owner
+ * identity during first-owner bootstrap (issue #123). The owner browser runs
+ * this while the operator is present: the raw master key is a runtime value
+ * held only by the operator and never persisted, bundled, or sent anywhere;
+ * only the returned ciphertext envelope leaves the browser, via the operator
+ * attach step (`attach-master` in server/provision-manager.ts).
+ */
+export function createMasterEnvelopeFromPrivateKey(privateKeyPem: string, masterKey: string): Promise<KeyEnvelope> {
+  return createMasterRecoveryEnvelope(privateKeyPem, masterKey);
+}
+
+/**
+ * Build the first owner's initial key material during company provisioning
+ * (issue #123): a fresh RSA-2048 identity, the owner's passphrase envelope, a
+ * new personal recovery key (returned once, for the owner to print), and the
+ * master-recovery envelope under the per-company master recovery key (which
+ * stays in operator custody offline). Same material shape as the exceptional
+ * successor flow; named for the bootstrap entry point.
+ */
+export function createInitialOwnerKeyMaterial(options: {
+  passphrase: string;
+  masterKey: string;
+}): ReturnType<typeof createSuccessorOwnerKeyMaterial> {
+  return createSuccessorOwnerKeyMaterial(options);
+}
+
 /** Unlock a manager private key with the offline master recovery key. A wrong master key fails decryption. */
 export function unlockWithMasterRecoveryKey(envelope: KeyEnvelope, masterKey: string): Promise<string> {
   return unlockWithRecoveryKey(envelope, masterKey);
