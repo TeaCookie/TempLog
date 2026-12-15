@@ -103,6 +103,28 @@ test('provisioning and revocation record significant manager security events whe
   ]);
 });
 
+test('owner provisioning also records the significant owner.bootstrapped event', async () => {
+  const database = fakeDatabase();
+  const recorded: Array<{ action: string; targetUid: string; outcome: string }> = [];
+  const recordEvent = async (event: { action: string; targetUid: string; outcome: string }) => { recorded.push(event); };
+  await provisionManager(
+    { async getUser(uid) { return { uid, email: 'owner@example.test' }; } },
+    database, 'owner-1', { isOwner: true }, recordEvent,
+  );
+  assert.deepEqual(recorded, [
+    { actorUid: null, actorEmail: null, action: 'manager.onboarded', targetUid: 'owner-1', outcome: 'success' },
+    { actorUid: null, actorEmail: null, action: 'owner.bootstrapped', targetUid: 'owner-1', outcome: 'success' },
+  ]);
+
+  // Plain manager provisioning does not emit the bootstrap event.
+  recorded.length = 0;
+  await provisionManager(
+    { async getUser(uid) { return { uid, email: 'manager@example.test' }; } },
+    database, 'manager-9', recordEvent,
+  );
+  assert.deepEqual(recorded.map(event => event.action), ['manager.onboarded']);
+});
+
 test('provider revocation deactivates only manager assignments and rejects missing assignments', async () => {
   const database = fakeDatabase();
   const auth = fakeAuth(new Map([['manager-1', { uid: 'manager-1', email: 'manager@example.test' }]]));

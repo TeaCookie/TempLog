@@ -9,6 +9,7 @@ import {
   isValidKeyEnvelope,
   listCurrentManagerIdentities,
   listStagedWrapsForManager,
+  reconcileLegacyOwnerIdentity,
   validateExpectedKeyHashes,
   writeSecurityEvent,
   type IdentityDatabase,
@@ -127,6 +128,178 @@ export async function getOwnerRecoveryAgreement(
     consentedAt: row.consented_at ? new Date(String(row.consented_at)).toISOString() : '',
     recordedBy: String(row.recorded_by),
   };
+}
+
+export type OwnerBootstrapStatus = {
+  ownerUid: string;
+  isDesignatedOwner: boolean;
+  hasCurrentIdentity: boolean;
+  identityIsOwner: boolean;
+  hasPassphraseEnvelope: boolean;
+  hasRecoveryEnvelope: boolean;
+  hasMasterRecoveryEnvelope: boolean;
+  hasRecoveryAgreement: boolean;
+  agreementDisclosureVersion: string | null;
+  keyId: string | null;
+  setupComplete: boolean;
+  missing: string[];
+};
+
+/**
+ * Verified first-owner bootstrap state (issue #123). Setup is complete only
+ * when every required piece is durably established: the provider-provisioned
+ * owner designation, a current cryptographic identity flagged as owner, its
+ * passphrase and personal-recovery envelopes, the master-recovery envelope
+ * (ciphertext only; the raw master key never reaches the server), and the
+ * versioned advance recovery agreement. Metadata only; never returns secrets.
+ */
+export async function getOwnerBootstrapStatus(
+  database: IdentityDatabase,
+  ownerUid: string,
+): Promise<OwnerBootstrapStatus> {
+  const isDesignatedOwnerFlag = await isDesignatedOwner(database, ownerUid);
+  const identity = await getCurrentIdentityForUser(database, ownerUid);
+  const agreement = await getOwnerRecoveryAgreement(database, ownerUid).catch(() => null);
+  const hasPassphraseEnvelope = Boolean(identity?.passphraseEnvelope.encryptedPrivateKey);
+  const hasRecoveryEnvelope = Boolean(identity?.recoveryEnvelope?.encryptedPrivateKey);
+  const hasMasterRecoveryEnvelope = Boolean(identity?.masterRecoveryEnvelope?.encryptedPrivateKey);
+  const missing: string[] = [];
+  if (!isDesignatedOwnerFlag) missing.push('owner-designation');
+  if (!identity) missing.push('manager-identity');
+  else {
+    if (!identity.isOwner) missing.push('identity-owner-flag');
+    if (!hasPassphraseEnvelope) missing.push('passphrase-envelope');
+    if (!hasRecoveryEnvelope) missing.push('recovery-envelope');
+    if (!hasMasterRecoveryEnvelope) missing.push('master-recovery-envelope');
+  }
+  if (!agreement) missing.push('recovery-agreement');
+  return {
+    ownerUid,
+    isDesignatedOwner: isDesignatedOwnerFlag,
+    hasCurrentIdentity: Boolean(identity),
+    identityIsOwner: identity?.isOwner ?? false,
+    hasPassphraseEnvelope,
+    hasRecoveryEnvelope,
+    hasMasterRecoveryEnvelope,
+    hasRecoveryAgreement: Boolean(agreement),
+    agreementDisclosureVersion: agreement?.disclosureVersion ?? null,
+    keyId: identity?.keyId ?? null,
+    setupComplete: missing.length === 0,
+    missing,
+  };
+}
+
+/**
+ * Attach the ciphertext master-recovery envelope created during the offline
+ * operator handoff (issue #123). The envelope is produced client-side from
+ * the owner's private key under the per-company master recovery key; the raw
+ * master key is never passed to this function, the server, or the database.
+ * Requires the designated owner, the advance agreement, and a current owner
+ * identity. Audited as a significant `owner.master-recovery` event.
+ */
+export async function attachOwnerMasterRecoveryEnvelope(
+  database: IdentityDatabase,
+  ownerUid: string,
+  masterEnvelope: unknown,
+  options: { recordedBy: string },
+): Promise<ManagerIdentityRecord> {
+  if (!options.recordedBy) throw new IdentityServiceError('Agreement recorder is required', 400);
+  if (!isValidKeyEnvelope(masterEnvelope)) {
+    throw new IdentityServiceError('A valid master recovery envelope is required', 400);
+  }
+  if (!(await isDesignatedOwner(database, ownerUid))) {
+    throw new IdentityServiceError('Only the designated owner may hold a master recovery envelope', 403);
+  }
+  if (!(await getOwnerRecoveryAgreement(database, ownerUid))) {
+    throw new IdentityServiceError('The advance recovery agreement must be recorded before attaching the master recovery envelope', 403);
+  }
+  const identity = await getCurrentIdentityForUser(database, ownerUid);
+  if (!identity) throw new IdentityServiceError('The designated owner has no current cryptographic identity', 400);
+  const result = await database.query(
+    `UPDATE manager_identities SET master_recovery_encrypted_private_key = $1, master_recovery_salt = $2,
+       master_recovery_iv = $3, master_recovery_kdf_iterations = $4, updated_at = NOW()
+     WHERE firebase_uid = $5 AND status = 'current' RETURNING id`,
+    [
+      masterEnvelope.encryptedPrivateKey, masterEnvelope.salt,
+      masterEnvelope.iv, masterEnvelope.kdfIterations, ownerUid,
+    ],
+  );
+  if (!result.rowCount) throw new IdentityServiceError('The designated owner has no current cryptographic identity', 400);
+  await writeSecurityEvent(database, {
+    actorUid: options.recordedBy, target: ownerUid, action: 'owner.master-recovery', outcome: 'attached',
+  });
+  const refreshed = await getIdentityById(database, identity.managerIdentityId);
+  if (!refreshed) throw new IdentityServiceError('Could not load the owner identity after attaching the master recovery envelope', 503);
+  return refreshed;
+}
+
+/**
+ * Mark first-owner bootstrap complete. Fails closed with the missing pieces
+ * listed until `getOwnerBootstrapStatus` reports every requirement met, so
+ * setup can never be marked complete before identity and recovery material
+ * are durably established and verified (issue #123).
+ */
+export async function verifyOwnerBootstrap(
+  database: IdentityDatabase,
+  ownerUid: string,
+  recordedBy: string,
+): Promise<OwnerBootstrapStatus> {
+  if (!recordedBy) throw new IdentityServiceError('Agreement recorder is required', 400);
+  const status = await getOwnerBootstrapStatus(database, ownerUid);
+  if (!status.setupComplete) {
+    throw new IdentityServiceError(`Owner bootstrap is incomplete; missing: ${status.missing.join(', ')}`, 409);
+  }
+  await writeSecurityEvent(database, {
+    actorUid: recordedBy, target: ownerUid, action: 'owner.bootstrapped', outcome: 'completed',
+  });
+  return status;
+}
+
+/**
+ * Bring a pre-existing test manager account into the owner structure without
+ * duplicating identities or touching session payloads (issue #123): fix the
+ * stale owner flag on the existing current identity (if any), capture the
+ * advance recovery agreement when the legacy account predates it, and report
+ * the remaining bootstrap gaps. Retained session access is preserved because
+ * no wraps or ciphertext are modified; any later wrap changes go through the
+ * owner-authorized rewrap flow.
+ */
+export async function reconcileLegacyOwner(
+  database: IdentityDatabase,
+  ownerUid: string,
+  recordedBy: string,
+): Promise<{ flagFixed: boolean; needsIdentity: boolean; status: OwnerBootstrapStatus }> {
+  if (!recordedBy) throw new IdentityServiceError('Agreement recorder is required', 400);
+  const reconciliation = await reconcileLegacyOwnerIdentity(database, ownerUid, recordedBy);
+  if (!(await getOwnerRecoveryAgreement(database, ownerUid))) {
+    await recordOwnerRecoveryAgreement(database, ownerUid, { recordedBy });
+  }
+  const status = await getOwnerBootstrapStatus(database, ownerUid);
+  return { flagFixed: reconciliation.flagFixed, needsIdentity: reconciliation.needsIdentity, status };
+}
+
+/**
+ * Confirm a pre-existing account is still a recorder after owner bootstrap
+ * (issue #123): bootstrap must never promote it to manager or deactivate it.
+ * The recorder completes SMS MFA and fetches/pins the current manager
+ * public-key set through the ordinary authenticated flows.
+ */
+export async function verifyRecorderBootstrapState(
+  database: IdentityDatabase,
+  recorderUid: string,
+): Promise<{ uid: string; role: string; active: boolean }> {
+  const result = await database.query(
+    'SELECT role, active FROM app_users WHERE firebase_uid = $1',
+    [recorderUid],
+  );
+  const row = result.rows[0];
+  if (!row) throw new IdentityServiceError('Recorder account not found', 404);
+  const role = String(row.role ?? '');
+  const active = row.active === true;
+  if (role !== 'recorder' || !active) {
+    throw new IdentityServiceError('The pre-existing account is no longer an active recorder', 409);
+  }
+  return { uid: recorderUid, role, active };
 }
 
 /**

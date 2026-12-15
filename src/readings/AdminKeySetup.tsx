@@ -30,6 +30,7 @@ import {
   recordFailedUnlock,
   resetUnlockBackoff,
 } from './unlock-attempts';
+import { MASTER_RECOVERY_AGREEMENT_TEXT, createMasterEnvelopeFromPrivateKey } from './master-recovery';
 
 function AdminPublicKeyFingerprint({ publicKeyPem }: { publicKeyPem: string }) {
   const [fingerprint, setFingerprint] = React.useState('');
@@ -118,6 +119,11 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
   const [keyLoadFailed, setKeyLoadFailed] = React.useState(false);
   const [biometricState, setBiometricState] = React.useState<BiometricDeviceState | null>(null);
   const [backgroundEnrolled, setBackgroundEnrolled] = React.useState<boolean | null>(null);
+  // Designated-owner designation comes from GET /api/auth/me (provider-
+  // provisioned in app_users; managers cannot appoint managers). Only the
+  // owner sees the bootstrap disclosure and master-envelope handoff below.
+  const [isOwner, setIsOwner] = React.useState(false);
+  const [masterKeyInput, setMasterKeyInput] = React.useState('');
 
   const backgroundDecryption = React.useMemo(() => createBrowserBackgroundDecryption(), []);
 
@@ -202,6 +208,18 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
       window.clearInterval(timer);
     };
   }, [privateKeyPem, unlockSession]);
+
+  React.useEffect(() => {
+    let active = true;
+    void apiRequest('/api/auth/me')
+      .then(async (response) => {
+        if (!response.ok) return;
+        const result = await response.json() as { user?: { isOwner?: boolean } };
+        if (active) setIsOwner(result.user?.isOwner === true);
+      })
+      .catch(() => { /* Owner-only panels stay hidden when status is unavailable. */ });
+    return () => { active = false; };
+  }, []);
 
   React.useEffect(() => {
     let active = true;
@@ -478,6 +496,38 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
     } finally { setBusy(false); }
   }
 
+  // First-owner bootstrap handoff (issue #123): while the operator is
+  // present, the owner enters the offline master recovery key held by the
+  // operator. It exists only in this transient field: it is never sent to
+  // the server, stored, or bundled. The browser derives the ciphertext
+  // master-recovery envelope from the unlocked private key and downloads it
+  // as a file for the operator `attach-master` step; the raw key returns to
+  // offline operator custody.
+  async function createMasterEnvelopeFile() {
+    if (!privateKeyPem || !masterKeyInput.trim()) return;
+    setBusy(true);
+    setStatus('Creating the master recovery envelope…');
+    try {
+      const masterEnvelope = await createMasterEnvelopeFromPrivateKey(privateKeyPem, masterKeyInput.trim());
+      setMasterKeyInput('');
+      const payload = JSON.stringify({
+        managerIdentityId: storedKey?.managerIdentityId ?? null,
+        keyId: storedKey?.keyId ?? null,
+        masterEnvelope,
+      }, null, 2);
+      const url = URL.createObjectURL(new Blob([payload], { type: 'application/json' }));
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'master-recovery-envelope.json';
+      anchor.click();
+      URL.revokeObjectURL(url);
+      setStatus('Master recovery envelope file created. Give the file (never the master key) to the platform operator for the attach step. The master key was not sent anywhere; keep it in offline operator custody.');
+    } catch (error) {
+      setMasterKeyInput('');
+      setStatus(error instanceof Error ? error.message : 'Could not create the master recovery envelope.');
+    } finally { setBusy(false); }
+  }
+
   async function createOrReplaceRecoveryKey() {
     if (!privateKeyPem) return;
     setBusy(true);
@@ -544,6 +594,19 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
         <button type="button" disabled={busy} onClick={() => void createOrReplaceRecoveryKey()}>
           {storedKey?.recoveryEncryptedPrivateKey ? 'Generate replacement recovery key' : 'Generate printed recovery key'}
         </button>
+        {(isOwner || storedKey?.isOwner === true) && (
+          <div className="owner-bootstrap">
+            <h3>Company owner setup</h3>
+            <p>{MASTER_RECOVERY_AGREEMENT_TEXT}</p>
+            <p>During one-time provisioning, with the platform operator present, enter the offline master recovery key the operator holds. This page uses it only in this browser to create the encrypted envelope file below; the key itself is never sent to or stored on the server. Give the envelope file to the operator, who attaches it and verifies that owner setup is complete. The master key is only for exceptional recovery if you lose both this passphrase and your printed recovery key.</p>
+            <label htmlFor="admin-master-recovery-key">Offline master recovery key (operator present)</label>
+            <input id="admin-master-recovery-key" type="password" autoComplete="off"
+              value={masterKeyInput} onChange={(event) => setMasterKeyInput(event.target.value)} />
+            <button type="button" disabled={busy || !masterKeyInput.trim()} onClick={() => void createMasterEnvelopeFile()}>
+              Create master recovery envelope file
+            </button>
+          </div>
+        )}
         <div className="biometric-unlock">
           {biometricState?.kind === 'enrolled' ? (
             <>
@@ -657,6 +720,11 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
         </>
       ) : (
         <form onSubmit={(event) => void setupKey(event)}>
+          {isOwner && (
+            <div className="owner-bootstrap">
+              <p><strong>Company owner setup.</strong> {MASTER_RECOVERY_AGREEMENT_TEXT} The platform operator records this versioned agreement during provisioning. After creating your key and printing your personal recovery key, complete the operator-present master recovery envelope step on the key page.</p>
+            </div>
+          )}
           <label htmlFor="admin-key-new-passphrase">Create a separate admin key passphrase</label>
           <input id="admin-key-new-passphrase" type="password" autoComplete="new-password"
             value={passphrase} onChange={(event) => setPassphrase(event.target.value)} minLength={MIN_PASSPHRASE_LENGTH} required />
