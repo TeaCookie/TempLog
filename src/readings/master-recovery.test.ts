@@ -131,7 +131,7 @@ test('offline builder rewraps retained sessions for successor and remaining mana
   }));
 
   const tampered = built.stagedWraps.map(wrap => wrap.managerIdentityId === successor.managerIdentityId
-    ? { ...wrap, wrappedKey: `A${wrap.wrappedKey.slice(1)}` }
+    ? { ...wrap, wrappedKey: (wrap.wrappedKey[0] === 'A' ? 'B' : 'A') + wrap.wrappedKey.slice(1) }
     : wrap);
   await assert.rejects(verifyMasterRecoveryWrapsForManager(tampered, {
     managerIdentityId: successor.managerIdentityId,

@@ -118,7 +118,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
             voiceFlash={voiceFlash}
             voiceRejectCount={voiceRejectCount}
             status={status}
-            onToggleVoice={() => void (voice.listening ? voice.stop() : voice.start())}
+            onToggleVoice={() => void ((voice.listening || voice.starting) ? voice.stop() : voice.start())}
             onToggleNegative={entry.toggleNegative}
             onToggleSkipProduct={entry.toggleSkipProduct}
             onDigit={entry.enterDigit}

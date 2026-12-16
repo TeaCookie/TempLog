@@ -1,0 +1,1018 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Recorder UI test page</title>
+    <style>
+      /* Standalone mirror of the recorder controls from src/style.css and
+         src/readings/reading-form-view.tsx (keypad revamp). No sign-in, no
+         database: everything below runs locally with the same focus/save
+         rules as reading-cells.ts, and voice entry uses the real on-device
+         Vosk engine from ../vendor (same loader flow as voice-entry.ts). */
+      :root {
+        font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+        color: #172033;
+        background: #edf1f5;
+        --ink: #172033;
+        --muted: #4d5f76;
+        --line: #d3dde6;
+        --line-strong: #b3c1d0;
+        --brand: #153d4b;
+        --brand-dark: #0e2c37;
+        --accent: #16758a;
+        --accent-soft: #e4f1f4;
+        --danger: #b42318;
+        --danger-soft: #fdecec;
+        --inset: #f4f7f9;
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; min-width: 320px; min-height: 100vh; }
+      h1, h2 { line-height: 1.25; }
+      p { line-height: 1.5; }
+      button {
+        min-height: 2.75rem;
+        padding: 0.5rem 0.9rem;
+        border: 1px solid var(--line-strong);
+        border-radius: 0.4rem;
+        background: #fff;
+        color: var(--ink);
+        font: inherit;
+        font-weight: 600;
+        cursor: pointer;
+        touch-action: manipulation;
+      }
+      button:hover:not(:disabled) { background: #eef3f6; }
+      button:disabled { opacity: 0.55; cursor: not-allowed; }
+      button:focus-visible { outline: 3px solid var(--accent); outline-offset: 1px; }
+
+      .page { width: min(76rem, calc(100% - 2rem)); margin: 1.25rem auto 3rem; display: grid; gap: 1rem; }
+      .page > h1 { margin: 0; font-size: 1.5rem; }
+      .page > p { margin: 0; color: var(--muted); }
+
+      .recorder {
+        display: grid;
+        gap: 1rem;
+        padding: 1.25rem;
+        background: #fff;
+        border: 1px solid var(--line);
+        border-radius: 0.6rem;
+      }
+      .recorder h2 { margin: 0; font-size: 1.35rem; }
+
+      .session-toolbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.65rem;
+        padding: 0.8rem 0.9rem;
+        background: var(--inset);
+        border: 1px solid var(--line);
+        border-radius: 0.45rem;
+      }
+      .session-toolbar p { margin: 0; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+      .recorder-table-wrap {
+        max-height: 31rem;
+        overflow: auto;
+        border: 1px solid var(--line);
+        border-radius: 0.45rem;
+      }
+      .recorder-table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+      .recorder-table th, .recorder-table td {
+        height: 2.75rem;
+        padding: 0.2rem 0.4rem;
+        border-bottom: 1px solid #e3eaf0;
+        text-align: center;
+      }
+      .recorder-table thead th { position: sticky; top: 0; z-index: 1; background: #e9f0f3; }
+      .recorder-table th:first-child { width: 3rem; }
+      .recorder-table tbody th { color: var(--muted); font-weight: 600; }
+      .recorder .recorder-cell {
+        width: 100%;
+        min-height: 2.25rem;
+        padding: 0.3rem 0.4rem;
+        color: var(--ink);
+        background: transparent;
+        border: 2px solid transparent;
+        border-radius: 0.3rem;
+        font-weight: 500;
+        font-variant-numeric: tabular-nums;
+      }
+      .recorder .recorder-cell.is-focused {
+        border-color: var(--accent);
+        background: var(--accent-soft);
+        outline: 2px solid var(--accent);
+        outline-offset: 1px;
+      }
+
+      .recorder-controls { display: grid; justify-items: center; gap: 0.75rem; }
+      .focused-cell, .recorder-controls [role="status"] { margin: 0; color: var(--muted); }
+
+      .numpad-display {
+        width: 100%;
+        min-height: 3.25rem;
+        padding: 0.5rem 0.8rem;
+        border: 1px solid var(--line-strong);
+        border-radius: 0.4rem;
+        background: var(--inset);
+        font-size: 1.5rem;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
+      .recorder .sign-toggle { color: var(--brand); background: var(--accent-soft); border-color: var(--accent); }
+
+      .entry-panel { display: grid; justify-items: stretch; gap: 0.75rem; width: min(100%, 22rem); }
+      .entry-toggles { display: flex; gap: 0.5rem; }
+      .entry-toggles button { flex: 1; }
+
+      .keypad { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 0.75rem; }
+      .numpad { display: grid; width: 100%; grid-template-columns: repeat(3, 1fr); gap: 0.5rem; }
+      .numpad button {
+        min-height: 3.5rem;
+        padding: 0.5rem 0.25rem;
+        font-size: 1.25rem;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .dpad {
+        display: grid;
+        grid-template-columns: repeat(3, 3rem);
+        grid-template-areas: ". up ." "left center right" ". down .";
+        gap: 0.4rem;
+        justify-content: center;
+      }
+      .dpad button { min-height: 3rem; padding: 0.25rem; font-size: 1.3rem; line-height: 1; }
+      .dpad .dpad-up { grid-area: up; }
+      .dpad .dpad-left { grid-area: left; }
+      .dpad .dpad-right { grid-area: right; }
+      .dpad .dpad-down { grid-area: down; }
+      .dpad-center {
+        grid-area: center;
+        display: grid;
+        place-items: center;
+        min-height: 3rem;
+        border: 1px solid var(--line);
+        border-radius: 0.4rem;
+        background: var(--inset);
+        color: var(--muted);
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .recorder-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.5rem; }
+      .recorder-actions .save-next {
+        flex: 1 1 10rem;
+        background: var(--brand);
+        border-color: var(--brand);
+        color: #fff;
+      }
+
+      .voice-entry-wrap { display: grid; justify-items: stretch; gap: 0.6rem; width: min(100%, 22rem); }
+      .recorder .voice-entry { width: 100%; min-height: 3rem; font-size: 1rem; }
+      .recorder .voice-entry.is-listening { color: #fff; background: var(--accent); border-color: var(--accent); }
+      .recorder .voice-entry.is-rejected, .recorder-cell.is-voice-rejected {
+        animation: voice-reject-flash 0.45s ease-in-out 2;
+      }
+      @keyframes voice-reject-flash {
+        50% { background: var(--danger-soft); border-color: var(--danger); outline-color: var(--danger); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .recorder .voice-entry.is-rejected, .recorder-cell.is-voice-rejected {
+          animation: none;
+          background: var(--danger-soft);
+          border-color: var(--danger);
+        }
+        .voice-progress.is-indeterminate .voice-progress-fill { animation: none; width: 100%; opacity: 0.5; }
+      }
+
+      .voice-loading { display: grid; gap: 0.4rem; }
+      /* display:grid above would otherwise override the hidden attribute. */
+      .voice-loading[hidden] { display: none; }
+      .voice-loading p { margin: 0; color: var(--muted); font-size: 0.92rem; font-variant-numeric: tabular-nums; text-align: center; }
+      .voice-progress { height: 0.65rem; overflow: hidden; border: 1px solid var(--line-strong); border-radius: 999px; background: #fff; }
+      .voice-progress-fill { height: 100%; width: 0; background: var(--accent); transition: width 0.15s linear; }
+      .voice-progress.is-indeterminate .voice-progress-fill {
+        width: 40%;
+        transition: none;
+        animation: voice-progress-slide 1.1s ease-in-out infinite;
+      }
+      @keyframes voice-progress-slide {
+        0% { transform: translateX(-110%); }
+        100% { transform: translateX(280%); }
+      }
+      .voice-hint, .voice-error { margin: 0; color: var(--muted); line-height: 1.45; text-align: center; }
+
+      @media (max-width: 34rem) {
+        .keypad { grid-template-columns: 1fr; justify-items: center; }
+        .dpad { width: 100%; grid-template-columns: repeat(4, 1fr); grid-template-areas: "left up down right"; }
+        .dpad-center { display: none; }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="page">
+      <h1>Recorder UI test</h1>
+      <p>
+        Standalone mirror of the recorder screen for UI testing: no sign-in, no
+        database, nothing is saved or uploaded. The numpad, arrow keys (on-screen
+        and physical), toggles, and save rules behave like the real form. Voice
+        entry is real: it uses the same on-device Vosk model as the recorder —
+        the first Start downloads about 47 MB, audio never leaves this device,
+        and recognized numbers go into the focused cell. Open this page over
+        HTTPS or on localhost so the browser allows the microphone.
+      </p>
+
+      <section class="recorder" id="recorder" aria-labelledby="reading-title">
+        <h2 id="reading-title">Record a session</h2>
+
+        <div class="session-toolbar" aria-label="Session controls">
+          <p>Hour: <time id="hour-time" datetime=""></time></p>
+          <button type="button" id="finish-btn" disabled>Finish</button>
+        </div>
+
+        <div class="recorder-table-wrap">
+          <table class="recorder-table" aria-label="50 numbered temperature rows">
+            <thead>
+              <tr><th scope="col">#</th><th scope="col">Temp</th><th scope="col">Product</th></tr>
+            </thead>
+            <tbody id="cells-body"></tbody>
+          </table>
+        </div>
+
+        <div class="recorder-controls" aria-label="Reading controls">
+          <p class="focused-cell" id="focused-cell">Row 1 · Temp</p>
+
+          <div class="voice-entry-wrap">
+            <button type="button" class="voice-entry" id="voice-btn"
+              aria-pressed="false" aria-label="Start voice entry"
+              data-voice-listening="false" data-voice-starting="false" data-voice-reject-count="0">
+              Start voice entry
+            </button>
+            <div class="voice-loading" id="voice-loading" hidden>
+              <div class="voice-progress" id="voice-progress" role="progressbar"
+                aria-label="Voice engine loading" aria-valuemin="0" aria-valuemax="100">
+                <div class="voice-progress-fill" id="voice-progress-fill"></div>
+              </div>
+              <p role="status" id="voice-load-text">Loading voice engine…</p>
+            </div>
+            <p class="voice-hint" id="voice-hint" hidden>On-device voice entry is unavailable in this browser. You can still tap cells and use the numpad.</p>
+            <p class="voice-error" id="voice-error" role="alert" hidden></p>
+          </div>
+
+          <div class="entry-panel">
+            <output class="numpad-display" id="numpad-display" aria-label="Temperature entry">0.0</output>
+
+            <div class="entry-toggles">
+              <button type="button" class="sign-toggle" id="negative-btn" aria-pressed="true">Negative: On</button>
+              <button type="button" class="sign-toggle" id="skip-btn" aria-pressed="false">Skip product: Off</button>
+            </div>
+
+            <div class="keypad">
+              <div class="numpad" id="numpad" aria-label="Number pad"></div>
+              <div class="dpad" aria-label="Move between cells">
+                <button type="button" class="dpad-up" data-move="-1,0" aria-label="Previous row">↑</button>
+                <button type="button" class="dpad-left" data-move="0,-1" aria-label="Previous cell">←</button>
+                <span class="dpad-center" id="dpad-center" aria-hidden="true">1</span>
+                <button type="button" class="dpad-right" data-move="0,1" aria-label="Next cell">→</button>
+                <button type="button" class="dpad-down" data-move="1,0" aria-label="Next row">↓</button>
+              </div>
+            </div>
+
+            <div class="recorder-actions">
+              <button type="button" id="mark-empty-btn" hidden>Mark empty &amp; next</button>
+              <button type="button" id="clear-btn">Clear</button>
+              <button type="button" class="save-next" id="save-btn">Save &amp; next</button>
+            </div>
+          </div>
+
+          <p role="status" id="status-text"></p>
+        </div>
+      </section>
+    </main>
+    <script>
+      (() => {
+        "use strict";
+        // Mirror of reading-cells.ts rules with in-memory cells only.
+        const ROW_COUNT = 50;
+        const FIELDS = ["temp", "product"];
+        const $ = (id) => document.getElementById(id);
+
+        const cells = Array.from({ length: ROW_COUNT }, () => ({}));
+        const state = {
+          focused: { row: 0, field: "temp" },
+          value: "",
+          negative: true,
+          skipProduct: false,
+          rejectCount: 0,
+          voice: "idle", // idle | starting | listening
+          loadPhase: "idle",
+          voiceUnsupported: false,
+        };
+        let rejectTimer = null;
+        let voiceGen = 0;
+        let voiceContext = null;
+        let voiceStream = null;
+        let voiceSource = null;
+        let voiceNode = null;
+        let voiceGain = null;
+        let voiceSilentBuffer = null;
+        let voiceRecognizer = null;
+        let voiceRecognizerStartedAtMs = 0;
+        let cachedModelPromise = null;
+        let voiceStartActive = false;
+
+        const els = {
+          hourTime: $("hour-time"), finishBtn: $("finish-btn"), cellsBody: $("cells-body"),
+          focusedCell: $("focused-cell"), voiceBtn: $("voice-btn"), voiceLoading: $("voice-loading"),
+          voiceProgress: $("voice-progress"), voiceProgressFill: $("voice-progress-fill"),
+          voiceLoadText: $("voice-load-text"), voiceError: $("voice-error"), voiceHint: $("voice-hint"),
+          display: $("numpad-display"), negativeBtn: $("negative-btn"), skipBtn: $("skip-btn"),
+          numpad: $("numpad"), dpadCenter: $("dpad-center"), markEmptyBtn: $("mark-empty-btn"),
+          clearBtn: $("clear-btn"), saveBtn: $("save-btn"), statusText: $("status-text"),
+          recorder: $("recorder"),
+        };
+
+        function fieldIndex(field) { return FIELDS.indexOf(field); }
+        function cellAt(index) {
+          const bounded = Math.max(0, Math.min(ROW_COUNT * FIELDS.length - 1, index));
+          return { row: Math.floor(bounded / FIELDS.length), field: FIELDS[bounded % FIELDS.length] };
+        }
+        function focusIndex(focused) { return focused.row * FIELDS.length + fieldIndex(focused.field); }
+        function advanceFocus(focused, rowDelta, fieldDelta) {
+          return cellAt(focusIndex(focused) + rowDelta * FIELDS.length + fieldDelta);
+        }
+        function setStatus(text) { els.statusText.textContent = text; }
+        function hasEntries() { return cells.some((row) => FIELDS.some((f) => row[f] !== undefined)); }
+        function formatMb(bytes) { return (bytes / 1000000).toFixed(1); }
+
+        function cellButton(rowIndex, field) {
+          return els.cellsBody.children[rowIndex].querySelector('[data-field="' + field + '"]');
+        }
+
+        function renderCell(rowIndex, field) {
+          const button = cellButton(rowIndex, field);
+          const recorded = cells[rowIndex][field];
+          const label = field === "temp" ? "temperature" : "product";
+          let text = "—";
+          let suffix = "not recorded";
+          if (recorded && recorded.state === "value") {
+            text = recorded.value.toFixed(1) + "°";
+            suffix = recorded.value + " degrees";
+          } else if (recorded && recorded.state === "empty") {
+            text = "Empty";
+            suffix = "empty";
+          }
+          button.textContent = text;
+          button.setAttribute("aria-label", "Row " + (rowIndex + 1) + " " + label + ": " + suffix);
+        }
+
+        function renderAllCells() {
+          for (let r = 0; r < ROW_COUNT; r += 1) { renderCell(r, "temp"); renderCell(r, "product"); }
+        }
+
+        function renderFocus() {
+          const { row, field } = state.focused;
+          els.focusedCell.textContent =
+            "Row " + (row + 1) + " · " + (field === "temp" ? "Temp" : "Product");
+          els.dpadCenter.textContent = String(row + 1);
+          for (let r = 0; r < ROW_COUNT; r += 1) {
+            for (const f of FIELDS) {
+              const selected = r === row && f === field;
+              const button = cellButton(r, f);
+              button.classList.toggle("is-focused", selected);
+              button.setAttribute("aria-pressed", String(selected));
+            }
+          }
+          els.markEmptyBtn.hidden = !(state.skipProduct && field === "product");
+          els.finishBtn.disabled = !hasEntries();
+        }
+
+        function renderToggles() {
+          els.negativeBtn.textContent = "Negative: " + (state.negative ? "On" : "Off");
+          els.negativeBtn.setAttribute("aria-pressed", String(state.negative));
+          els.skipBtn.textContent = "Skip product: " + (state.skipProduct ? "On" : "Off");
+          els.skipBtn.setAttribute("aria-pressed", String(state.skipProduct));
+        }
+
+        function renderDisplay() {
+          els.display.textContent = state.value || "0.0";
+          els.clearBtn.disabled = state.value === "";
+        }
+
+        // entrySeed mirror: value cells seed the display and sign toggle.
+        function focusCell(next) {
+          state.focused = next;
+          const recorded = cells[next.row][next.field];
+          if (recorded && recorded.state === "value") {
+            state.value = String(Math.abs(recorded.value));
+            state.negative = recorded.value < 0;
+          } else {
+            state.value = "";
+          }
+          setStatus("");
+          renderToggles();
+          renderDisplay();
+          renderFocus();
+          const button = cellButton(next.row, next.field);
+          if (button) button.scrollIntoView({ block: "nearest" });
+        }
+
+        function moveFocus(rowDelta, fieldDelta) {
+          focusCell(advanceFocus(state.focused, rowDelta, fieldDelta));
+        }
+
+        function parseManualReading(raw, negative) {
+          const entered = raw.trim();
+          if (!entered) return null;
+          const reading = Number(entered) * (negative ? -1 : 1);
+          return Number.isFinite(reading) ? reading : null;
+        }
+
+        function appendDigit(current, digit) {
+          return digit === "." && current.includes(".") ? current : current + digit;
+        }
+
+        // applyManualReading / applyVoiceNumber mirror (same rules and strings).
+        function applyReading(value) {
+          const { row, field } = state.focused;
+          cells[row][field] = { state: "value", value };
+          renderCell(row, field);
+          const lastIndex = ROW_COUNT * FIELDS.length - 1;
+          const index = focusIndex(state.focused);
+          let next;
+          let status;
+          if (state.skipProduct && field === "temp") {
+            cells[row].product = { state: "empty" };
+            renderCell(row, "product");
+            if (row < ROW_COUNT - 1) {
+              next = { row: row + 1, field: "temp" };
+              status = "Temperature saved on this phone, product marked empty. Next row selected.";
+            } else {
+              next = { row, field: "product" };
+              status = "Temperature saved on this phone, product marked empty. All 50 rows are complete.";
+            }
+          } else if (index < lastIndex) {
+            next = cellAt(index + 1);
+            status = "Reading saved on this phone. Next cell selected.";
+          } else {
+            next = state.focused;
+            status = "Reading saved on this phone. All 50 rows are complete.";
+          }
+          state.focused = next;
+          state.value = "";
+          renderDisplay();
+          renderFocus();
+          const button = cellButton(next.row, next.field);
+          if (button) button.scrollIntoView({ block: "nearest" });
+          setStatus(status);
+        }
+
+        function saveReading() {
+          const reading = parseManualReading(state.value, state.negative);
+          if (reading === null) { setStatus("Enter a valid temperature."); return; }
+          applyReading(reading);
+        }
+
+        function markProductEmpty() {
+          const { row, field } = state.focused;
+          if (field !== "product") return;
+          cells[row].product = { state: "empty" };
+          renderCell(row, "product");
+          state.value = "";
+          renderDisplay();
+          if (row < ROW_COUNT - 1) {
+            state.focused = { row: row + 1, field: "temp" };
+            setStatus("Product saved on this phone. Next row selected.");
+          } else {
+            setStatus("Product saved on this phone. All 50 rows are complete.");
+          }
+          renderFocus();
+        }
+
+        function buildTable() {
+          const fragment = document.createDocumentFragment();
+          for (let r = 0; r < ROW_COUNT; r += 1) {
+            const tr = document.createElement("tr");
+            const th = document.createElement("th");
+            th.scope = "row";
+            th.textContent = String(r + 1);
+            tr.appendChild(th);
+            for (const field of FIELDS) {
+              const td = document.createElement("td");
+              const button = document.createElement("button");
+              button.type = "button";
+              button.className = "recorder-cell";
+              button.dataset.field = field;
+              button.textContent = "—";
+              button.setAttribute("aria-pressed", "false");
+              button.addEventListener("click", () => focusCell({ row: r, field }));
+              td.appendChild(button);
+              tr.appendChild(td);
+            }
+            fragment.appendChild(tr);
+          }
+          els.cellsBody.appendChild(fragment);
+        }
+
+        function buildNumpad() {
+          for (const key of ["1", "2", "3", "4", "5", "6", "7", "8", "9", ".", "0", "⌫"]) {
+            const button = document.createElement("button");
+            button.type = "button";
+            button.textContent = key;
+            button.setAttribute("aria-label", key === "⌫" ? "Backspace" : key);
+            button.addEventListener("click", () => {
+              if (key === "⌫") {
+                state.value = state.value.slice(0, -1);
+              } else {
+                state.value = appendDigit(state.value, key);
+              }
+              renderDisplay();
+              setStatus("");
+            });
+            els.numpad.appendChild(button);
+          }
+        }
+
+        // Real voice entry: same flow as voice-entry.ts in the app —
+        // microphone prompt first, then script + model download with
+        // progress, engine load via Model load/error events (createModel
+        // alone never settles on worker errors), 60 s timeout per attempt,
+        // blob URL with direct-URL fallback, model cached across starts.
+        const GRAMMAR_WORDS = [
+          "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+          "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+          "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty",
+          "sixty", "point", "negative", "positive", "[unk]",
+        ];
+        const MODEL_URL = new URL("../vendor/vosk-model-small-en-us-0.15.tar.gz", window.location.href).href;
+        const VOICE_WARM_UP_MS = 1000;
+        const VOICE_ENERGY_THRESHOLD = 0.008;
+        function audioRms(channelData) {
+          if (channelData.length === 0) return 0;
+          let sum = 0;
+          for (let i = 0; i < channelData.length; i += 1) {
+            const sample = channelData[i];
+            sum += sample * sample;
+          }
+          return Math.sqrt(sum / channelData.length);
+        }
+        function isVoiceWarmUp(startedAtMs, nowMs) {
+          return nowMs - startedAtMs < VOICE_WARM_UP_MS;
+        }
+
+        // Port of src/number-parser.ts parseReading.
+        const SMALL_NUMBERS = {
+          zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7,
+          eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13,
+          fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19,
+        };
+        const TENS_WORDS = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
+        function hasWord(table, word) { return Object.prototype.hasOwnProperty.call(table, word); }
+        function parseIntegerWords(words) {
+          if (words.length === 1) {
+            if (hasWord(SMALL_NUMBERS, words[0])) return SMALL_NUMBERS[words[0]];
+            if (hasWord(TENS_WORDS, words[0])) return TENS_WORDS[words[0]];
+            return null;
+          }
+          if (words.length === 2 && hasWord(TENS_WORDS, words[0])) {
+            const ones = SMALL_NUMBERS[words[1]];
+            if (ones !== undefined && ones > 0 && ones < 10) return TENS_WORDS[words[0]] + ones;
+          }
+          return null;
+        }
+        function parseDigitWord(word) {
+          if (!hasWord(SMALL_NUMBERS, word)) return null;
+          const value = SMALL_NUMBERS[word];
+          return value < 10 ? value : null;
+        }
+        function parseReadingWords(spoken, negativeOn) {
+          const normalized = spoken.trim().toLowerCase();
+          if (!normalized || !/^[a-z]+(?:\s+[a-z]+)*$/.test(normalized)) return null;
+          const words = normalized.split(/\s+/);
+          let negative = negativeOn;
+          if (words[0] === "negative" || words[0] === "positive") {
+            negative = words[0] === "negative";
+            words.shift();
+          }
+          if (words.length === 0 || words.includes("negative") || words.includes("positive")) return null;
+          const pointIndex = words.indexOf("point");
+          let value;
+          if (pointIndex !== -1) {
+            if (pointIndex !== words.length - 2) return null;
+            const whole = parseIntegerWords(words.slice(0, pointIndex));
+            const fraction = parseDigitWord(words[pointIndex + 1]);
+            if (whole === null || fraction === null) return null;
+            value = whole + fraction / 10;
+          } else {
+            const whole = parseIntegerWords(words);
+            if (whole !== null) {
+              value = whole;
+            } else if (words.length === 2) {
+              const leading = parseIntegerWords(words.slice(0, 1));
+              const fraction = parseDigitWord(words[1]);
+              if (leading === null || fraction === null) return null;
+              value = leading + fraction / 10;
+            } else if (words.length === 3) {
+              const leading = parseIntegerWords(words.slice(0, 2));
+              const fraction = parseDigitWord(words[2]);
+              if (leading === null || fraction === null) return null;
+              value = leading + fraction / 10;
+            } else {
+              return null;
+            }
+          }
+          return negative ? -value : value;
+        }
+
+        function ensureVoskScript() {
+          if (window.Vosk) return Promise.resolve(window.Vosk);
+          return new Promise((resolve, reject) => {
+            const script = document.createElement("script");
+            script.src = "../vendor/vosk.js";
+            script.onload = () => {
+              if (window.Vosk) resolve(window.Vosk);
+              else reject(new Error("On-device voice files could not be loaded."));
+            };
+            script.onerror = () => reject(new Error("On-device voice files are unavailable."));
+            document.head.appendChild(script);
+          });
+        }
+
+        async function downloadModelBlob(url, report) {
+          const response = await fetch(url);
+          if (!response.ok) throw new Error("Voice model download failed (" + response.status + ").");
+          const headerTotal = Number(response.headers.get("content-length"));
+          const totalBytes = Number.isFinite(headerTotal) && headerTotal > 0 ? headerTotal : null;
+          if (!response.body) {
+            const buffer = await response.arrayBuffer();
+            report({ receivedBytes: buffer.byteLength, totalBytes: buffer.byteLength });
+            return new Blob([buffer]);
+          }
+          const reader = response.body.getReader();
+          const chunks = [];
+          let receivedBytes = 0;
+          let lastReported = -1;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.length > 0) {
+              chunks.push(value);
+              receivedBytes += value.length;
+              if (receivedBytes - lastReported >= 256 * 1024) {
+                lastReported = receivedBytes;
+                report({ receivedBytes, totalBytes });
+              }
+            }
+          }
+          report({ receivedBytes, totalBytes });
+          return new Blob(chunks);
+        }
+
+        function createModelWithTimeout(url) {
+          return new Promise((resolve, reject) => {
+            const timer = window.setTimeout(() => {
+              reject(new Error("On-device voice model took too long to load."));
+            }, 60000);
+            const succeed = (model) => { window.clearTimeout(timer); resolve(model); };
+            const fail = (error) => { window.clearTimeout(timer); reject(error); };
+            if (window.Vosk && typeof window.Vosk.Model === "function") {
+              const model = new window.Vosk.Model(url);
+              model.on("load", (message) => {
+                if (message.result) succeed(model);
+                else fail(new Error("On-device voice model did not load."));
+              });
+              model.on("error", (message) => {
+                fail(new Error(message.error || "On-device voice model did not load."));
+              });
+            } else if (window.Vosk) {
+              window.Vosk.createModel(url).then(succeed, fail);
+            } else {
+              fail(new Error("On-device voice files could not be loaded."));
+            }
+          });
+        }
+
+        async function loadVoskModel(events) {
+          events.phase("script");
+          await ensureVoskScript();
+          events.phase("downloading-model");
+          const blob = await downloadModelBlob(MODEL_URL, (p) => events.progress(p));
+          events.phase("loading-model");
+          if (typeof URL.createObjectURL !== "function") {
+            return createModelWithTimeout(MODEL_URL);
+          }
+          const blobUrl = URL.createObjectURL(blob);
+          try {
+            const model = await createModelWithTimeout(blobUrl);
+            URL.revokeObjectURL(blobUrl);
+            return model;
+          } catch {
+            URL.revokeObjectURL(blobUrl);
+            return createModelWithTimeout(MODEL_URL);
+          }
+        }
+
+        function loadModelShared(gen) {
+          if (!cachedModelPromise) {
+            cachedModelPromise = loadVoskModel({
+              phase: (phase) => { if (gen === voiceGen) setLoadPhase(phase); },
+              progress: (p) => { if (gen === voiceGen) setProgress(p); },
+            }).catch((error) => { cachedModelPromise = null; throw error; });
+          }
+          return cachedModelPromise;
+        }
+        function renderVoice() {
+          const listening = state.voice === "listening";
+          const starting = state.voice === "starting";
+          els.voiceBtn.classList.toggle("is-listening", listening);
+          els.voiceBtn.setAttribute("aria-pressed", String(listening));
+          const label = listening ? "Stop voice entry" : starting ? "Cancel voice loading" : "Start voice entry";
+          els.voiceBtn.setAttribute("aria-label", label);
+          els.voiceBtn.textContent = label;
+          els.voiceBtn.dataset.voiceListening = String(listening);
+          els.voiceBtn.dataset.voiceStarting = String(starting);
+          els.voiceBtn.dataset.voiceRejectCount = String(state.rejectCount);
+          els.voiceLoading.hidden = !starting;
+          els.voiceHint.hidden = !(state.voiceUnsupported && !listening && !starting);
+        }
+
+        function setLoadPhase(phase) {
+          state.loadPhase = phase;
+          if (phase === "downloading-model") return;
+          els.voiceProgress.classList.add("is-indeterminate");
+          els.voiceProgress.removeAttribute("aria-valuenow");
+          els.voiceProgressFill.style.width = "";
+          els.voiceLoadText.textContent =
+            phase === "microphone" ? "Waiting for microphone…" :
+            phase === "script" ? "Loading voice engine…" :
+            "Preparing voice engine…";
+        }
+
+        function setProgress(progress) {
+          if (progress.totalBytes) {
+            const pct = Math.min(100, Math.round((progress.receivedBytes / progress.totalBytes) * 100));
+            els.voiceProgress.classList.remove("is-indeterminate");
+            els.voiceProgress.setAttribute("aria-valuenow", String(pct));
+            els.voiceProgressFill.style.width = pct + "%";
+            els.voiceLoadText.textContent =
+              "Downloading voice model… " + formatMb(progress.receivedBytes) + " of " + formatMb(progress.totalBytes) + " MB (" + pct + "%)";
+          } else {
+            els.voiceProgress.classList.add("is-indeterminate");
+            els.voiceProgress.removeAttribute("aria-valuenow");
+            els.voiceProgressFill.style.width = "";
+            els.voiceLoadText.textContent = "Downloading voice model… " + formatMb(progress.receivedBytes) + " MB";
+          }
+        }
+
+        function showVoiceError(message) {
+          els.voiceError.textContent = message;
+          els.voiceError.hidden = false;
+        }
+
+        function hideVoiceError() {
+          els.voiceError.textContent = "";
+          els.voiceError.hidden = true;
+        }
+
+        function cleanupVoice() {
+          try { if (voiceNode) voiceNode.disconnect(); } catch { /* already disconnected */ }
+          try { if (voiceGain) voiceGain.disconnect(); } catch { /* already disconnected */ }
+          try { if (voiceSource) voiceSource.disconnect(); } catch { /* already disconnected */ }
+          if (voiceStream) voiceStream.getTracks().forEach((track) => { try { track.stop(); } catch { /* ended */ } });
+          const closing = voiceRecognizer;
+          if (closing) {
+            try { closing.retrieveFinalResult(); } catch { /* recognizer already gone */ }
+            window.setTimeout(() => { try { closing.remove(); } catch { /* already removed */ } }, 1000);
+          }
+          voiceNode = null;
+          voiceGain = null;
+          voiceSource = null;
+          voiceStream = null;
+          voiceRecognizer = null;
+          voiceSilentBuffer = null;
+          if (voiceContext && voiceContext.state !== "closed") {
+            const closingContext = voiceContext;
+            try {
+              const result = closingContext.close();
+              if (result && result.catch) result.catch(() => undefined);
+            } catch { /* context already closed */ }
+          }
+          voiceContext = null;
+        }
+
+        function stopVoice(message) {
+          voiceGen += 1;
+          state.voice = "idle";
+          state.loadPhase = "idle";
+          cleanupVoice();
+          renderVoice();
+          if (message) setStatus(message);
+        }
+
+        async function startVoice() {
+          if (voiceStartActive) return;
+          voiceStartActive = true;
+          const gen = voiceGen + 1;
+          voiceGen = gen;
+          state.voice = "starting";
+          state.loadPhase = "idle";
+          hideVoiceError();
+          renderVoice();
+          const requestMicrophone = () => navigator.mediaDevices.getUserMedia({
+            audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+          });
+          try {
+            const AudioCtor = window.AudioContext || window.webkitAudioContext;
+            if (!AudioCtor || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+              throw new Error("On-device voice is unavailable in this browser.");
+            }
+            const ctx = new AudioCtor();
+            voiceContext = ctx;
+            try { await ctx.resume(); } catch { /* the state check below reports it */ }
+            if (gen !== voiceGen) { cleanupVoice(); return; }
+            if (ctx.state === "suspended") {
+              throw new Error("Microphone audio could not start in this browser.");
+            }
+            setLoadPhase("microphone");
+            const permissionStream = await requestMicrophone();
+            permissionStream.getTracks().forEach((track) => { try { track.stop(); } catch { /* ended */ } });
+            if (gen !== voiceGen) { cleanupVoice(); return; }
+            setLoadPhase("loading-model");
+            const model = await loadModelShared(gen);
+            if (gen !== voiceGen) { cleanupVoice(); return; }
+            if (!model || !model.ready) throw new Error("On-device voice model did not load.");
+            const mediaStream = await requestMicrophone();
+            voiceStream = mediaStream;
+            if (gen !== voiceGen) { cleanupVoice(); return; }
+            const recognizer = new model.KaldiRecognizer(ctx.sampleRate, JSON.stringify(GRAMMAR_WORDS));
+            voiceRecognizer = recognizer;
+            voiceRecognizerStartedAtMs = Date.now();
+            recognizer.on("result", (message) => {
+              if (isVoiceWarmUp(voiceRecognizerStartedAtMs, Date.now())) return;
+              const text = message.result && message.result.text ? message.result.text.trim() : "";
+              if (text && gen === voiceGen) handleWords(text);
+            });
+            const source = ctx.createMediaStreamSource(mediaStream);
+            voiceSource = source;
+            const node = ctx.createScriptProcessor(4096, 1, 1);
+            voiceNode = node;
+            node.onaudioprocess = (event) => {
+              if (gen !== voiceGen) return;
+              const input = event.inputBuffer;
+              if (audioRms(input.getChannelData(0)) < VOICE_ENERGY_THRESHOLD) {
+                if (!voiceSilentBuffer || voiceSilentBuffer.length !== input.length || voiceSilentBuffer.sampleRate !== input.sampleRate) {
+                  voiceSilentBuffer = ctx.createBuffer(1, input.length, input.sampleRate);
+                }
+                recognizer.acceptWaveform(voiceSilentBuffer);
+              } else {
+                recognizer.acceptWaveform(input);
+              }
+            };
+            source.connect(node);
+            const gain = ctx.createGain();
+            gain.gain.value = 0;
+            voiceGain = gain;
+            node.connect(gain);
+            gain.connect(ctx.destination);
+            if (gen !== voiceGen) { cleanupVoice(); return; }
+            state.voice = "listening";
+            state.loadPhase = "idle";
+            renderVoice();
+            setStatus("Listening — say a number, then pause.");
+          } catch (error) {
+            if (gen === voiceGen) {
+              cleanupVoice();
+              state.voice = "idle";
+              state.loadPhase = "idle";
+              renderVoice();
+              showVoiceError(error && error.message ? error.message : "Voice entry could not start.");
+              setStatus("Voice entry could not start.");
+            }
+          } finally {
+            voiceStartActive = false;
+          }
+        }
+
+        function playRejectBeep() {
+          try {
+            const Ctor = window.AudioContext || window.webkitAudioContext;
+            if (!Ctor) return;
+            const ctx = new Ctor();
+            const start = ctx.currentTime;
+            [0, 0.35].forEach((offset) => {
+              const osc = ctx.createOscillator();
+              osc.type = "square";
+              osc.frequency.value = 180;
+              const gain = ctx.createGain();
+              gain.gain.setValueAtTime(0.15, start + offset);
+              gain.gain.exponentialRampToValueAtTime(0.001, start + offset + 0.25);
+              osc.connect(gain);
+              gain.connect(ctx.destination);
+              osc.start(start + offset);
+              osc.stop(start + offset + 0.3);
+            });
+            window.setTimeout(() => { ctx.close().catch(() => undefined); }, 900);
+          } catch { /* the flash still shows without sound */ }
+        }
+
+        function handleReject() {
+          playRejectBeep();
+          state.rejectCount += 1;
+          els.voiceBtn.dataset.voiceRejectCount = String(state.rejectCount);
+          els.voiceBtn.classList.add("is-rejected");
+          const focused = cellButton(state.focused.row, state.focused.field);
+          if (focused) focused.classList.add("is-voice-rejected");
+          setStatus("Didn't recognize that number. Try again.");
+          if (rejectTimer) window.clearTimeout(rejectTimer);
+          rejectTimer = window.setTimeout(() => {
+            els.voiceBtn.classList.remove("is-rejected");
+            if (focused) focused.classList.remove("is-voice-rejected");
+          }, 900);
+        }
+
+        function handleWords(raw) {
+          const transcript = raw.trim();
+          if (!transcript) return;
+          const value = parseReadingWords(transcript, state.negative);
+          if (value === null) {
+            handleReject();
+            return;
+          }
+          applyReading(value);
+        }
+
+        function wireControls() {
+          els.negativeBtn.addEventListener("click", () => {
+            state.negative = !state.negative;
+            renderToggles();
+          });
+          els.skipBtn.addEventListener("click", () => {
+            state.skipProduct = !state.skipProduct;
+            renderToggles();
+            renderFocus();
+          });
+          els.clearBtn.addEventListener("click", () => {
+            state.value = "";
+            renderDisplay();
+            setStatus("Entry cleared.");
+          });
+          els.saveBtn.addEventListener("click", saveReading);
+          els.markEmptyBtn.addEventListener("click", markProductEmpty);
+          els.voiceBtn.addEventListener("click", () => {
+            if (state.voice === "listening") stopVoice("Voice entry stopped.");
+            else if (state.voice === "idle") void startVoice();
+            else stopVoice("Voice loading cancelled.");
+          });
+          document.querySelectorAll("[data-move]").forEach((button) => {
+            button.addEventListener("click", () => {
+              const [rowDelta, fieldDelta] = button.dataset.move.split(",").map(Number);
+              moveFocus(rowDelta, fieldDelta);
+            });
+          });
+          els.recorder.addEventListener("keydown", (event) => {
+            const moves = {
+              ArrowUp: [-1, 0], ArrowDown: [1, 0], ArrowLeft: [0, -1], ArrowRight: [0, 1],
+            };
+            const move = moves[event.key];
+            if (move) {
+              event.preventDefault();
+              moveFocus(move[0], move[1]);
+            }
+          });
+          els.finishBtn.addEventListener("click", () => {
+            stopVoice(null);
+            for (const row of cells) { delete row.temp; delete row.product; }
+            renderAllCells();
+            focusCell({ row: 0, field: "temp" });
+            setStatus("Session finished (test page — nothing was uploaded). All readings cleared.");
+          });
+        }
+
+        function init() {
+          state.voiceUnsupported = !(
+            navigator.mediaDevices && navigator.mediaDevices.getUserMedia &&
+            (window.AudioContext || window.webkitAudioContext)
+          );
+          if (state.voiceUnsupported) els.voiceBtn.disabled = true;
+          const hour = new Date();
+          hour.setMinutes(0, 0, 0);
+          els.hourTime.dateTime = hour.toISOString();
+          els.hourTime.textContent = hour.toLocaleString();
+          buildTable();
+          buildNumpad();
+          wireControls();
+          renderAllCells();
+          renderToggles();
+          renderDisplay();
+          renderFocus();
+          renderVoice();
+        }
+
+        init();
+      })();
+    </script>
+  </body>
+</html>

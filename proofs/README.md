@@ -50,3 +50,10 @@ Windows, Chrome 158, `en-US`, informal runs without repeated counts per phrase.
 
 Pending the physical-device runs above. Do not treat the recognizer as approved for
 recording until both platforms have been evaluated in the noisy environment.
+
+## Recorder UI test page
+
+`/proofs/recorder-ui.html` is a standalone mirror of the recorder screen (50-row
+table, numpad, directional pad, voice loading bar) for testing without sign-in
+or a database. Voice entry there uses the real on-device Vosk model through
+the microphone; nothing is saved or uploaded.

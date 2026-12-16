@@ -2,12 +2,15 @@ import React from 'react';
 import type { LocalCells } from './local-session-store';
 import { READING_FIELDS, type FocusedCell } from './reading-cells';
 import { fingerprintEntryReachable, type KeyTrustStatus } from './key-trust-state';
+import type { VoiceLoadPhase, VoiceLoadProgress } from './voice-entry';
 
 /**
  * Presentational panels for ReadingForm (issue #68 extraction). These
  * components only render props and raise callbacks: no storage, network,
- * or session-lifecycle logic lives here, and every class name, ARIA
- * attribute, and `data-voice-*` marker matches the pre-refactor markup.
+ * or session-lifecycle logic lives here. Accessible names, the
+ * `data-voice-*` markers, and the `.focused-cell` text are contractual
+ * (browser tests drive them); layout classes changed with the keypad
+ * revamp, which also added the voice loading bar (`data-voice-starting`).
  */
 
 export function KeyVerificationPanel(props: {
@@ -176,9 +179,37 @@ export function RecorderTable(props: {
 
 export interface RecorderControlsVoice {
   listening: boolean;
+  starting: boolean;
+  loadPhase: VoiceLoadPhase;
+  loadProgress: VoiceLoadProgress | null;
   supported: boolean;
   testMode: boolean;
   error: string;
+}
+
+function formatMegabytes(bytes: number): string {
+  return (bytes / 1_000_000).toFixed(1);
+}
+
+/** Human line for the voice-engine loading bar, per start phase. */
+function voiceLoadStatus(phase: VoiceLoadPhase, progress: VoiceLoadProgress | null): string {
+  switch (phase) {
+    case 'downloading-model': {
+      if (!progress) return 'Downloading voice model…';
+      if (progress.totalBytes) {
+        const percent = Math.min(100, Math.round((progress.receivedBytes / progress.totalBytes) * 100));
+        return `Downloading voice model… ${formatMegabytes(progress.receivedBytes)} of ${formatMegabytes(progress.totalBytes)} MB (${percent}%)`;
+      }
+      return `Downloading voice model… ${formatMegabytes(progress.receivedBytes)} MB`;
+    }
+    case 'loading-model':
+      return 'Preparing voice engine…';
+    case 'microphone':
+      return 'Waiting for microphone…';
+    case 'script':
+    default:
+      return 'Loading voice engine…';
+  }
 }
 
 export function RecorderControls(props: {
@@ -210,50 +241,77 @@ export function RecorderControls(props: {
   } = props;
   const controlsDisabled = saving || entryClosed;
   const saveDisabled = controlsDisabled || (requireKeyVerification && keyTrustStatus !== 'trusted');
+  const loadPercent = voice.loadPhase === 'downloading-model' && voice.loadProgress?.totalBytes
+    ? Math.min(100, Math.round((voice.loadProgress.receivedBytes / voice.loadProgress.totalBytes) * 100))
+    : null;
   return (
     <div className="recorder-controls" aria-label="Reading controls">
       <p className="focused-cell">{'Row ' + (focused.row + 1) + ' · ' + (focused.field === 'temp' ? 'Temp' : 'Product')}</p>
-      <button type="button"
-        className={'voice-entry' + (voice.listening ? ' is-listening' : '') + (voiceFlash ? ' is-rejected' : '')}
-        aria-pressed={voice.listening}
-        aria-label={voice.listening ? 'Stop voice entry' : 'Start voice entry'}
-        data-voice-listening={voice.listening ? 'true' : 'false'}
-        data-voice-reject-count={voiceRejectCount}
-        disabled={entryClosed || (!voice.supported && !voice.testMode && !voice.listening)}
-        onClick={props.onToggleVoice}>
-        {voice.listening ? 'Stop voice entry' : 'Start voice entry'}
-      </button>
-      {!voice.supported && !voice.testMode && !voice.listening && (
-        <p className="voice-hint">On-device voice entry is unavailable in this browser. You can still tap cells and use the numpad.</p>
-      )}
-      {voice.error && <p role="alert" className="voice-error">{voice.error}</p>}
-      <output className="numpad-display" aria-label="Temperature entry">{value || '0.0'}</output>
-      <button type="button" className="sign-toggle" disabled={controlsDisabled} aria-pressed={negative} onClick={props.onToggleNegative}>
-        {'Negative: ' + (negative ? 'On' : 'Off')}
-      </button>
-      <button type="button" className="sign-toggle" disabled={controlsDisabled} aria-pressed={skipProduct} onClick={props.onToggleSkipProduct}>
-        {'Skip product: ' + (skipProduct ? 'On' : 'Off')}
-      </button>
-      <div className="numpad" aria-label="Number pad">
-        {['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', '⌫'].map((key) => (
-          <button key={key} type="button" disabled={controlsDisabled} aria-label={key === '⌫' ? 'Backspace' : key}
-            onClick={() => key === '⌫' ? props.onBackspace() : props.onDigit(key)}>
-            {key}
-          </button>
-        ))}
-      </div>
-      <div className="recorder-actions">
-        {skipProduct && focused.field === 'product' && (
-          <button type="button" disabled={saveDisabled}
-            onClick={props.onMarkProductEmpty}>Mark empty & next</button>
+      <div className="voice-entry-wrap">
+        <button type="button"
+          className={'voice-entry' + (voice.listening ? ' is-listening' : '') + (voiceFlash ? ' is-rejected' : '')}
+          aria-pressed={voice.listening}
+          aria-label={voice.listening ? 'Stop voice entry' : voice.starting ? 'Cancel voice loading' : 'Start voice entry'}
+          data-voice-listening={voice.listening ? 'true' : 'false'}
+          data-voice-starting={voice.starting ? 'true' : 'false'}
+          data-voice-reject-count={voiceRejectCount}
+          disabled={entryClosed || (!voice.supported && !voice.testMode && !voice.listening && !voice.starting)}
+          onClick={props.onToggleVoice}>
+          {voice.listening ? 'Stop voice entry' : voice.starting ? 'Cancel voice loading' : 'Start voice entry'}
+        </button>
+        {voice.starting && !voice.listening && (
+          <div className="voice-loading">
+            <div className={'voice-progress' + (loadPercent === null ? ' is-indeterminate' : '')}
+              role="progressbar" aria-label="Voice engine loading"
+              aria-valuemin={0} aria-valuemax={100}
+              {...(loadPercent === null ? {} : { 'aria-valuenow': loadPercent })}>
+              <div className="voice-progress-fill"
+                style={loadPercent === null ? undefined : { width: loadPercent + '%' }} />
+            </div>
+            <p role="status">{voiceLoadStatus(voice.loadPhase, voice.loadProgress)}</p>
+          </div>
         )}
-        <button type="button" disabled={controlsDisabled} onClick={() => props.onMove(0, -1)} aria-label="Previous cell">←</button>
-        <button type="button" disabled={controlsDisabled} onClick={() => props.onMove(-1, 0)} aria-label="Previous row">↑</button>
-        <button type="button" disabled={controlsDisabled} onClick={() => props.onMove(1, 0)} aria-label="Next row">↓</button>
-        <button type="button" disabled={controlsDisabled} onClick={() => props.onMove(0, 1)} aria-label="Next cell">→</button>
-        <button type="button" disabled={controlsDisabled} onClick={props.onClear}>Clear</button>
-        <button type="button" disabled={saveDisabled}
-          onClick={props.onSave}>{saving ? 'Saving…' : 'Save & next'}</button>
+        {!voice.supported && !voice.testMode && !voice.listening && !voice.starting && (
+          <p className="voice-hint">On-device voice entry is unavailable in this browser. You can still tap cells and use the numpad.</p>
+        )}
+        {voice.error && <p role="alert" className="voice-error">{voice.error}</p>}
+      </div>
+      <div className="entry-panel">
+        <output className="numpad-display" aria-label="Temperature entry">{value || '0.0'}</output>
+        <div className="entry-toggles">
+          <button type="button" className="sign-toggle" disabled={controlsDisabled} aria-pressed={negative} onClick={props.onToggleNegative}>
+            {'Negative: ' + (negative ? 'On' : 'Off')}
+          </button>
+          <button type="button" className="sign-toggle" disabled={controlsDisabled} aria-pressed={skipProduct} onClick={props.onToggleSkipProduct}>
+            {'Skip product: ' + (skipProduct ? 'On' : 'Off')}
+          </button>
+        </div>
+        <div className="keypad">
+          <div className="numpad" aria-label="Number pad">
+            {['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', '⌫'].map((key) => (
+              <button key={key} type="button" disabled={controlsDisabled} aria-label={key === '⌫' ? 'Backspace' : key}
+                onClick={() => key === '⌫' ? props.onBackspace() : props.onDigit(key)}>
+                {key}
+              </button>
+            ))}
+          </div>
+          <div className="dpad" aria-label="Move between cells">
+            <button type="button" className="dpad-up" disabled={controlsDisabled} onClick={() => props.onMove(-1, 0)} aria-label="Previous row">↑</button>
+            <button type="button" className="dpad-left" disabled={controlsDisabled} onClick={() => props.onMove(0, -1)} aria-label="Previous cell">←</button>
+            <span className="dpad-center" aria-hidden="true">{focused.row + 1}</span>
+            <button type="button" className="dpad-right" disabled={controlsDisabled} onClick={() => props.onMove(0, 1)} aria-label="Next cell">→</button>
+            <button type="button" className="dpad-down" disabled={controlsDisabled} onClick={() => props.onMove(1, 0)} aria-label="Next row">↓</button>
+          </div>
+        </div>
+        <div className="recorder-actions">
+          {skipProduct && focused.field === 'product' && (
+            <button type="button" disabled={saveDisabled}
+              onClick={props.onMarkProductEmpty}>Mark empty & next</button>
+          )}
+          <button type="button" disabled={controlsDisabled || value === ''} onClick={props.onClear}>Clear</button>
+          <button type="button" className="save-next" disabled={saveDisabled}
+            onClick={props.onSave}>{saving ? 'Saving…' : 'Save & next'}</button>
+        </div>
       </div>
       <p role="status">{status}</p>
     </div>

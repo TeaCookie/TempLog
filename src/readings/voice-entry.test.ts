@@ -1,12 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  VOICE_ENERGY_THRESHOLD,
+  VOICE_GRAMMAR_WORDS,
   applyVoiceNumber,
+  audioRms,
+  isVoiceWarmUp,
   classifyVoiceWords,
+  createVoskModel,
   createVoiceEntryController,
+  downloadVoiceModelBlob,
   playRejectSound,
   type RejectAudioContextLike,
   type VoiceEntryHandlers,
+  type VoiceEntryState,
+  type VoiceLoadProgress,
+  type VoiceModelLoader,
+  type VoskGlobalLike,
 } from './voice-entry.ts';
 import type { LocalCells } from './local-session-store.ts';
 
@@ -132,6 +142,339 @@ test('controller without mic support and without test mode cannot start listenin
   assert.equal(controller.listening, false);
   assert.match(controller.state.error, /unavailable/);
   controller.dispose();
+});
+
+test('recorder grammar is the proof page number-only word list', () => {
+  assert.deepEqual([...VOICE_GRAMMAR_WORDS], [
+    'zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine',
+    'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen',
+    'seventeen', 'eighteen', 'nineteen', 'twenty', 'thirty', 'forty', 'fifty',
+    'sixty', 'point', 'negative', 'positive', '[unk]',
+  ]);
+});
+
+function fakeDownloadResponse(chunks: Uint8Array[], total: number | null) {
+  let index = 0;
+  return {
+    ok: true,
+    status: 200,
+    headers: {
+      get: (name: string) => (name.toLowerCase() === 'content-length' && total !== null ? String(total) : null),
+    },
+    body: {
+      getReader: () => ({
+        read: async () => (index < chunks.length
+          ? { done: false as const, value: chunks[index++] }
+          : { done: true as const, value: undefined }),
+      }),
+    },
+    arrayBuffer: async () => {
+      const joined = new Uint8Array(chunks.reduce((sum, chunk) => sum + chunk.length, 0));
+      let offset = 0;
+      for (const chunk of chunks) { joined.set(chunk, offset); offset += chunk.length; }
+      return joined.buffer;
+    },
+  };
+}
+
+test('downloadVoiceModelBlob reports monotonic progress and returns the full blob', async () => {
+  const reports: VoiceLoadProgress[] = [];
+  const blob = await downloadVoiceModelBlob(
+    'https://example.test/model.tar.gz',
+    (progress) => reports.push({ ...progress }),
+    async () => fakeDownloadResponse([new Uint8Array(100), new Uint8Array(50)], 150),
+  );
+  assert.equal(blob.size, 150);
+  assert.deepEqual(reports.at(-1), { receivedBytes: 150, totalBytes: 150 });
+  assert.ok(reports.every((progress, i) => i === 0 || progress.receivedBytes >= reports[i - 1].receivedBytes));
+});
+
+test('downloadVoiceModelBlob tolerates a missing content-length and a body-less response', async () => {
+  const streamedReports: VoiceLoadProgress[] = [];
+  const streamed = await downloadVoiceModelBlob(
+    'https://example.test/model.tar.gz',
+    (progress) => streamedReports.push({ ...progress }),
+    async () => fakeDownloadResponse([new Uint8Array(40)], null),
+  );
+  assert.equal(streamed.size, 40);
+  assert.deepEqual(streamedReports.at(-1), { receivedBytes: 40, totalBytes: null });
+
+  const fallbackReports: VoiceLoadProgress[] = [];
+  const fallback = await downloadVoiceModelBlob(
+    'https://example.test/model.tar.gz',
+    (progress) => fallbackReports.push({ ...progress }),
+    async () => ({ ...fakeDownloadResponse([new Uint8Array(10), new Uint8Array(5)], 15), body: null }),
+  );
+  assert.equal(fallback.size, 15);
+  assert.deepEqual(fallbackReports.at(-1), { receivedBytes: 15, totalBytes: 15 });
+
+  await assert.rejects(
+    downloadVoiceModelBlob('https://example.test/model.tar.gz', () => undefined, async () => ({
+      ...fakeDownloadResponse([], null), ok: false, status: 503,
+    })),
+    /503/,
+  );
+});
+
+class FakeRecognizer {
+  on(): void {}
+  acceptWaveform(): void {}
+  retrieveFinalResult(): void {}
+  remove(): void {}
+}
+
+class FakeAudioContext {
+  static instances: FakeAudioContext[] = [];
+  sampleRate = 16000;
+  state = 'suspended';
+  destination = {};
+  currentTime = 0;
+  resumed = false;
+  constructor() { FakeAudioContext.instances.push(this); }
+  async resume(): Promise<void> { this.resumed = true; this.state = 'running'; }
+  createMediaStreamSource(): unknown { return { connect(): void {}, disconnect(): void {} }; }
+  createScriptProcessor(): unknown { return { connect(): void {}, disconnect(): void {}, onaudioprocess: null }; }
+  createGain(): unknown { return { gain: { value: 1 }, connect(): void {}, disconnect(): void {} }; }
+  createBuffer(channels: number, length: number, sampleRate: number): unknown {
+    return { numberOfChannels: channels, length, sampleRate, getChannelData: () => new Float32Array(length) };
+  }
+  async close(): Promise<void> { this.state = 'closed'; }
+}
+
+const audioCallOrder: string[] = [];
+
+function installFakeAudio(): () => void {
+  const globals = globalThis as unknown as Record<string, unknown>;
+  const previousAudioContext = globals.AudioContext;
+  const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  globals.AudioContext = FakeAudioContext;
+  Object.defineProperty(globalThis, 'navigator', {
+    value: {
+      mediaDevices: {
+        getUserMedia: async () => {
+          audioCallOrder.push('mic');
+          return { getTracks: () => [] };
+        },
+      },
+    },
+    configurable: true,
+  });
+  return () => {
+    if (previousAudioContext === undefined) delete globals.AudioContext;
+    else globals.AudioContext = previousAudioContext;
+    if (navigatorDescriptor) Object.defineProperty(globalThis, 'navigator', navigatorDescriptor);
+    else delete (globalThis as unknown as Record<string, unknown>).navigator;
+  };
+}
+
+test('controller reports starting phases and progress, resumes audio, and caches the model across starts', async () => {
+  const restore = installFakeAudio();
+  FakeAudioContext.instances = [];
+  audioCallOrder.length = 0;
+  try {
+    let loadCalls = 0;
+    let releaseGate = (): void => undefined;
+    const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+    const fakeModel = { ready: true, KaldiRecognizer: FakeRecognizer };
+    const loadModel: VoiceModelLoader = async (events) => {
+      loadCalls += 1;
+      audioCallOrder.push('load');
+      events.phase('script');
+      events.phase('downloading-model');
+      events.progress({ receivedBytes: 50, totalBytes: 100 });
+      await gate;
+      events.phase('loading-model');
+      return fakeModel as never;
+    };
+    const seen: VoiceEntryState[] = [];
+    const controller = createVoiceEntryController(
+      { onNumber: () => undefined, onReject: () => undefined, getNegativeOn: () => true },
+      { testMode: false, supported: true, loadModel, onStateChange: (state) => seen.push({ ...state }) },
+    );
+
+    const started = controller.start();
+    assert.equal(controller.state.starting, true);
+    assert.equal(controller.listening, false);
+    // Microphone permission is requested before the model load starts.
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+    assert.deepEqual(audioCallOrder.slice(0, 2), ['mic', 'load']);
+    assert.equal(controller.state.loadPhase, 'downloading-model');
+    assert.deepEqual(controller.state.loadProgress, { receivedBytes: 50, totalBytes: 100 });
+    releaseGate();
+    await started;
+
+    assert.equal(controller.listening, true);
+    assert.equal(controller.state.starting, false);
+    assert.equal(controller.state.loadPhase, 'idle');
+    assert.ok(seen.some((state) => state.starting && state.loadPhase === 'downloading-model'));
+    assert.equal(FakeAudioContext.instances.length, 1);
+    assert.equal(FakeAudioContext.instances[0].resumed, true);
+
+    await controller.stop();
+    await controller.start();
+    assert.equal(loadCalls, 1);
+    assert.equal(controller.listening, true);
+    await controller.stop();
+    controller.dispose();
+  } finally {
+    restore();
+  }
+});
+
+test('stop during model load cancels the start instead of listening', async () => {
+  const restore = installFakeAudio();
+  try {
+    let releaseGate = (): void => undefined;
+    const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
+    const fakeModel = { ready: true, KaldiRecognizer: FakeRecognizer };
+    const loadModel: VoiceModelLoader = async () => {
+      await gate;
+      return fakeModel as never;
+    };
+    const controller = createVoiceEntryController(
+      { onNumber: () => undefined, onReject: () => undefined, getNegativeOn: () => true },
+      { testMode: false, supported: true, loadModel },
+    );
+    const started = controller.start();
+    assert.equal(controller.state.starting, true);
+    await controller.stop();
+    assert.equal(controller.state.starting, false);
+    releaseGate();
+    await started;
+    assert.equal(controller.listening, false);
+    controller.dispose();
+  } finally {
+    restore();
+  }
+});
+
+test('audioRms and voice warm-up helpers gate noise and stream-start transients', () => {
+  assert.equal(audioRms(new Float32Array(0)), 0);
+  assert.equal(audioRms(new Float32Array([0, 0, 0, 0])), 0);
+  assert.ok(audioRms(new Float32Array([0.001, -0.001, 0.001])) < VOICE_ENERGY_THRESHOLD);
+  assert.ok(audioRms(new Float32Array([0.5, -0.5, 0.5, -0.5])) > VOICE_ENERGY_THRESHOLD);
+  assert.equal(isVoiceWarmUp(1000, 1000), true);
+  assert.equal(isVoiceWarmUp(1000, 1999), true);
+  assert.equal(isVoiceWarmUp(1000, 2000), false);
+});
+
+class CapturingRecognizer {
+  static last: CapturingRecognizer | undefined;
+  listener: ((message: { result?: { text?: string } }) => void) | undefined;
+  constructor() { CapturingRecognizer.last = this; }
+  on(event: string, listener: (message: { result?: { text?: string } }) => void): void {
+    if (event === 'result') this.listener = listener;
+  }
+  acceptWaveform(): void {}
+  retrieveFinalResult(): void {}
+  remove(): void {}
+  emitResult(text: string): void {
+    this.listener?.({ result: { text } });
+  }
+}
+
+test('recognizer results during warm-up are dropped, later results save', async () => {
+  const restore = installFakeAudio();
+  const realNow = Date.now;
+  try {
+    const numbers: number[] = [];
+    const controller = createVoiceEntryController(
+      { onNumber: (value) => { numbers.push(value); }, onReject: () => undefined, getNegativeOn: () => true },
+      {
+        testMode: false,
+        supported: true,
+        loadModel: async () => ({ ready: true, KaldiRecognizer: CapturingRecognizer }) as never,
+      },
+    );
+    await controller.start();
+    assert.equal(controller.listening, true);
+    const recognizer = CapturingRecognizer.last;
+    assert.ok(recognizer);
+    recognizer.emitResult('five');
+    assert.deepEqual(numbers, []);
+    Date.now = () => realNow() + 2000;
+    recognizer.emitResult('five');
+    assert.deepEqual(numbers, [-5]);
+    await controller.stop();
+    controller.dispose();
+  } finally {
+    Date.now = realNow;
+    restore();
+  }
+});
+
+type FakeModelListener = (message: { result?: boolean; error?: string }) => void;
+
+class FakeEventModel {
+  static urls: string[] = [];
+  ready = false;
+  KaldiRecognizer = FakeRecognizer;
+  private listeners = new Map<string, FakeModelListener[]>();
+
+  constructor(url: string) {
+    FakeEventModel.urls.push(url);
+    queueMicrotask(() => {
+      if (url.includes('bad')) {
+        this.emit('error', { error: 'worker exploded' });
+      } else if (url.includes('never')) {
+        // Neither load nor error: createModel would hang forever here.
+      } else if (url.includes('false')) {
+        this.emit('load', { result: false });
+      } else {
+        this.ready = true;
+        this.emit('load', { result: true });
+      }
+    });
+  }
+
+  on(event: string, listener: FakeModelListener): void {
+    const existing = this.listeners.get(event) ?? [];
+    existing.push(listener);
+    this.listeners.set(event, existing);
+  }
+
+  private emit(event: string, message: { result?: boolean; error?: string }): void {
+    for (const listener of this.listeners.get(event) ?? []) listener(message);
+  }
+}
+
+test('createVoskModel resolves via Model load events without createModel', async () => {
+  FakeEventModel.urls = [];
+  const Vosk: VoskGlobalLike = {
+    Model: FakeEventModel,
+    createModel: async () => { throw new Error('createModel must not be called'); },
+  };
+  const model = await createVoskModel(Vosk, 'https://example.test/model.tar.gz');
+  assert.equal(model.ready, true);
+  assert.deepEqual(FakeEventModel.urls, ['https://example.test/model.tar.gz']);
+});
+
+test('createVoskModel rejects on worker error and on load result false', async () => {
+  const Vosk: VoskGlobalLike = {
+    Model: FakeEventModel,
+    createModel: async () => { throw new Error('createModel must not be called'); },
+  };
+  await assert.rejects(createVoskModel(Vosk, 'bad-url'), /worker exploded/);
+  await assert.rejects(createVoskModel(Vosk, 'false-url'), /did not load/);
+});
+
+test('createVoskModel times out when the worker never answers', async () => {
+  const Vosk: VoskGlobalLike = {
+    Model: FakeEventModel,
+    createModel: async () => { throw new Error('createModel must not be called'); },
+  };
+  await assert.rejects(createVoskModel(Vosk, 'never-url', 25), /took too long/);
+});
+
+test('createVoskModel falls back to createModel when Model is absent', async () => {
+  const Vosk: VoskGlobalLike = {
+    createModel: async (url) => {
+      assert.equal(url, 'https://example.test/model.tar.gz');
+      return { ready: true, KaldiRecognizer: FakeRecognizer };
+    },
+  };
+  const model = await createVoskModel(Vosk, 'https://example.test/model.tar.gz');
+  assert.equal(model.ready, true);
 });
 
 test('playRejectSound schedules two beeps on a fake audio context', () => {
