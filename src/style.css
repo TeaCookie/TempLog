@@ -361,7 +361,7 @@ button[type="submit"]:hover:not(:disabled) {
 }
 
 .numpad-display {
-  width: min(100%, 18rem);
+  width: 100%;
   min-height: 3.25rem;
   padding: 0.5rem 0.8rem;
   border: 1px solid var(--line-strong);
@@ -378,16 +378,78 @@ button[type="submit"]:hover:not(:disabled) {
   border-color: var(--accent);
 }
 
+.entry-panel {
+  display: grid;
+  justify-items: stretch;
+  gap: 0.75rem;
+  width: min(100%, 22rem);
+}
+
+.entry-toggles {
+  display: flex;
+  gap: 0.5rem;
+}
+
+.entry-toggles button {
+  flex: 1;
+}
+
+.keypad {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0.75rem;
+}
+
 .numpad {
   display: grid;
-  width: min(100%, 18rem);
+  width: 100%;
   grid-template-columns: repeat(3, 1fr);
   gap: 0.5rem;
 }
 
 .numpad button {
   min-height: 3.5rem;
-  font-size: 1.2rem;
+  padding: 0.5rem 0.25rem;
+  font-size: 1.25rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.dpad {
+  display: grid;
+  grid-template-columns: repeat(3, 3rem);
+  grid-template-areas:
+    ". up ."
+    "left center right"
+    ". down .";
+  gap: 0.4rem;
+  justify-content: center;
+}
+
+.dpad button {
+  min-height: 3rem;
+  padding: 0.25rem;
+  font-size: 1.3rem;
+  line-height: 1;
+}
+
+.dpad .dpad-up { grid-area: up; }
+.dpad .dpad-left { grid-area: left; }
+.dpad .dpad-right { grid-area: right; }
+.dpad .dpad-down { grid-area: down; }
+
+.dpad-center {
+  grid-area: center;
+  display: grid;
+  place-items: center;
+  min-height: 3rem;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  background: var(--inset);
+  color: var(--muted);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
 }
 
 .recorder-actions {
@@ -397,16 +459,80 @@ button[type="submit"]:hover:not(:disabled) {
   gap: 0.5rem;
 }
 
-.recorder-actions button:last-child {
+.recorder-actions .save-next {
+  flex: 1 1 10rem;
   background: var(--brand);
   border-color: var(--brand);
   color: #fff;
 }
 
+.voice-entry-wrap {
+  display: grid;
+  justify-items: stretch;
+  gap: 0.6rem;
+  width: min(100%, 22rem);
+}
+
 .recorder .voice-entry {
-  width: min(100%, 18rem);
+  width: 100%;
   min-height: 3rem;
   font-size: 1rem;
+}
+
+.voice-loading {
+  display: grid;
+  gap: 0.4rem;
+}
+
+.voice-loading p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.92rem;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.voice-progress {
+  height: 0.65rem;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: #fff;
+}
+
+.voice-progress-fill {
+  height: 100%;
+  width: 0;
+  background: var(--accent);
+  transition: width 0.15s linear;
+}
+
+.voice-progress.is-indeterminate .voice-progress-fill {
+  width: 40%;
+  transition: none;
+  animation: voice-progress-slide 1.1s ease-in-out infinite;
+}
+
+@keyframes voice-progress-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(280%); }
+}
+
+@media (max-width: 34rem) {
+  .keypad {
+    grid-template-columns: 1fr;
+    justify-items: center;
+  }
+
+  .dpad {
+    width: 100%;
+    grid-template-columns: repeat(4, 1fr);
+    grid-template-areas: "left up down right";
+  }
+
+  .dpad-center {
+    display: none;
+  }
 }
 
 .recorder .voice-entry.is-listening {
@@ -434,6 +560,12 @@ button[type="submit"]:hover:not(:disabled) {
     animation: none;
     background: var(--danger-soft);
     border-color: var(--danger);
+  }
+
+  .voice-progress.is-indeterminate .voice-progress-fill {
+    animation: none;
+    width: 100%;
+    opacity: 0.5;
   }
 }
 

@@ -35,6 +35,23 @@ export interface VoiceEntryHandlers {
   getNegativeOn: () => boolean;
 }
 
+/**
+ * Where a real (Vosk) start currently is. The first Start tap downloads
+ * the voice script (~6 MB) and model (~41 MB) and starts the engine in a
+ * worker; that used to happen silently, so the recorder looked frozen.
+ * Phases surface in order so the UI can show what is happening:
+ * `script` (runtime download), `downloading-model` (model download, with
+ * byte progress), `loading-model` (worker untar/engine start),
+ * `microphone` (permission + audio graph). `idle` whenever not starting.
+ */
+export type VoiceLoadPhase = 'idle' | 'script' | 'downloading-model' | 'loading-model' | 'microphone';
+
+export interface VoiceLoadProgress {
+  receivedBytes: number;
+  /** Content-Length of the model response, or null when the server sent none. */
+  totalBytes: number | null;
+}
+
 export interface VoiceEntryState {
   listening: boolean;
   starting: boolean;
@@ -42,13 +59,25 @@ export interface VoiceEntryState {
   testMode: boolean;
   mode: 'none' | 'vosk' | 'typed';
   error: string;
+  loadPhase: VoiceLoadPhase;
+  loadProgress: VoiceLoadProgress | null;
 }
+
+export interface VoiceModelLoadEvents {
+  phase: (phase: VoiceLoadPhase) => void;
+  progress: (progress: VoiceLoadProgress) => void;
+}
+
+/** Loads the shared Vosk model (script + download + engine). Injectable in tests. */
+export type VoiceModelLoader = (events: VoiceModelLoadEvents) => Promise<VoskModelLike>;
 
 export interface VoiceEntryOptions {
   /** Allow typed-word injection as the listening source when no mic runs. */
   testMode?: boolean;
   /** Override mic support detection (tests). */
   supported?: boolean;
+  /** Override the model loader (tests). The result is cached per loader and shared across starts. */
+  loadModel?: VoiceModelLoader;
   onStateChange?: (state: VoiceEntryState) => void;
 }
 
@@ -73,6 +102,10 @@ export interface UseVoiceEntryResult {
   supported: boolean;
   testMode: boolean;
   listening: boolean;
+  /** True while a real start is loading (script/model/engine/mic not yet ready). */
+  starting: boolean;
+  loadPhase: VoiceLoadPhase;
+  loadProgress: VoiceLoadProgress | null;
   error: string;
   start: (options?: VoiceStartOptions) => Promise<void>;
   stop: () => Promise<void>;
@@ -241,11 +274,11 @@ interface VoskRecognizerLike {
   retrieveFinalResult: () => void;
   remove: () => void;
 }
-interface VoskModelLike {
+export interface VoskModelLike {
   ready: boolean;
   KaldiRecognizer: new (sampleRate: number, grammar?: string) => VoskRecognizerLike;
 }
-interface VoskGlobalLike {
+export interface VoskGlobalLike {
   createModel: (url: string) => Promise<VoskModelLike>;
 }
 
@@ -268,6 +301,115 @@ function loadVoskScript(): Promise<VoskGlobalLike> {
     script.onerror = () => reject(new Error('On-device voice files are unavailable.'));
     document.head.appendChild(script);
   });
+}
+
+/** Minimal structural shape of the model download response (real fetch satisfies it). */
+export interface VoiceModelDownloadResponseLike {
+  ok: boolean;
+  status: number;
+  headers: { get: (name: string) => string | null };
+  body: {
+    getReader: () => {
+      read: () => Promise<{ done: boolean; value?: Uint8Array }>;
+    };
+  } | null;
+  arrayBuffer: () => Promise<ArrayBuffer>;
+}
+
+export type VoiceModelFetchLike = (url: string) => Promise<VoiceModelDownloadResponseLike>;
+
+/**
+ * Download the model archive ourselves (instead of letting the Vosk
+ * worker fetch it) so the Start tap can show real progress. Reports are
+ * throttled to 256 KB steps plus the final report. A missing
+ * Content-Length yields a null total; a body-less response falls back to
+ * a single arrayBuffer read.
+ */
+export async function downloadVoiceModelBlob(
+  url: string,
+  report: (progress: VoiceLoadProgress) => void,
+  fetchImpl: VoiceModelFetchLike = (requestUrl) => fetch(requestUrl) as unknown as Promise<VoiceModelDownloadResponseLike>,
+): Promise<Blob> {
+  const response = await fetchImpl(url);
+  if (!response.ok) throw new Error(`Voice model download failed (${response.status}).`);
+  const headerTotal = Number(response.headers.get('content-length'));
+  const totalBytes = Number.isFinite(headerTotal) && headerTotal > 0 ? headerTotal : null;
+  if (!response.body) {
+    const buffer = await response.arrayBuffer();
+    report({ receivedBytes: buffer.byteLength, totalBytes: buffer.byteLength });
+    return new Blob([buffer]);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let receivedBytes = 0;
+  let lastReported = -1;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value && value.length > 0) {
+      chunks.push(value);
+      receivedBytes += value.length;
+      if (receivedBytes - lastReported >= 256 * 1024) {
+        lastReported = receivedBytes;
+        report({ receivedBytes, totalBytes });
+      }
+    }
+  }
+  report({ receivedBytes, totalBytes });
+  return new Blob(chunks as BlobPart[]);
+}
+
+/**
+ * Default model loader: script, then a progress-reporting model
+ * download, then engine start from a blob URL (the worker fetch becomes
+ * a local read). Falls back to the direct model URL when the worker
+ * refuses the blob URL. The blob URL is deliberately never revoked: the
+ * worker may fetch lazily, and one page lifetime is acceptable.
+ */
+async function loadDefaultVoiceModel(events: VoiceModelLoadEvents): Promise<VoskModelLike> {
+  events.phase('script');
+  const Vosk = await loadVoskScript();
+  events.phase('downloading-model');
+  const blob = await downloadVoiceModelBlob(VOSK_MODEL_URL, (progress) => events.progress(progress));
+  events.phase('loading-model');
+  if (typeof URL.createObjectURL !== 'function') {
+    const model = await Vosk.createModel(VOSK_MODEL_URL);
+    if (!model.ready) throw new Error('On-device voice model did not load.');
+    return model;
+  }
+  const blobUrl = URL.createObjectURL(blob);
+  try {
+    const model = await Vosk.createModel(blobUrl);
+    if (!model.ready) throw new Error('On-device voice model did not load.');
+    return model;
+  } catch {
+    URL.revokeObjectURL(blobUrl);
+    const model = await Vosk.createModel(VOSK_MODEL_URL);
+    if (!model.ready) throw new Error('On-device voice model did not load.');
+    return model;
+  }
+}
+
+// One shared model per loader: the proof page loads the model once and
+// reuses it across Start/Stop, and the recorder now does the same
+// instead of re-downloading ~41 MB on every tap. A failed load clears
+// the cache so the next tap retries. Concurrent starters share the
+// in-flight promise (progress goes to the starter that began it).
+let sharedModelPromise: Promise<VoskModelLike> | null = null;
+let sharedModelLoader: VoiceModelLoader | null = null;
+
+function loadVoiceModelShared(loader: VoiceModelLoader, events: VoiceModelLoadEvents): Promise<VoskModelLike> {
+  if (sharedModelPromise && sharedModelLoader === loader) return sharedModelPromise;
+  sharedModelLoader = loader;
+  const promise = loader(events);
+  sharedModelPromise = promise;
+  promise.catch(() => {
+    if (sharedModelPromise === promise) {
+      sharedModelPromise = null;
+      sharedModelLoader = null;
+    }
+  });
+  return promise;
 }
 
 function hasMicApis(): boolean {
@@ -299,6 +441,7 @@ export function createVoiceEntryController(
   const testMode = options.testMode ?? defaultTestMode();
   const state: VoiceEntryState = {
     listening: false, starting: false, supported, testMode, mode: 'none', error: '',
+    loadPhase: 'idle', loadProgress: null,
   };
   let disposed = false;
   let generation = 0;
@@ -334,7 +477,7 @@ export function createVoiceEntryController(
     const closing = recognizer;
     if (closing) {
       try { closing.retrieveFinalResult(); } catch { /* recognizer already gone */ }
-      window.setTimeout(() => { try { closing.remove(); } catch { /* already removed */ } }, 1000);
+      globalThis.setTimeout(() => { try { closing.remove(); } catch { /* already removed */ } }, 1000);
     }
     node = source = stream = recognizer = undefined;
     if (context && context.state !== 'closed') void context.close().catch(() => undefined);
@@ -342,12 +485,22 @@ export function createVoiceEntryController(
   }
 
   async function startReal(gen: number): Promise<void> {
-    const Vosk = await loadVoskGlobalWithScript();
-    if (gen !== generation || disposed) return;
-    const grammar = JSON.stringify(VOICE_GRAMMAR_WORDS);
-    const model = await Vosk.createModel(VOSK_MODEL_URL);
+    const reportPhase = (phase: VoiceLoadPhase) => {
+      if (gen === generation && !disposed) { state.loadPhase = phase; notify(); }
+    };
+    const reportProgress = (progress: VoiceLoadProgress) => {
+      if (gen === generation && !disposed) { state.loadProgress = progress; notify(); }
+    };
+    // Cached model (repeat taps): the loader never runs, so name the
+    // brief wait ourselves. A fresh load overwrites this immediately.
+    reportPhase('loading-model');
+    const model = await loadVoiceModelShared(options.loadModel ?? loadDefaultVoiceModel, {
+      phase: reportPhase,
+      progress: reportProgress,
+    });
     if (gen !== generation || disposed) return;
     if (!model.ready) throw new Error('On-device voice model did not load.');
+    const grammar = JSON.stringify(VOICE_GRAMMAR_WORDS);
     const AudioCtor = (globalThis as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext })
       .AudioContext ?? (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtor || !globalThis.navigator.mediaDevices?.getUserMedia) {
@@ -355,6 +508,16 @@ export function createVoiceEntryController(
     }
     const audioContext = new AudioCtor();
     context = audioContext;
+    // The Start tap is long past by the time the model is ready, so
+    // autoplay policy may leave this context suspended and no audio
+    // would ever reach the recognizer. The proof page creates its
+    // context inside the click and never hits this; resume explicitly.
+    try { await audioContext.resume(); } catch { /* the state check below reports it */ }
+    if (gen !== generation || disposed) { cleanupAudio(); return; }
+    if (audioContext.state === 'suspended') {
+      throw new Error('Microphone audio could not start in this browser.');
+    }
+    reportPhase('microphone');
     const mediaStream = await globalThis.navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
     });
@@ -379,10 +542,8 @@ export function createVoiceEntryController(
     state.mode = 'vosk';
     state.listening = true;
     state.error = '';
-  }
-
-  async function loadVoskGlobalWithScript(): Promise<VoskGlobalLike> {
-    return loadVoskScript();
+    state.loadPhase = 'idle';
+    state.loadProgress = null;
   }
 
   async function start(startOptions?: VoiceStartOptions): Promise<void> {
@@ -398,6 +559,8 @@ export function createVoiceEntryController(
           state.mode = 'typed';
           state.listening = true;
           state.error = '';
+          state.loadPhase = 'idle';
+          state.loadProgress = null;
         } else if (supported || voskGlobal()) {
           await startReal(gen);
         } else {
@@ -415,6 +578,8 @@ export function createVoiceEntryController(
             state.listening = false;
             state.error = error instanceof Error ? error.message : 'Voice entry could not start.';
           }
+          state.loadPhase = 'idle';
+          state.loadProgress = null;
         }
       } finally {
         if (gen === generation) {
@@ -434,6 +599,8 @@ export function createVoiceEntryController(
     state.starting = false;
     state.mode = 'none';
     state.error = '';
+    state.loadPhase = 'idle';
+    state.loadProgress = null;
     cleanupAudio();
     notify();
   }
@@ -471,6 +638,9 @@ export function useVoiceEntry(
   const handlersRef = useRef(handlers);
   handlersRef.current = handlers;
   const [listening, setListening] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [loadPhase, setLoadPhase] = useState<VoiceLoadPhase>('idle');
+  const [loadProgress, setLoadProgress] = useState<VoiceLoadProgress | null>(null);
   const [error, setError] = useState('');
   const controllerRef = useRef<VoiceEntryController | null>(null);
   if (!controllerRef.current) {
@@ -483,8 +653,12 @@ export function useVoiceEntry(
       {
         testMode: options.testMode ?? defaultTestMode(),
         supported: options.supported,
+        loadModel: options.loadModel,
         onStateChange: (next) => {
           setListening(next.listening);
+          setStarting(next.starting);
+          setLoadPhase(next.loadPhase);
+          setLoadProgress(next.loadProgress);
           setError(next.error);
         },
       },
@@ -504,5 +678,5 @@ export function useVoiceEntry(
   const stop = useCallback(() => controller.stop(), [controller]);
   const injectWords = useCallback((words: string) => controller.injectWords(words), [controller]);
 
-  return { supported: controller.supported, testMode: controller.testMode, listening, error, start, stop, injectWords };
+  return { supported: controller.supported, testMode: controller.testMode, listening, starting, loadPhase, loadProgress, error, start, stop, injectWords };
 }
