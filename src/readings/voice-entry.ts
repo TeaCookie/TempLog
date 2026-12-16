@@ -36,13 +36,14 @@ export interface VoiceEntryHandlers {
 }
 
 /**
- * Where a real (Vosk) start currently is. The first Start tap downloads
- * the voice script (~6 MB) and model (~41 MB) and starts the engine in a
- * worker; that used to happen silently, so the recorder looked frozen.
- * Phases surface in order so the UI can show what is happening:
- * `script` (runtime download), `downloading-model` (model download, with
- * byte progress), `loading-model` (worker untar/engine start),
- * `microphone` (permission + audio graph). `idle` whenever not starting.
+ * Where a real (Vosk) start currently is. The tap asks for the
+ * microphone first (`microphone`), then downloads the voice script
+ * (~6 MB) and model (~41 MB) and starts the engine in a worker; that
+ * used to happen silently after the tap, so the recorder looked frozen
+ * and no mic prompt appeared until the very end. Remaining phases:
+ * `script` (runtime download), `downloading-model` (model download,
+ * with byte progress), `loading-model` (worker untar/engine start).
+ * `idle` whenever not starting.
  */
 export type VoiceLoadPhase = 'idle' | 'script' | 'downloading-model' | 'loading-model' | 'microphone';
 
@@ -277,9 +278,11 @@ interface VoskRecognizerLike {
 export interface VoskModelLike {
   ready: boolean;
   KaldiRecognizer: new (sampleRate: number, grammar?: string) => VoskRecognizerLike;
+  on?: (event: string, listener: (message: { result?: boolean; error?: string }) => void) => void;
 }
 export interface VoskGlobalLike {
   createModel: (url: string) => Promise<VoskModelLike>;
+  Model?: new (url: string) => VoskModelLike;
 }
 
 function voskGlobal(): VoskGlobalLike | undefined {
@@ -359,12 +362,66 @@ export async function downloadVoiceModelBlob(
   return new Blob(chunks as BlobPart[]);
 }
 
+/** Upper bound for one engine-load attempt (worker download + extract). */
+export const VOSK_MODEL_LOAD_TIMEOUT_MS = 60_000;
+
+function withLoadTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = globalThis.setTimeout(() => {
+      reject(new Error('On-device voice model took too long to load.'));
+    }, timeoutMs);
+    promise.then(
+      (value) => { globalThis.clearTimeout(timer); resolve(value); },
+      (error: unknown) => { globalThis.clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
+/**
+ * Start one engine load. `createModel` in vosk-browser only settles on
+ * the worker "load" event: a worker-side failure (fetch refused,
+ * filesystem quota, extract error) posts "error" and the promise never
+ * settles, which stranded the recorder on "Preparing voice engine…"
+ * forever. Prefer the Model class so errors reject properly, and race
+ * a timeout either way; the caller falls back from blob URL to the
+ * direct model URL when an attempt fails.
+ */
+export async function createVoskModel(
+  Vosk: VoskGlobalLike,
+  url: string,
+  timeoutMs: number = VOSK_MODEL_LOAD_TIMEOUT_MS,
+): Promise<VoskModelLike> {
+  const ModelCtor = Vosk.Model;
+  if (typeof ModelCtor === 'function') {
+    const model = new ModelCtor(url);
+    if (typeof model.on === 'function') {
+      // Call as a method (model.on), never detached: the real Model's
+      // on() relies on its receiver.
+      await withLoadTimeout(new Promise<void>((resolve, reject) => {
+        model.on?.('load', (message) => {
+          if (message.result) resolve();
+          else reject(new Error('On-device voice model did not load.'));
+        });
+        model.on?.('error', (message) => {
+          reject(new Error(message.error || 'On-device voice model did not load.'));
+        });
+      }), timeoutMs);
+      if (!model.ready) throw new Error('On-device voice model did not load.');
+      return model;
+    }
+  }
+  const model = await withLoadTimeout(Vosk.createModel(url), timeoutMs);
+  if (!model.ready) throw new Error('On-device voice model did not load.');
+  return model;
+}
+
 /**
  * Default model loader: script, then a progress-reporting model
  * download, then engine start from a blob URL (the worker fetch becomes
- * a local read). Falls back to the direct model URL when the worker
- * refuses the blob URL. The blob URL is deliberately never revoked: the
- * worker may fetch lazily, and one page lifetime is acceptable.
+ * a local read). Falls back to the direct model URL when the blob load
+ * fails or stalls. The blob URL is revoked once the attempt settles:
+ * the worker finishes downloading before it reports load, so nothing
+ * fetches it lazily afterwards.
  */
 async function loadDefaultVoiceModel(events: VoiceModelLoadEvents): Promise<VoskModelLike> {
   events.phase('script');
@@ -373,20 +430,16 @@ async function loadDefaultVoiceModel(events: VoiceModelLoadEvents): Promise<Vosk
   const blob = await downloadVoiceModelBlob(VOSK_MODEL_URL, (progress) => events.progress(progress));
   events.phase('loading-model');
   if (typeof URL.createObjectURL !== 'function') {
-    const model = await Vosk.createModel(VOSK_MODEL_URL);
-    if (!model.ready) throw new Error('On-device voice model did not load.');
-    return model;
+    return createVoskModel(Vosk, VOSK_MODEL_URL);
   }
   const blobUrl = URL.createObjectURL(blob);
   try {
-    const model = await Vosk.createModel(blobUrl);
-    if (!model.ready) throw new Error('On-device voice model did not load.');
+    const model = await createVoskModel(Vosk, blobUrl);
+    URL.revokeObjectURL(blobUrl);
     return model;
   } catch {
     URL.revokeObjectURL(blobUrl);
-    const model = await Vosk.createModel(VOSK_MODEL_URL);
-    if (!model.ready) throw new Error('On-device voice model did not load.');
-    return model;
+    return createVoskModel(Vosk, VOSK_MODEL_URL);
   }
 }
 
@@ -491,6 +544,36 @@ export function createVoiceEntryController(
     const reportProgress = (progress: VoiceLoadProgress) => {
       if (gen === generation && !disposed) { state.loadProgress = progress; notify(); }
     };
+    const requestMicrophone = () => globalThis.navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+    });
+    const AudioCtor = (globalThis as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext })
+      .AudioContext ?? (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtor || !globalThis.navigator.mediaDevices?.getUserMedia) {
+      throw new Error('On-device voice is unavailable in this browser.');
+    }
+    // Microphone first, while the Start tap is still fresh: the prompt
+    // appears immediately (previously it came after the model download,
+    // so a slow or stuck load looked like nothing was happening), a
+    // denial fails fast without downloading ~41 MB, and the context is
+    // created inside the gesture instead of after the download, when
+    // autoplay policy may leave it suspended. The permission stream is
+    // released straight away so the mic is not left hot during the
+    // download; permission persists, so the second request below does
+    // not prompt again.
+    const audioContext = new AudioCtor();
+    context = audioContext;
+    try { await audioContext.resume(); } catch { /* the state check below reports it */ }
+    if (gen !== generation || disposed) { cleanupAudio(); return; }
+    if (audioContext.state === 'suspended') {
+      throw new Error('Microphone audio could not start in this browser.');
+    }
+    reportPhase('microphone');
+    const permissionStream = await requestMicrophone();
+    permissionStream.getTracks().forEach((track) => {
+      try { track.stop(); } catch { /* track already ended */ }
+    });
+    if (gen !== generation || disposed) { cleanupAudio(); return; }
     // Cached model (repeat taps): the loader never runs, so name the
     // brief wait ourselves. A fresh load overwrites this immediately.
     reportPhase('loading-model');
@@ -498,29 +581,10 @@ export function createVoiceEntryController(
       phase: reportPhase,
       progress: reportProgress,
     });
-    if (gen !== generation || disposed) return;
+    if (gen !== generation || disposed) { cleanupAudio(); return; }
     if (!model.ready) throw new Error('On-device voice model did not load.');
     const grammar = JSON.stringify(VOICE_GRAMMAR_WORDS);
-    const AudioCtor = (globalThis as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext })
-      .AudioContext ?? (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtor || !globalThis.navigator.mediaDevices?.getUserMedia) {
-      throw new Error('On-device voice is unavailable in this browser.');
-    }
-    const audioContext = new AudioCtor();
-    context = audioContext;
-    // The Start tap is long past by the time the model is ready, so
-    // autoplay policy may leave this context suspended and no audio
-    // would ever reach the recognizer. The proof page creates its
-    // context inside the click and never hits this; resume explicitly.
-    try { await audioContext.resume(); } catch { /* the state check below reports it */ }
-    if (gen !== generation || disposed) { cleanupAudio(); return; }
-    if (audioContext.state === 'suspended') {
-      throw new Error('Microphone audio could not start in this browser.');
-    }
-    reportPhase('microphone');
-    const mediaStream = await globalThis.navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
-    });
+    const mediaStream = await requestMicrophone();
     stream = mediaStream;
     if (gen !== generation || disposed) { cleanupAudio(); return; }
     const rec = new model.KaldiRecognizer(audioContext.sampleRate, grammar);

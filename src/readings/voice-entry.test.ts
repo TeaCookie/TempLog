@@ -4,6 +4,7 @@ import {
   VOICE_GRAMMAR_WORDS,
   applyVoiceNumber,
   classifyVoiceWords,
+  createVoskModel,
   createVoiceEntryController,
   downloadVoiceModelBlob,
   playRejectSound,
@@ -12,6 +13,7 @@ import {
   type VoiceEntryState,
   type VoiceLoadProgress,
   type VoiceModelLoader,
+  type VoskGlobalLike,
 } from './voice-entry.ts';
 import type { LocalCells } from './local-session-store.ts';
 
@@ -232,13 +234,22 @@ class FakeAudioContext {
   async close(): Promise<void> { this.state = 'closed'; }
 }
 
+const audioCallOrder: string[] = [];
+
 function installFakeAudio(): () => void {
   const globals = globalThis as unknown as Record<string, unknown>;
   const previousAudioContext = globals.AudioContext;
   const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   globals.AudioContext = FakeAudioContext;
   Object.defineProperty(globalThis, 'navigator', {
-    value: { mediaDevices: { getUserMedia: async () => ({ getTracks: () => [] }) } },
+    value: {
+      mediaDevices: {
+        getUserMedia: async () => {
+          audioCallOrder.push('mic');
+          return { getTracks: () => [] };
+        },
+      },
+    },
     configurable: true,
   });
   return () => {
@@ -252,6 +263,7 @@ function installFakeAudio(): () => void {
 test('controller reports starting phases and progress, resumes audio, and caches the model across starts', async () => {
   const restore = installFakeAudio();
   FakeAudioContext.instances = [];
+  audioCallOrder.length = 0;
   try {
     let loadCalls = 0;
     let releaseGate = (): void => undefined;
@@ -259,6 +271,7 @@ test('controller reports starting phases and progress, resumes audio, and caches
     const fakeModel = { ready: true, KaldiRecognizer: FakeRecognizer };
     const loadModel: VoiceModelLoader = async (events) => {
       loadCalls += 1;
+      audioCallOrder.push('load');
       events.phase('script');
       events.phase('downloading-model');
       events.progress({ receivedBytes: 50, totalBytes: 100 });
@@ -274,9 +287,12 @@ test('controller reports starting phases and progress, resumes audio, and caches
 
     const started = controller.start();
     assert.equal(controller.state.starting, true);
+    assert.equal(controller.listening, false);
+    // Microphone permission is requested before the model load starts.
+    await new Promise<void>((resolve) => { setImmediate(resolve); });
+    assert.deepEqual(audioCallOrder.slice(0, 2), ['mic', 'load']);
     assert.equal(controller.state.loadPhase, 'downloading-model');
     assert.deepEqual(controller.state.loadProgress, { receivedBytes: 50, totalBytes: 100 });
-    assert.equal(controller.listening, false);
     releaseGate();
     await started;
 
@@ -323,6 +339,80 @@ test('stop during model load cancels the start instead of listening', async () =
   } finally {
     restore();
   }
+});
+
+type FakeModelListener = (message: { result?: boolean; error?: string }) => void;
+
+class FakeEventModel {
+  static urls: string[] = [];
+  ready = false;
+  KaldiRecognizer = FakeRecognizer;
+  private listeners = new Map<string, FakeModelListener[]>();
+
+  constructor(url: string) {
+    FakeEventModel.urls.push(url);
+    queueMicrotask(() => {
+      if (url.includes('bad')) {
+        this.emit('error', { error: 'worker exploded' });
+      } else if (url.includes('never')) {
+        // Neither load nor error: createModel would hang forever here.
+      } else if (url.includes('false')) {
+        this.emit('load', { result: false });
+      } else {
+        this.ready = true;
+        this.emit('load', { result: true });
+      }
+    });
+  }
+
+  on(event: string, listener: FakeModelListener): void {
+    const existing = this.listeners.get(event) ?? [];
+    existing.push(listener);
+    this.listeners.set(event, existing);
+  }
+
+  private emit(event: string, message: { result?: boolean; error?: string }): void {
+    for (const listener of this.listeners.get(event) ?? []) listener(message);
+  }
+}
+
+test('createVoskModel resolves via Model load events without createModel', async () => {
+  FakeEventModel.urls = [];
+  const Vosk: VoskGlobalLike = {
+    Model: FakeEventModel,
+    createModel: async () => { throw new Error('createModel must not be called'); },
+  };
+  const model = await createVoskModel(Vosk, 'https://example.test/model.tar.gz');
+  assert.equal(model.ready, true);
+  assert.deepEqual(FakeEventModel.urls, ['https://example.test/model.tar.gz']);
+});
+
+test('createVoskModel rejects on worker error and on load result false', async () => {
+  const Vosk: VoskGlobalLike = {
+    Model: FakeEventModel,
+    createModel: async () => { throw new Error('createModel must not be called'); },
+  };
+  await assert.rejects(createVoskModel(Vosk, 'bad-url'), /worker exploded/);
+  await assert.rejects(createVoskModel(Vosk, 'false-url'), /did not load/);
+});
+
+test('createVoskModel times out when the worker never answers', async () => {
+  const Vosk: VoskGlobalLike = {
+    Model: FakeEventModel,
+    createModel: async () => { throw new Error('createModel must not be called'); },
+  };
+  await assert.rejects(createVoskModel(Vosk, 'never-url', 25), /took too long/);
+});
+
+test('createVoskModel falls back to createModel when Model is absent', async () => {
+  const Vosk: VoskGlobalLike = {
+    createModel: async (url) => {
+      assert.equal(url, 'https://example.test/model.tar.gz');
+      return { ready: true, KaldiRecognizer: FakeRecognizer };
+    },
+  };
+  const model = await createVoskModel(Vosk, 'https://example.test/model.tar.gz');
+  assert.equal(model.ready, true);
 });
 
 test('playRejectSound schedules two beeps on a fake audio context', () => {

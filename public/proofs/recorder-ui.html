@@ -403,7 +403,10 @@
           els.skipBtn.setAttribute("aria-pressed", String(state.skipProduct));
         }
 
-        function renderDisplay() { els.display.textContent = state.value || "0.0"; }
+        function renderDisplay() {
+          els.display.textContent = state.value || "0.0";
+          els.clearBtn.disabled = state.value === "";
+        }
 
         // entrySeed mirror: value cells seed the display and sign toggle.
         function focusCell(next) {
@@ -672,6 +675,7 @@
           els.clearBtn.addEventListener("click", () => {
             state.value = "";
             renderDisplay();
+            setStatus("Entry cleared.");
           });
           els.saveBtn.addEventListener("click", saveReading);
           els.markEmptyBtn.addEventListener("click", markProductEmpty);

@@ -308,7 +308,7 @@ export function RecorderControls(props: {
             <button type="button" disabled={saveDisabled}
               onClick={props.onMarkProductEmpty}>Mark empty & next</button>
           )}
-          <button type="button" disabled={controlsDisabled} onClick={props.onClear}>Clear</button>
+          <button type="button" disabled={controlsDisabled || value === ''} onClick={props.onClear}>Clear</button>
           <button type="button" className="save-next" disabled={saveDisabled}
             onClick={props.onSave}>{saving ? 'Saving…' : 'Save & next'}</button>
         </div>
