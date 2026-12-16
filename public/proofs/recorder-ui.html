@@ -7,9 +7,9 @@
     <style>
       /* Standalone mirror of the recorder controls from src/style.css and
          src/readings/reading-form-view.tsx (keypad revamp). No sign-in, no
-         database, no network: everything below runs locally with the same
-         focus/save rules as reading-cells.ts. The dashed bar is test-only
-         simulation controls; everything inside the card mirrors the app. */
+         database: everything below runs locally with the same focus/save
+         rules as reading-cells.ts, and voice entry uses the real on-device
+         Vosk engine from ../vendor (same loader flow as voice-entry.ts). */
       :root {
         font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
         color: #172033;
@@ -49,19 +49,6 @@
       .page { width: min(76rem, calc(100% - 2rem)); margin: 1.25rem auto 3rem; display: grid; gap: 1rem; }
       .page > h1 { margin: 0; font-size: 1.5rem; }
       .page > p { margin: 0; color: var(--muted); }
-
-      .simulate {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: 0.5rem;
-        padding: 0.8rem 0.9rem;
-        border: 1px dashed var(--line-strong);
-        border-radius: 0.45rem;
-        background: var(--inset);
-      }
-      .simulate strong { margin-right: 0.25rem; }
-      .simulate span { color: var(--muted); font-size: 0.92rem; }
 
       .recorder {
         display: grid;
@@ -227,18 +214,14 @@
     <main class="page">
       <h1>Recorder UI test</h1>
       <p>
-        Standalone mirror of the recorder screen for layout testing: no sign-in, no
-        database, nothing is saved or uploaded. The numpad, arrow keys (on-screen and
-        physical), toggles, and save rules behave like the real form; voice entry is
-        simulated because this page has no microphone.
+        Standalone mirror of the recorder screen for UI testing: no sign-in, no
+        database, nothing is saved or uploaded. The numpad, arrow keys (on-screen
+        and physical), toggles, and save rules behave like the real form. Voice
+        entry is real: it uses the same on-device Vosk model as the recorder —
+        the first Start downloads about 47 MB, audio never leaves this device,
+        and recognized numbers go into the focused cell. Open this page over
+        HTTPS or on localhost so the browser allows the microphone.
       </p>
-
-      <div class="simulate" aria-label="Test simulations">
-        <strong>Simulate (test only):</strong>
-        <button type="button" id="sim-recognized">Voice hears “sixteen four”</button>
-        <button type="button" id="sim-reject">Voice rejects speech</button>
-        <span>Start voice entry in the card first for the full loading → listening flow.</span>
-      </div>
 
       <section class="recorder" id="recorder" aria-labelledby="reading-title">
         <h2 id="reading-title">Record a session</h2>
@@ -313,7 +296,6 @@
         // Mirror of reading-cells.ts rules with in-memory cells only.
         const ROW_COUNT = 50;
         const FIELDS = ["temp", "product"];
-        const MODEL_BYTES = 41184862;
         const $ = (id) => document.getElementById(id);
 
         const cells = Array.from({ length: ROW_COUNT }, () => ({}));
@@ -323,22 +305,29 @@
           negative: true,
           skipProduct: false,
           rejectCount: 0,
-          voice: "idle", // idle | downloading | preparing | listening
+          voice: "idle", // idle | starting | listening
+          loadPhase: "idle",
+          voiceUnsupported: false,
         };
-        let downloadTimer = null;
-        let prepareTimer = null;
         let rejectTimer = null;
-        let downloadedBytes = 0;
+        let voiceGen = 0;
+        let voiceContext = null;
+        let voiceStream = null;
+        let voiceSource = null;
+        let voiceNode = null;
+        let voiceRecognizer = null;
+        let cachedModelPromise = null;
+        let voiceStartActive = false;
 
         const els = {
           hourTime: $("hour-time"), finishBtn: $("finish-btn"), cellsBody: $("cells-body"),
           focusedCell: $("focused-cell"), voiceBtn: $("voice-btn"), voiceLoading: $("voice-loading"),
           voiceProgress: $("voice-progress"), voiceProgressFill: $("voice-progress-fill"),
-          voiceLoadText: $("voice-load-text"), voiceError: $("voice-error"),
+          voiceLoadText: $("voice-load-text"), voiceError: $("voice-error"), voiceHint: $("voice-hint"),
           display: $("numpad-display"), negativeBtn: $("negative-btn"), skipBtn: $("skip-btn"),
           numpad: $("numpad"), dpadCenter: $("dpad-center"), markEmptyBtn: $("mark-empty-btn"),
           clearBtn: $("clear-btn"), saveBtn: $("save-btn"), statusText: $("status-text"),
-          simRecognized: $("sim-recognized"), simReject: $("sim-reject"), recorder: $("recorder"),
+          recorder: $("recorder"),
         };
 
         function fieldIndex(field) { return FIELDS.indexOf(field); }
@@ -542,74 +531,332 @@
           }
         }
 
-        // Simulated voice entry: downloading (determinate) -> preparing
-        // (indeterminate) -> listening, mirroring the real start phases.
+        // Real voice entry: same flow as voice-entry.ts in the app —
+        // microphone prompt first, then script + model download with
+        // progress, engine load via Model load/error events (createModel
+        // alone never settles on worker errors), 60 s timeout per attempt,
+        // blob URL with direct-URL fallback, model cached across starts.
+        const GRAMMAR_WORDS = [
+          "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+          "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+          "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty",
+          "sixty", "point", "negative", "positive", "[unk]",
+        ];
+        const MODEL_URL = new URL("../vendor/vosk-model-small-en-us-0.15.tar.gz", window.location.href).href;
+
+        // Port of src/number-parser.ts parseReading.
+        const SMALL_NUMBERS = {
+          zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7,
+          eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13,
+          fourteen: 14, fifteen: 15, sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19,
+        };
+        const TENS_WORDS = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
+        function hasWord(table, word) { return Object.prototype.hasOwnProperty.call(table, word); }
+        function parseIntegerWords(words) {
+          if (words.length === 1) {
+            if (hasWord(SMALL_NUMBERS, words[0])) return SMALL_NUMBERS[words[0]];
+            if (hasWord(TENS_WORDS, words[0])) return TENS_WORDS[words[0]];
+            return null;
+          }
+          if (words.length === 2 && hasWord(TENS_WORDS, words[0])) {
+            const ones = SMALL_NUMBERS[words[1]];
+            if (ones !== undefined && ones > 0 && ones < 10) return TENS_WORDS[words[0]] + ones;
+          }
+          return null;
+        }
+        function parseDigitWord(word) {
+          if (!hasWord(SMALL_NUMBERS, word)) return null;
+          const value = SMALL_NUMBERS[word];
+          return value < 10 ? value : null;
+        }
+        function parseReadingWords(spoken, negativeOn) {
+          const normalized = spoken.trim().toLowerCase();
+          if (!normalized || !/^[a-z]+(?:\s+[a-z]+)*$/.test(normalized)) return null;
+          const words = normalized.split(/\s+/);
+          let negative = negativeOn;
+          if (words[0] === "negative" || words[0] === "positive") {
+            negative = words[0] === "negative";
+            words.shift();
+          }
+          if (words.length === 0 || words.includes("negative") || words.includes("positive")) return null;
+          const pointIndex = words.indexOf("point");
+          let value;
+          if (pointIndex !== -1) {
+            if (pointIndex !== words.length - 2) return null;
+            const whole = parseIntegerWords(words.slice(0, pointIndex));
+            const fraction = parseDigitWord(words[pointIndex + 1]);
+            if (whole === null || fraction === null) return null;
+            value = whole + fraction / 10;
+          } else {
+            const whole = parseIntegerWords(words);
+            if (whole !== null) {
+              value = whole;
+            } else if (words.length === 2) {
+              const leading = parseIntegerWords(words.slice(0, 1));
+              const fraction = parseDigitWord(words[1]);
+              if (leading === null || fraction === null) return null;
+              value = leading + fraction / 10;
+            } else if (words.length === 3) {
+              const leading = parseIntegerWords(words.slice(0, 2));
+              const fraction = parseDigitWord(words[2]);
+              if (leading === null || fraction === null) return null;
+              value = leading + fraction / 10;
+            } else {
+              return null;
+            }
+          }
+          return negative ? -value : value;
+        }
+
+        function ensureVoskScript() {
+          if (window.Vosk) return Promise.resolve(window.Vosk);
+          return new Promise((resolve, reject) => {
+            const script = document.createElement("script");
+            script.src = "../vendor/vosk.js";
+            script.onload = () => {
+              if (window.Vosk) resolve(window.Vosk);
+              else reject(new Error("On-device voice files could not be loaded."));
+            };
+            script.onerror = () => reject(new Error("On-device voice files are unavailable."));
+            document.head.appendChild(script);
+          });
+        }
+
+        async function downloadModelBlob(url, report) {
+          const response = await fetch(url);
+          if (!response.ok) throw new Error("Voice model download failed (" + response.status + ").");
+          const headerTotal = Number(response.headers.get("content-length"));
+          const totalBytes = Number.isFinite(headerTotal) && headerTotal > 0 ? headerTotal : null;
+          if (!response.body) {
+            const buffer = await response.arrayBuffer();
+            report({ receivedBytes: buffer.byteLength, totalBytes: buffer.byteLength });
+            return new Blob([buffer]);
+          }
+          const reader = response.body.getReader();
+          const chunks = [];
+          let receivedBytes = 0;
+          let lastReported = -1;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.length > 0) {
+              chunks.push(value);
+              receivedBytes += value.length;
+              if (receivedBytes - lastReported >= 256 * 1024) {
+                lastReported = receivedBytes;
+                report({ receivedBytes, totalBytes });
+              }
+            }
+          }
+          report({ receivedBytes, totalBytes });
+          return new Blob(chunks);
+        }
+
+        function createModelWithTimeout(url) {
+          return new Promise((resolve, reject) => {
+            const timer = window.setTimeout(() => {
+              reject(new Error("On-device voice model took too long to load."));
+            }, 60000);
+            const succeed = (model) => { window.clearTimeout(timer); resolve(model); };
+            const fail = (error) => { window.clearTimeout(timer); reject(error); };
+            if (window.Vosk && typeof window.Vosk.Model === "function") {
+              const model = new window.Vosk.Model(url);
+              model.on("load", (message) => {
+                if (message.result) succeed(model);
+                else fail(new Error("On-device voice model did not load."));
+              });
+              model.on("error", (message) => {
+                fail(new Error(message.error || "On-device voice model did not load."));
+              });
+            } else if (window.Vosk) {
+              window.Vosk.createModel(url).then(succeed, fail);
+            } else {
+              fail(new Error("On-device voice files could not be loaded."));
+            }
+          });
+        }
+
+        async function loadVoskModel(events) {
+          events.phase("script");
+          await ensureVoskScript();
+          events.phase("downloading-model");
+          const blob = await downloadModelBlob(MODEL_URL, (p) => events.progress(p));
+          events.phase("loading-model");
+          if (typeof URL.createObjectURL !== "function") {
+            return createModelWithTimeout(MODEL_URL);
+          }
+          const blobUrl = URL.createObjectURL(blob);
+          try {
+            const model = await createModelWithTimeout(blobUrl);
+            URL.revokeObjectURL(blobUrl);
+            return model;
+          } catch {
+            URL.revokeObjectURL(blobUrl);
+            return createModelWithTimeout(MODEL_URL);
+          }
+        }
+
+        function loadModelShared(gen) {
+          if (!cachedModelPromise) {
+            cachedModelPromise = loadVoskModel({
+              phase: (phase) => { if (gen === voiceGen) setLoadPhase(phase); },
+              progress: (p) => { if (gen === voiceGen) setProgress(p); },
+            }).catch((error) => { cachedModelPromise = null; throw error; });
+          }
+          return cachedModelPromise;
+        }
         function renderVoice() {
           const listening = state.voice === "listening";
-          const starting = state.voice === "downloading" || state.voice === "preparing";
+          const starting = state.voice === "starting";
           els.voiceBtn.classList.toggle("is-listening", listening);
           els.voiceBtn.setAttribute("aria-pressed", String(listening));
-          els.voiceBtn.setAttribute(
-            "aria-label",
-            listening ? "Stop voice entry" : starting ? "Cancel voice loading" : "Start voice entry",
-          );
-          els.voiceBtn.textContent =
-            listening ? "Stop voice entry" : starting ? "Cancel voice loading" : "Start voice entry";
+          const label = listening ? "Stop voice entry" : starting ? "Cancel voice loading" : "Start voice entry";
+          els.voiceBtn.setAttribute("aria-label", label);
+          els.voiceBtn.textContent = label;
           els.voiceBtn.dataset.voiceListening = String(listening);
           els.voiceBtn.dataset.voiceStarting = String(starting);
           els.voiceBtn.dataset.voiceRejectCount = String(state.rejectCount);
           els.voiceLoading.hidden = !starting;
+          els.voiceHint.hidden = !(state.voiceUnsupported && !listening && !starting);
         }
 
-        function setProgress(received, determinate) {
-          els.voiceProgress.classList.toggle("is-indeterminate", !determinate);
-          if (determinate) {
-            const pct = Math.min(100, Math.round((received / MODEL_BYTES) * 100));
+        function setLoadPhase(phase) {
+          state.loadPhase = phase;
+          if (phase === "downloading-model") return;
+          els.voiceProgress.classList.add("is-indeterminate");
+          els.voiceProgress.removeAttribute("aria-valuenow");
+          els.voiceProgressFill.style.width = "";
+          els.voiceLoadText.textContent =
+            phase === "microphone" ? "Waiting for microphone…" :
+            phase === "script" ? "Loading voice engine…" :
+            "Preparing voice engine…";
+        }
+
+        function setProgress(progress) {
+          if (progress.totalBytes) {
+            const pct = Math.min(100, Math.round((progress.receivedBytes / progress.totalBytes) * 100));
+            els.voiceProgress.classList.remove("is-indeterminate");
             els.voiceProgress.setAttribute("aria-valuenow", String(pct));
             els.voiceProgressFill.style.width = pct + "%";
             els.voiceLoadText.textContent =
-              "Downloading voice model… " + formatMb(received) + " of " + formatMb(MODEL_BYTES) + " MB (" + pct + "%)";
+              "Downloading voice model… " + formatMb(progress.receivedBytes) + " of " + formatMb(progress.totalBytes) + " MB (" + pct + "%)";
           } else {
+            els.voiceProgress.classList.add("is-indeterminate");
             els.voiceProgress.removeAttribute("aria-valuenow");
             els.voiceProgressFill.style.width = "";
-            els.voiceLoadText.textContent = "Preparing voice engine…";
+            els.voiceLoadText.textContent = "Downloading voice model… " + formatMb(progress.receivedBytes) + " MB";
           }
         }
 
-        function clearVoiceTimers() {
-          if (downloadTimer) { clearInterval(downloadTimer); downloadTimer = null; }
-          if (prepareTimer) { clearTimeout(prepareTimer); prepareTimer = null; }
+        function showVoiceError(message) {
+          els.voiceError.textContent = message;
+          els.voiceError.hidden = false;
         }
 
-        function startVoice() {
-          state.voice = "downloading";
-          downloadedBytes = 0;
-          renderVoice();
-          setProgress(0, true);
-          downloadTimer = window.setInterval(() => {
-            downloadedBytes = Math.min(MODEL_BYTES, downloadedBytes + 1700000);
-            setProgress(downloadedBytes, true);
-            if (downloadedBytes >= MODEL_BYTES) {
-              clearInterval(downloadTimer);
-              downloadTimer = null;
-              state.voice = "preparing";
-              renderVoice();
-              setProgress(MODEL_BYTES, false);
-              prepareTimer = window.setTimeout(() => {
-                prepareTimer = null;
-                state.voice = "listening";
-                renderVoice();
-                setStatus("Voice entry listening (simulated). Use the simulation buttons above to feed it words.");
-              }, 1400);
-            }
-          }, 90);
+        function hideVoiceError() {
+          els.voiceError.textContent = "";
+          els.voiceError.hidden = true;
+        }
+
+        function cleanupVoice() {
+          try { if (voiceNode) voiceNode.disconnect(); } catch { /* already disconnected */ }
+          try { if (voiceSource) voiceSource.disconnect(); } catch { /* already disconnected */ }
+          if (voiceStream) voiceStream.getTracks().forEach((track) => { try { track.stop(); } catch { /* ended */ } });
+          const closing = voiceRecognizer;
+          if (closing) {
+            try { closing.retrieveFinalResult(); } catch { /* recognizer already gone */ }
+            window.setTimeout(() => { try { closing.remove(); } catch { /* already removed */ } }, 1000);
+          }
+          voiceNode = null;
+          voiceSource = null;
+          voiceStream = null;
+          voiceRecognizer = null;
+          if (voiceContext && voiceContext.state !== "closed") {
+            const closingContext = voiceContext;
+            try {
+              const result = closingContext.close();
+              if (result && result.catch) result.catch(() => undefined);
+            } catch { /* context already closed */ }
+          }
+          voiceContext = null;
         }
 
         function stopVoice(message) {
-          clearVoiceTimers();
+          voiceGen += 1;
           state.voice = "idle";
+          state.loadPhase = "idle";
+          cleanupVoice();
           renderVoice();
           if (message) setStatus(message);
+        }
+
+        async function startVoice() {
+          if (voiceStartActive) return;
+          voiceStartActive = true;
+          const gen = voiceGen + 1;
+          voiceGen = gen;
+          state.voice = "starting";
+          state.loadPhase = "idle";
+          hideVoiceError();
+          renderVoice();
+          const requestMicrophone = () => navigator.mediaDevices.getUserMedia({
+            audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+          });
+          try {
+            const AudioCtor = window.AudioContext || window.webkitAudioContext;
+            if (!AudioCtor || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+              throw new Error("On-device voice is unavailable in this browser.");
+            }
+            const ctx = new AudioCtor();
+            voiceContext = ctx;
+            try { await ctx.resume(); } catch { /* the state check below reports it */ }
+            if (gen !== voiceGen) { cleanupVoice(); return; }
+            if (ctx.state === "suspended") {
+              throw new Error("Microphone audio could not start in this browser.");
+            }
+            setLoadPhase("microphone");
+            const permissionStream = await requestMicrophone();
+            permissionStream.getTracks().forEach((track) => { try { track.stop(); } catch { /* ended */ } });
+            if (gen !== voiceGen) { cleanupVoice(); return; }
+            setLoadPhase("loading-model");
+            const model = await loadModelShared(gen);
+            if (gen !== voiceGen) { cleanupVoice(); return; }
+            if (!model || !model.ready) throw new Error("On-device voice model did not load.");
+            const mediaStream = await requestMicrophone();
+            voiceStream = mediaStream;
+            if (gen !== voiceGen) { cleanupVoice(); return; }
+            const recognizer = new model.KaldiRecognizer(ctx.sampleRate, JSON.stringify(GRAMMAR_WORDS));
+            voiceRecognizer = recognizer;
+            recognizer.on("result", (message) => {
+              const text = message.result && message.result.text ? message.result.text.trim() : "";
+              if (text && gen === voiceGen) handleWords(text);
+            });
+            const source = ctx.createMediaStreamSource(mediaStream);
+            voiceSource = source;
+            const node = ctx.createScriptProcessor(4096, 1, 1);
+            voiceNode = node;
+            node.onaudioprocess = (event) => {
+              if (gen === voiceGen) recognizer.acceptWaveform(event.inputBuffer);
+            };
+            source.connect(node);
+            node.connect(ctx.destination);
+            if (gen !== voiceGen) { cleanupVoice(); return; }
+            state.voice = "listening";
+            state.loadPhase = "idle";
+            renderVoice();
+            setStatus("Listening — say a number, then pause.");
+          } catch (error) {
+            if (gen === voiceGen) {
+              cleanupVoice();
+              state.voice = "idle";
+              state.loadPhase = "idle";
+              renderVoice();
+              showVoiceError(error && error.message ? error.message : "Voice entry could not start.");
+              setStatus("Voice entry could not start.");
+            }
+          } finally {
+            voiceStartActive = false;
+          }
         }
 
         function playRejectBeep() {
@@ -634,11 +881,7 @@
           } catch { /* the flash still shows without sound */ }
         }
 
-        function simulateReject() {
-          if (state.voice !== "listening") {
-            setStatus("Start simulated voice entry first, then reject speech.");
-            return;
-          }
+        function handleReject() {
           playRejectBeep();
           state.rejectCount += 1;
           els.voiceBtn.dataset.voiceRejectCount = String(state.rejectCount);
@@ -653,13 +896,15 @@
           }, 900);
         }
 
-        function simulateRecognized() {
-          if (state.voice !== "listening") {
-            setStatus("Start simulated voice entry first, then feed it words.");
+        function handleWords(raw) {
+          const transcript = raw.trim();
+          if (!transcript) return;
+          const value = parseReadingWords(transcript, state.negative);
+          if (value === null) {
+            handleReject();
             return;
           }
-          // "sixteen four" through the sign toggle, like the real classifier.
-          applyReading(state.negative ? -16.4 : 16.4);
+          applyReading(value);
         }
 
         function wireControls() {
@@ -681,11 +926,9 @@
           els.markEmptyBtn.addEventListener("click", markProductEmpty);
           els.voiceBtn.addEventListener("click", () => {
             if (state.voice === "listening") stopVoice("Voice entry stopped.");
-            else if (state.voice === "idle") startVoice();
+            else if (state.voice === "idle") void startVoice();
             else stopVoice("Voice loading cancelled.");
           });
-          els.simRecognized.addEventListener("click", simulateRecognized);
-          els.simReject.addEventListener("click", simulateReject);
           document.querySelectorAll("[data-move]").forEach((button) => {
             button.addEventListener("click", () => {
               const [rowDelta, fieldDelta] = button.dataset.move.split(",").map(Number);
@@ -712,6 +955,11 @@
         }
 
         function init() {
+          state.voiceUnsupported = !(
+            navigator.mediaDevices && navigator.mediaDevices.getUserMedia &&
+            (window.AudioContext || window.webkitAudioContext)
+          );
+          if (state.voiceUnsupported) els.voiceBtn.disabled = true;
           const hour = new Date();
           hour.setMinutes(0, 0, 0);
           els.hourTime.dateTime = hour.toISOString();

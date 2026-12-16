@@ -54,5 +54,6 @@ recording until both platforms have been evaluated in the noisy environment.
 ## Recorder UI test page
 
 `/proofs/recorder-ui.html` is a standalone mirror of the recorder screen (50-row
-table, numpad, directional pad, voice loading bar) for layout testing without
-sign-in or a database. Voice entry there is simulated; nothing is saved.
+table, numpad, directional pad, voice loading bar) for testing without sign-in
+or a database. Voice entry there uses the real on-device Vosk model through
+the microphone; nothing is saved or uploaded.
