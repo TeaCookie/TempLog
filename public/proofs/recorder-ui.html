@@ -189,6 +189,8 @@
       }
 
       .voice-loading { display: grid; gap: 0.4rem; }
+      /* display:grid above would otherwise override the hidden attribute. */
+      .voice-loading[hidden] { display: none; }
       .voice-loading p { margin: 0; color: var(--muted); font-size: 0.92rem; font-variant-numeric: tabular-nums; text-align: center; }
       .voice-progress { height: 0.65rem; overflow: hidden; border: 1px solid var(--line-strong); border-radius: 999px; background: #fff; }
       .voice-progress-fill { height: 100%; width: 0; background: var(--accent); transition: width 0.15s linear; }
@@ -315,7 +317,10 @@
         let voiceStream = null;
         let voiceSource = null;
         let voiceNode = null;
+        let voiceGain = null;
+        let voiceSilentBuffer = null;
         let voiceRecognizer = null;
+        let voiceRecognizerStartedAtMs = 0;
         let cachedModelPromise = null;
         let voiceStartActive = false;
 
@@ -543,6 +548,20 @@
           "sixty", "point", "negative", "positive", "[unk]",
         ];
         const MODEL_URL = new URL("../vendor/vosk-model-small-en-us-0.15.tar.gz", window.location.href).href;
+        const VOICE_WARM_UP_MS = 1000;
+        const VOICE_ENERGY_THRESHOLD = 0.008;
+        function audioRms(channelData) {
+          if (channelData.length === 0) return 0;
+          let sum = 0;
+          for (let i = 0; i < channelData.length; i += 1) {
+            const sample = channelData[i];
+            sum += sample * sample;
+          }
+          return Math.sqrt(sum / channelData.length);
+        }
+        function isVoiceWarmUp(startedAtMs, nowMs) {
+          return nowMs - startedAtMs < VOICE_WARM_UP_MS;
+        }
 
         // Port of src/number-parser.ts parseReading.
         const SMALL_NUMBERS = {
@@ -760,6 +779,7 @@
 
         function cleanupVoice() {
           try { if (voiceNode) voiceNode.disconnect(); } catch { /* already disconnected */ }
+          try { if (voiceGain) voiceGain.disconnect(); } catch { /* already disconnected */ }
           try { if (voiceSource) voiceSource.disconnect(); } catch { /* already disconnected */ }
           if (voiceStream) voiceStream.getTracks().forEach((track) => { try { track.stop(); } catch { /* ended */ } });
           const closing = voiceRecognizer;
@@ -768,9 +788,11 @@
             window.setTimeout(() => { try { closing.remove(); } catch { /* already removed */ } }, 1000);
           }
           voiceNode = null;
+          voiceGain = null;
           voiceSource = null;
           voiceStream = null;
           voiceRecognizer = null;
+          voiceSilentBuffer = null;
           if (voiceContext && voiceContext.state !== "closed") {
             const closingContext = voiceContext;
             try {
@@ -827,7 +849,9 @@
             if (gen !== voiceGen) { cleanupVoice(); return; }
             const recognizer = new model.KaldiRecognizer(ctx.sampleRate, JSON.stringify(GRAMMAR_WORDS));
             voiceRecognizer = recognizer;
+            voiceRecognizerStartedAtMs = Date.now();
             recognizer.on("result", (message) => {
+              if (isVoiceWarmUp(voiceRecognizerStartedAtMs, Date.now())) return;
               const text = message.result && message.result.text ? message.result.text.trim() : "";
               if (text && gen === voiceGen) handleWords(text);
             });
@@ -836,10 +860,23 @@
             const node = ctx.createScriptProcessor(4096, 1, 1);
             voiceNode = node;
             node.onaudioprocess = (event) => {
-              if (gen === voiceGen) recognizer.acceptWaveform(event.inputBuffer);
+              if (gen !== voiceGen) return;
+              const input = event.inputBuffer;
+              if (audioRms(input.getChannelData(0)) < VOICE_ENERGY_THRESHOLD) {
+                if (!voiceSilentBuffer || voiceSilentBuffer.length !== input.length || voiceSilentBuffer.sampleRate !== input.sampleRate) {
+                  voiceSilentBuffer = ctx.createBuffer(1, input.length, input.sampleRate);
+                }
+                recognizer.acceptWaveform(voiceSilentBuffer);
+              } else {
+                recognizer.acceptWaveform(input);
+              }
             };
             source.connect(node);
-            node.connect(ctx.destination);
+            const gain = ctx.createGain();
+            gain.gain.value = 0;
+            voiceGain = gain;
+            node.connect(gain);
+            gain.connect(ctx.destination);
             if (gen !== voiceGen) { cleanupVoice(); return; }
             state.voice = "listening";
             state.loadPhase = "idle";

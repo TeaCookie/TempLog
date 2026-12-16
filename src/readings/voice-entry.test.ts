@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  VOICE_ENERGY_THRESHOLD,
   VOICE_GRAMMAR_WORDS,
   applyVoiceNumber,
+  audioRms,
+  isVoiceWarmUp,
   classifyVoiceWords,
   createVoskModel,
   createVoiceEntryController,
@@ -231,6 +234,10 @@ class FakeAudioContext {
   async resume(): Promise<void> { this.resumed = true; this.state = 'running'; }
   createMediaStreamSource(): unknown { return { connect(): void {}, disconnect(): void {} }; }
   createScriptProcessor(): unknown { return { connect(): void {}, disconnect(): void {}, onaudioprocess: null }; }
+  createGain(): unknown { return { gain: { value: 1 }, connect(): void {}, disconnect(): void {} }; }
+  createBuffer(channels: number, length: number, sampleRate: number): unknown {
+    return { numberOfChannels: channels, length, sampleRate, getChannelData: () => new Float32Array(length) };
+  }
   async close(): Promise<void> { this.state = 'closed'; }
 }
 
@@ -337,6 +344,61 @@ test('stop during model load cancels the start instead of listening', async () =
     assert.equal(controller.listening, false);
     controller.dispose();
   } finally {
+    restore();
+  }
+});
+
+test('audioRms and voice warm-up helpers gate noise and stream-start transients', () => {
+  assert.equal(audioRms(new Float32Array(0)), 0);
+  assert.equal(audioRms(new Float32Array([0, 0, 0, 0])), 0);
+  assert.ok(audioRms(new Float32Array([0.001, -0.001, 0.001])) < VOICE_ENERGY_THRESHOLD);
+  assert.ok(audioRms(new Float32Array([0.5, -0.5, 0.5, -0.5])) > VOICE_ENERGY_THRESHOLD);
+  assert.equal(isVoiceWarmUp(1000, 1000), true);
+  assert.equal(isVoiceWarmUp(1000, 1999), true);
+  assert.equal(isVoiceWarmUp(1000, 2000), false);
+});
+
+class CapturingRecognizer {
+  static last: CapturingRecognizer | undefined;
+  listener: ((message: { result?: { text?: string } }) => void) | undefined;
+  constructor() { CapturingRecognizer.last = this; }
+  on(event: string, listener: (message: { result?: { text?: string } }) => void): void {
+    if (event === 'result') this.listener = listener;
+  }
+  acceptWaveform(): void {}
+  retrieveFinalResult(): void {}
+  remove(): void {}
+  emitResult(text: string): void {
+    this.listener?.({ result: { text } });
+  }
+}
+
+test('recognizer results during warm-up are dropped, later results save', async () => {
+  const restore = installFakeAudio();
+  const realNow = Date.now;
+  try {
+    const numbers: number[] = [];
+    const controller = createVoiceEntryController(
+      { onNumber: (value) => { numbers.push(value); }, onReject: () => undefined, getNegativeOn: () => true },
+      {
+        testMode: false,
+        supported: true,
+        loadModel: async () => ({ ready: true, KaldiRecognizer: CapturingRecognizer }) as never,
+      },
+    );
+    await controller.start();
+    assert.equal(controller.listening, true);
+    const recognizer = CapturingRecognizer.last;
+    assert.ok(recognizer);
+    recognizer.emitResult('five');
+    assert.deepEqual(numbers, []);
+    Date.now = () => realNow() + 2000;
+    recognizer.emitResult('five');
+    assert.deepEqual(numbers, [-5]);
+    await controller.stop();
+    controller.dispose();
+  } finally {
+    Date.now = realNow;
     restore();
   }
 });

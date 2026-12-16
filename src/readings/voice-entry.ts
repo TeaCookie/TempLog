@@ -476,6 +476,32 @@ function hasMicApis(): boolean {
   }
 }
 
+/** Results this soon after recognizer creation are stream-start transients, not speech. */
+export const VOICE_WARM_UP_MS = 1000;
+
+/**
+ * Below this RMS level a 4096-sample buffer is treated as room noise:
+ * the recognizer is fed silence instead, so endpointing still works
+ * but fan/cooler hum cannot hallucinate number words (with a
+ * numbers-only grammar, onset pops and noise tend to decode as a
+ * leading "one" plus a digit, e.g. −1.5 for "one five").
+ */
+export const VOICE_ENERGY_THRESHOLD = 0.008;
+
+export function audioRms(channelData: Float32Array): number {
+  if (channelData.length === 0) return 0;
+  let sum = 0;
+  for (let i = 0; i < channelData.length; i += 1) {
+    const sample = channelData[i];
+    sum += sample * sample;
+  }
+  return Math.sqrt(sum / channelData.length);
+}
+
+export function isVoiceWarmUp(startedAtMs: number, nowMs: number): boolean {
+  return nowMs - startedAtMs < VOICE_WARM_UP_MS;
+}
+
 function defaultTestMode(): boolean {
   try {
     const meta = import.meta as { env?: { DEV?: boolean } };
@@ -503,7 +529,10 @@ export function createVoiceEntryController(
   let stream: MediaStream | undefined;
   let source: MediaStreamAudioSourceNode | undefined;
   let node: ScriptProcessorNode | undefined;
+  let gainNode: GainNode | undefined;
+  let silentBuffer: AudioBuffer | undefined;
   let recognizer: VoskRecognizerLike | undefined;
+  let recognizerStartedAtMs = 0;
 
   function notify() {
     options.onStateChange?.({ ...state });
@@ -525,6 +554,7 @@ export function createVoiceEntryController(
 
   function cleanupAudio(): void {
     try { node?.disconnect(); } catch { /* already disconnected */ }
+    try { gainNode?.disconnect(); } catch { /* already disconnected */ }
     try { source?.disconnect(); } catch { /* already disconnected */ }
     stream?.getTracks().forEach((track) => track.stop());
     const closing = recognizer;
@@ -532,7 +562,8 @@ export function createVoiceEntryController(
       try { closing.retrieveFinalResult(); } catch { /* recognizer already gone */ }
       globalThis.setTimeout(() => { try { closing.remove(); } catch { /* already removed */ } }, 1000);
     }
-    node = source = stream = recognizer = undefined;
+    node = gainNode = source = stream = recognizer = undefined;
+    silentBuffer = undefined;
     if (context && context.state !== 'closed') void context.close().catch(() => undefined);
     context = undefined;
   }
@@ -589,7 +620,11 @@ export function createVoiceEntryController(
     if (gen !== generation || disposed) { cleanupAudio(); return; }
     const rec = new model.KaldiRecognizer(audioContext.sampleRate, grammar);
     recognizer = rec;
+    recognizerStartedAtMs = Date.now();
     rec.on('result', (message) => {
+      // Stream-start transients (device pop, first buffers) often decode
+      // as a phantom leading "one"; drop results from the warm-up window.
+      if (isVoiceWarmUp(recognizerStartedAtMs, Date.now())) return;
       const text = message.result?.text?.trim();
       if (text) handleWords(text);
     });
@@ -598,10 +633,27 @@ export function createVoiceEntryController(
     const processor = audioContext.createScriptProcessor(4096, 1, 1);
     node = processor;
     processor.onaudioprocess = (event) => {
-      if (gen === generation) rec.acceptWaveform(event.inputBuffer);
+      if (gen !== generation) return;
+      const input = event.inputBuffer;
+      if (audioRms(input.getChannelData(0)) < VOICE_ENERGY_THRESHOLD) {
+        // Room noise only: feed silence so endpointing still tracks
+        // pauses, but hum/clatter cannot hallucinate number words.
+        if (!silentBuffer || silentBuffer.length !== input.length || silentBuffer.sampleRate !== input.sampleRate) {
+          silentBuffer = audioContext.createBuffer(1, input.length, input.sampleRate);
+        }
+        rec.acceptWaveform(silentBuffer);
+      } else {
+        rec.acceptWaveform(input);
+      }
     };
     mediaSource.connect(processor);
-    processor.connect(audioContext.destination);
+    // Zero-gain output keeps the processor running without playing the
+    // microphone back through the speakers (feedback into the mic).
+    const gain = audioContext.createGain();
+    gain.gain.value = 0;
+    gainNode = gain;
+    processor.connect(gain);
+    gain.connect(audioContext.destination);
     if (gen !== generation || disposed) { cleanupAudio(); return; }
     state.mode = 'vosk';
     state.listening = true;
