@@ -287,13 +287,15 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
     if (!request.authUser?.isOwner) { response.status(403).json({ error: 'Only the designated owner can create manager accounts' }); return; }
     if (!auth.createManager) { response.status(501).json({ error: 'Manager account creation is not available' }); return; }
     const body = request.body as { email?: unknown; password?: unknown; phoneNumber?: unknown } | undefined;
+    // Phone is optional (#137): the manager supplies and proves their own
+    // number at SMS enrollment; validate its format only when sent.
     if (typeof body?.email !== 'string' || !/^\S+@\S+\.\S+$/.test(body.email.trim()) ||
       typeof body.password !== 'string' || body.password.length < 6 ||
-      typeof body.phoneNumber !== 'string' || !/^\+[1-9]\d{7,14}$/.test(body.phoneNumber.trim())) {
-      response.status(400).json({ error: 'Enter a valid email, a password of at least 6 characters, and a phone number in E.164 format' }); return;
+      (body.phoneNumber !== undefined && (typeof body.phoneNumber !== 'string' || !/^\+[1-9]\d{7,14}$/.test(body.phoneNumber.trim())))) {
+      response.status(400).json({ error: 'Enter a valid email and a password of at least 6 characters' }); return;
     }
     try {
-      const result = await auth.createManager(body.email, body.password, body.phoneNumber.trim());
+      const result = await auth.createManager(body.email, body.password, typeof body.phoneNumber === 'string' ? body.phoneNumber.trim() : '');
       try {
         await database.query(`INSERT INTO app_users (firebase_uid,email,role,active) VALUES ($1,$2,'manager',TRUE)
           ON CONFLICT (firebase_uid) DO UPDATE SET email=EXCLUDED.email, role='manager', active=TRUE, updated_at=NOW()`,

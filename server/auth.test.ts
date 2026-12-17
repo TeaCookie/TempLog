@@ -265,6 +265,10 @@ test('only the designated owner can create managers from the UI (#134 follow-up)
   // Duplicate email/phone conflicts; the new manager can sign in as a
   // plain (non-owner) manager.
   assert.equal((await postManager(ownerToken, validBody)).status, 409);
+
+  // Phone is optional (#137): the manager supplies it at enrollment.
+  const phoneless = await postManager(ownerToken, { email: 'phoneless-manager@example.test', password: 'phoneless-password' });
+  assert.equal(phoneless.status, 201);
   const newManagerToken = await login('new-manager@example.test', 'new-manager-password');
   const me = await (await get('/api/auth/me', newManagerToken)).json() as { user: { role: string; isOwner: boolean } };
   assert.equal(me.user.role, 'manager');

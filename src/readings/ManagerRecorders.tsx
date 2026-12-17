@@ -57,7 +57,6 @@ export function ManagerRecorders() {
   const [isOwner, setIsOwner] = React.useState(false);
   const [managerEmail, setManagerEmail] = React.useState('');
   const [managerPassword, setManagerPassword] = React.useState('');
-  const [managerPhone, setManagerPhone] = React.useState('');
   const [managerStatus, setManagerStatus] = React.useState('');
   const [managerBusy, setManagerBusy] = React.useState(false);
 
@@ -130,9 +129,8 @@ export function ManagerRecorders() {
 
   async function submitCreateManager(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const phoneError = usPhoneValidationError(managerPhone);
-    if (phoneError) { setManagerStatus(phoneError); return; }
-    const e164Phone = toE164PhoneNumber(managerPhone)!;
+    // No phone field (#137): the manager supplies and proves their own
+    // number at SMS enrollment during their first sign-in.
     setManagerStatus('');
     setManagerBusy(true);
     try {
@@ -141,14 +139,13 @@ export function ManagerRecorders() {
       const response = await fetch('/api/managers', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: managerEmail, password: managerPassword, phoneNumber: e164Phone }),
+        body: JSON.stringify({ email: managerEmail, password: managerPassword }),
       });
       const result = await response.json() as { error?: string; user?: { email: string } };
       if (!response.ok) throw new Error(result.error ?? 'Could not create manager account');
       setManagerStatus(`Manager account created for ${result.user?.email ?? managerEmail}. They finish setup (email verification + SMS) when they sign in.`);
       setManagerEmail('');
       setManagerPassword('');
-      setManagerPhone('');
     } catch (error) {
       setManagerStatus(error instanceof Error ? error.message : 'Could not create manager account');
     } finally {
@@ -405,10 +402,6 @@ export function ManagerRecorders() {
           <label>
             Temporary password
             <input autoComplete="new-password" type="password" minLength={6} value={managerPassword} onChange={(event) => setManagerPassword(event.target.value)} required disabled={managerBusy} />
-          </label>
-          <label>
-            Phone number
-            <PhoneNumberInput value={managerPhone} onChange={setManagerPhone} required disabled={managerBusy} />
           </label>
           {managerStatus && <p role="status">{managerStatus}</p>}
           <button type="submit" disabled={managerBusy}>{managerBusy ? 'Working…' : 'Create manager'}</button>

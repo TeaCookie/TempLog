@@ -70,7 +70,7 @@ export function createFakeAuthService(options: { accounts: FakeAccount[]; now?: 
     },
     async createManager(email, password, phoneNumber) {
       const normalizedEmail = email.trim().toLowerCase();
-      if (accounts.some(a => a.email.toLowerCase() === normalizedEmail || a.phoneNumber === phoneNumber)) throw new RecorderAccountError('already-exists');
+      if (accounts.some(a => a.email.toLowerCase() === normalizedEmail || (phoneNumber !== '' && a.phoneNumber === phoneNumber))) throw new RecorderAccountError('already-exists');
       const account = { email: normalizedEmail, password, phoneNumber, role: 'manager' as const };
       accounts.push(account);
       return { user: { uid: normalizedEmail, email: normalizedEmail, role: 'manager' } };
