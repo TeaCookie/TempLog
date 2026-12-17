@@ -153,7 +153,6 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
   // the admin key) and held only for this unlocked session.
   const [signingRecord, setSigningRecord] = React.useState<{ publicKeyPem: string; keyId: string } | null>(null);
   const [signingPrivateKeyPem, setSigningPrivateKeyPem] = React.useState('');
-  const [signingPassphrase, setSigningPassphrase] = React.useState('');
   const [signingStatus, setSigningStatus] = React.useState('');
 
   const backgroundDecryption = React.useMemo(() => createBrowserBackgroundDecryption(), []);
@@ -330,7 +329,7 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
   // private-key PEM into this one function. Pair verification and the
   // unlocked-key lifecycle (lockKey here, timeout under #74) are identical
   // for both proofs, and neither proof bypasses this check.
-  async function acceptUnlockedPrivateKey(unlocked: string, publicKeyPemOverride?: string) {
+  async function acceptUnlockedPrivateKey(unlocked: string, publicKeyPemOverride?: string, unlockPassphrase?: string) {
     const publicKeyPem = publicKeyPemOverride ?? storedKey?.publicKeyPem;
     if (!publicKeyPem) return;
     await verifyAdminKeyPair(publicKeyPem, unlocked);
@@ -338,12 +337,16 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
     setPrivateKeyPem(unlocked);
     setPassphrase('');
     setStatus('Admin key unlocked on this device.');
+    if (isOwner || storedKey?.isOwner) await loadSigningKey(unlocked, unlockPassphrase);
   }
 
-  // Owner only (#138): fetch the signing-key record at passphrase unlock
-  // and decrypt the signing private key with the same passphrase. A
-  // different signing passphrase leaves publishing disabled this session.
-  async function loadSigningKey(unlockPassphrase: string) {
+  // Owner only (#138): the signing private key is wrapped with a secret
+  // derived from the unlocked admin private key — no third password to
+  // remember, and passphrase rotation (which leaves the admin key itself
+  // unchanged) cannot orphan it. Keys created before this derivation
+  // existed were wrapped with the admin passphrase directly; those still
+  // unwrap via the passphrase fallback when unlocking by passphrase.
+  async function loadSigningKey(unlockedAdminPrivateKeyPem: string, unlockPassphrase?: string) {
     try {
       const response = await apiRequest('/api/readings/owner-signing-key/own');
       if (!response.ok) { setSigningRecord(null); return; }
@@ -351,13 +354,21 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
         publicKeyPem: string; keyId: string; encryptedPrivateKey: string; salt: string; iv: string; kdfIterations: number;
       };
       setSigningRecord({ publicKeyPem: record.publicKeyPem, keyId: record.keyId });
+      const derivedSecret = btoa(unlockedAdminPrivateKeyPem);
       try {
-        setSigningPrivateKeyPem(await unlockWithPassphrase(record, unlockPassphrase));
+        setSigningPrivateKeyPem(await unlockWithPassphrase(record, derivedSecret));
         setSigningStatus('');
-      } catch {
-        setSigningPrivateKeyPem('');
-        setSigningStatus('The signing key is protected by a different passphrase than your admin key. Lock and unlock with the signing passphrase to publish the directory.');
+        return;
+      } catch { /* fall through to the legacy passphrase wrapping */ }
+      if (unlockPassphrase) {
+        try {
+          setSigningPrivateKeyPem(await unlockWithPassphrase(record, unlockPassphrase));
+          setSigningStatus('');
+          return;
+        } catch { /* both derivations failed */ }
       }
+      setSigningPrivateKeyPem('');
+      setSigningStatus('Could not unwrap the owner signing key with this unlocked admin key. Unlock with your admin passphrase to enable publishing.');
     } catch {
       setSigningRecord(null);
       setSigningPrivateKeyPem('');
@@ -378,9 +389,8 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
     setStatus('Unlocking admin key…');
     try {
       const unlocked = await unlockWithPassphrase(storedKey, passphrase);
-      await acceptUnlockedPrivateKey(unlocked);
+      await acceptUnlockedPrivateKey(unlocked, undefined, passphrase);
       resetUnlockBackoff(backoffStorage, key);
-      if (isOwner || storedKey.isOwner) await loadSigningKey(passphrase);
     } catch (error) {
       const state = recordFailedUnlock(backoffStorage, key, Date.now());
       setNowMs(Date.now());
@@ -563,12 +573,15 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
   // as a file for the operator `attach-master` step; the raw key returns to
   // offline operator custody.
   async function createSigningKey() {
-    if (!signingPassphrase) return;
+    if (!privateKeyPem) return;
     setBusy(true);
     setSigningStatus('');
     try {
       const pair = await generateSigningKeyPair();
-      const envelope = await createPassphraseEnvelope(pair.privateKeyPem, signingPassphrase);
+      // Wrapped with a secret derived from the unlocked admin private
+      // key: no extra passphrase to remember, and admin passphrase
+      // rotation (same admin key) cannot orphan the signing key.
+      const envelope = await createPassphraseEnvelope(pair.privateKeyPem, btoa(privateKeyPem));
       const response = await apiRequest(
         '/api/readings/owner-signing-key',
         jsonBody({ publicKeyPem: pair.publicKeyPem, keyId: pair.keyId, ...envelope }),
@@ -580,7 +593,6 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
     } catch (error) {
       setSigningStatus(error instanceof Error ? error.message : 'Could not create the owner signing key.');
     } finally {
-      setSigningPassphrase('');
       setBusy(false);
     }
   }
@@ -725,11 +737,8 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
               </>
             ) : (
               <>
-                <p>No owner signing key yet. Create one protected by the same passphrase as your admin key, give recorders its fingerprint once out-of-band, then publish the signed directory.</p>
-                <label htmlFor="admin-signing-passphrase">Admin passphrase for the signing key</label>
-                <input id="admin-signing-passphrase" type="password" autoComplete="off"
-                  value={signingPassphrase} onChange={(event) => setSigningPassphrase(event.target.value)} />
-                <button type="button" disabled={busy || !signingPassphrase.trim()} onClick={() => void createSigningKey()}>
+                <p>No owner signing key yet. Create one &mdash; it is protected by your unlocked admin key, so there is no extra passphrase to remember &mdash; give recorders its fingerprint once out-of-band, then publish the signed directory.</p>
+                <button type="button" disabled={busy} onClick={() => void createSigningKey()}>
                   Create owner signing key
                 </button>
               </>
