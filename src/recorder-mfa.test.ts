@@ -87,6 +87,45 @@ test('recorder enrollment can resend an SMS code after a failed code attempt', a
   ]);
 });
 
+test('enrollment normalizes national and formatted phone entries to E.164 before sending SMS (#133)', async () => {
+  for (const entered of ['4155550123', '(415) 555-0123', '14155550123']) {
+    const fake = createSession();
+    fake.verifyEmail();
+    const enrollment = createSmsMfaEnrollment({
+      async signInWithEmailAndPassword() { return fake.session; },
+    });
+    assert.equal(await enrollment.begin('manager@example.test', 'password', entered), 'sms-sent');
+    assert.deepEqual(fake.calls, ['check-email', 'send-sms:+14155550123']);
+    await enrollment.cancel();
+  }
+});
+
+test('enrollment rejects an invalid phone number before sign-in or SMS (#133)', async () => {
+  const fake = createSession();
+  fake.verifyEmail();
+  const enrollment = createSmsMfaEnrollment({
+    async signInWithEmailAndPassword(email, password) {
+      fake.calls.push(`email-password:${email}:${password}`);
+      return fake.session;
+    },
+  });
+  await assert.rejects(
+    enrollment.begin('manager@example.test', 'password', '5550123'),
+    /Enter a 10-digit US phone number\./,
+  );
+  assert.deepEqual(fake.calls, []);
+});
+
+test('a resend with an invalid phone number fails before any new SMS or email (#133)', async () => {
+  const fake = createSession();
+  const enrollment = createRecorderMfaEnrollment({
+    async signInWithEmailAndPassword() { return fake.session; },
+  });
+  assert.equal(await enrollment.begin('recorder@example.test', 'password', '+14155550123'), 'email-verification-required');
+  await assert.rejects(enrollment.sendSms('5550123'), /Enter a 10-digit US phone number\./);
+  assert.deepEqual(fake.calls, ['check-email', 'send-email-verification']);
+});
+
 test('manager enrollment uses the same generic SMS flow and completes happily', async () => {
   const fake = createSession();
   fake.verifyEmail();

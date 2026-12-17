@@ -92,7 +92,7 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await expect(page.getByRole('button', { name: 'Row 1 product: empty' })).toBeVisible();
     await page.getByRole('button', { name: 'Skip product: On' }).click();
     await page.getByRole('button', { name: 'Row 1 temperature: -16.4 degrees' }).click();
-    await page.getByRole('button', { name: 'Clear' }).click();
+    for (let i = 0; i < 4; i++) await page.getByRole('button', { name: 'Backspace' }).click();
     await page.getByRole('button', { name: '1', exact: true }).click();
     await page.getByRole('button', { name: '5', exact: true }).click();
     await page.getByRole('button', { name: '.', exact: true }).click();
@@ -131,7 +131,7 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
 
     await page.route('**/api/readings/sessions/**', route => route.abort());
     await page.getByRole('button', { name: 'Row 1 temperature: -15.4 degrees' }).click();
-    await page.getByRole('button', { name: 'Clear' }).click();
+    for (let i = 0; i < 4; i++) await page.getByRole('button', { name: 'Backspace' }).click();
     await page.getByRole('button', { name: '1', exact: true }).click();
     await page.getByRole('button', { name: '4', exact: true }).click();
     await page.getByRole('button', { name: '.', exact: true }).click();

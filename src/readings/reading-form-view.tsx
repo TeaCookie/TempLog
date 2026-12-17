@@ -141,6 +141,16 @@ export function RecorderTable(props: {
   onFocusCell: (cell: FocusedCell) => void;
 }) {
   const { cells, focused, voiceFlash, disabled, onFocusCell } = props;
+  const cellRefs = React.useRef(new Map<string, HTMLButtonElement>());
+  // Keep the focused cell visible inside the wrapped table (#132):
+  // auto-advance, arrow keys, D-pad, and taps all change `focused`, and
+  // 'nearest' scrolls only the table box, never the page.
+  React.useEffect(() => {
+    const element = cellRefs.current.get(focused.row + ':' + focused.field);
+    if (element && typeof element.scrollIntoView === 'function') {
+      element.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [focused]);
   return (
     <div className="recorder-table-wrap">
       <table className="recorder-table" aria-label="50 numbered temperature rows">
@@ -159,6 +169,11 @@ export function RecorderTable(props: {
                     <button
                       type="button"
                       disabled={disabled}
+                      ref={(element) => {
+                        const key = rowIndex + ':' + field;
+                        if (element) cellRefs.current.set(key, element);
+                        else cellRefs.current.delete(key);
+                      }}
                       className={'recorder-cell' + (selected ? ' is-focused' : '') + (selected && voiceFlash ? ' is-voice-rejected' : '')}
                       aria-label={'Row ' + (rowIndex + 1) + ' ' + (field === 'temp' ? 'temperature' : 'product') + (recorded?.state === 'value' ? ': ' + recorded.value + ' degrees' : recorded?.state === 'empty' ? ': empty' : ': not recorded')}
                       aria-pressed={selected}
@@ -230,7 +245,6 @@ export function RecorderControls(props: {
   onToggleSkipProduct: () => void;
   onDigit: (key: string) => void;
   onBackspace: () => void;
-  onClear: () => void;
   onMove: (rowDelta: number, fieldDelta: number) => void;
   onMarkProductEmpty: () => void;
   onSave: () => void;
@@ -241,6 +255,10 @@ export function RecorderControls(props: {
   } = props;
   const controlsDisabled = saving || entryClosed;
   const saveDisabled = controlsDisabled || (requireKeyVerification && keyTrustStatus !== 'trusted');
+  // Numpad decision (#132): keep the pad, slimmer and collapsible. It
+  // stays the correction path when voice is unavailable or rejects a
+  // reading; remove it only together with a replacement entry path.
+  const [numpadOpen, setNumpadOpen] = React.useState(true);
   const loadPercent = voice.loadPhase === 'downloading-model' && voice.loadProgress?.totalBytes
     ? Math.min(100, Math.round((voice.loadProgress.receivedBytes / voice.loadProgress.totalBytes) * 100))
     : null;
@@ -286,15 +304,21 @@ export function RecorderControls(props: {
             {'Skip product: ' + (skipProduct ? 'On' : 'Off')}
           </button>
         </div>
-        <div className="keypad">
-          <div className="numpad" aria-label="Number pad">
-            {['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', '⌫'].map((key) => (
-              <button key={key} type="button" disabled={controlsDisabled} aria-label={key === '⌫' ? 'Backspace' : key}
-                onClick={() => key === '⌫' ? props.onBackspace() : props.onDigit(key)}>
-                {key}
-              </button>
-            ))}
-          </div>
+        <button type="button" className="keypad-toggle" disabled={controlsDisabled} aria-expanded={numpadOpen}
+          onClick={() => setNumpadOpen((open) => !open)}>
+          {numpadOpen ? 'Hide keypad' : 'Show keypad'}
+        </button>
+        <div className={'keypad' + (numpadOpen ? '' : ' keypad-collapsed')}>
+          {numpadOpen && (
+            <div className="numpad" aria-label="Number pad">
+              {['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', '⌫'].map((key) => (
+                <button key={key} type="button" disabled={controlsDisabled} aria-label={key === '⌫' ? 'Backspace' : key}
+                  onClick={() => key === '⌫' ? props.onBackspace() : props.onDigit(key)}>
+                  {key}
+                </button>
+              ))}
+            </div>
+          )}
           <div className="dpad" aria-label="Move between cells">
             <button type="button" className="dpad-up" disabled={controlsDisabled} onClick={() => props.onMove(-1, 0)} aria-label="Previous row">↑</button>
             <button type="button" className="dpad-left" disabled={controlsDisabled} onClick={() => props.onMove(0, -1)} aria-label="Previous cell">←</button>
@@ -304,11 +328,10 @@ export function RecorderControls(props: {
           </div>
         </div>
         <div className="recorder-actions">
-          {skipProduct && focused.field === 'product' && (
+          {focused.field === 'product' && (
             <button type="button" disabled={saveDisabled}
               onClick={props.onMarkProductEmpty}>Mark empty & next</button>
           )}
-          <button type="button" disabled={controlsDisabled || value === ''} onClick={props.onClear}>Clear</button>
           <button type="button" className="save-next" disabled={saveDisabled}
             onClick={props.onSave}>{saving ? 'Saving…' : 'Save & next'}</button>
         </div>
