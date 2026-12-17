@@ -107,7 +107,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
           />
           <RecorderControls
             focused={entry.focused}
-            focusedCellHasValue={cells[entry.focused.row][entry.focused.field]?.state === 'value'}
+            focusedCellRecorded={cells[entry.focused.row][entry.focused.field] !== undefined}
             value={entry.value}
             negative={entry.negative}
             skipProduct={entry.skipProduct}

@@ -229,7 +229,7 @@ function voiceLoadStatus(phase: VoiceLoadPhase, progress: VoiceLoadProgress | nu
 
 export function RecorderControls(props: {
   focused: FocusedCell;
-  focusedCellHasValue: boolean;
+  focusedCellRecorded: boolean;
   value: string;
   negative: boolean;
   skipProduct: boolean;
@@ -252,16 +252,17 @@ export function RecorderControls(props: {
   onSave: () => void;
 }) {
   const {
-    focused, focusedCellHasValue, value, negative, skipProduct, saving, entryClosed,
+    focused, focusedCellRecorded, value, negative, skipProduct, saving, entryClosed,
     requireKeyVerification, keyTrustStatus, voice, voiceFlash, voiceRejectCount, status,
   } = props;
   const controlsDisabled = saving || entryClosed;
   const saveDisabled = controlsDisabled || (requireKeyVerification && keyTrustStatus !== 'trusted');
-  // Clear (#132): with a saved value it commits an empty cell, so it is
-  // gated like Save; with only a draft it just empties the draft.
+  // Clear (#132): with a recorded cell it wipes the cell back to
+  // untouched, so it is gated like Save; with only a draft it just
+  // empties the draft.
   const clearDisabled = controlsDisabled
-    || (value === '' && !focusedCellHasValue)
-    || (focusedCellHasValue && saveDisabled);
+    || (value === '' && !focusedCellRecorded)
+    || (focusedCellRecorded && saveDisabled);
   // Numpad decision (#132): keep the pad, slimmer and collapsible. It
   // stays the correction path when voice is unavailable or rejects a
   // reading; remove it only together with a replacement entry path.

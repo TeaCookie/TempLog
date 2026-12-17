@@ -156,11 +156,13 @@ export function applyProductEmpty(args: {
 }
 
 /**
- * Clear-cell rules (#132): set the focused cell empty on either field,
- * appending to its history like every other recorded change, and keep
- * focus on the cell so a replacement reading can be entered right away.
- * The empty state is what Finish uploads, so a cleared cell stays
- * cleared on the manager side too — it does not resurrect the old value.
+ * Clear-cell rules (#132): wipe the focused cell back to untouched (no
+ * recorded entry — the "—" every untouched cell shows) on either field,
+ * and keep focus on the cell so a replacement reading can be entered
+ * right away. This is deliberately different from the recorded `empty`
+ * state ("Empty" on a product cell = deliberately no product, via
+ * Mark empty & next): a cleared cell uploads as simply not recorded at
+ * Finish. The wiped entry, including its history, is discarded.
  */
 export function applyCellClear(args: {
   cells: LocalCells;
@@ -168,9 +170,13 @@ export function applyCellClear(args: {
   recordedAt: string;
   rowCount?: number;
 }): ManualSaveResult {
-  const { focused, recordedAt } = args;
-  const cells = args.cells.map((row, rowIndex) => rowIndex === focused.row
-    ? { ...row, [focused.field]: changedCell(row[focused.field], { state: 'empty', recordedAt }) } : row);
+  const { focused } = args;
+  const cells = args.cells.map((row, rowIndex) => {
+    if (rowIndex !== focused.row) return row;
+    const cleared = { ...row };
+    delete cleared[focused.field];
+    return cleared;
+  });
   return {
     cells,
     nextFocus: focused,

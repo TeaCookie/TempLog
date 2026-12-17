@@ -93,7 +93,7 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await page.getByRole('button', { name: 'Skip product: On' }).click();
     await page.getByRole('button', { name: 'Row 1 temperature: -16.4 degrees' }).click();
     await page.getByRole('button', { name: 'Clear', exact: true }).click();
-    await expect(page.getByRole('button', { name: 'Row 1 temperature: empty' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Row 1 temperature: not recorded' })).toBeVisible();
     await page.getByRole('button', { name: '1', exact: true }).click();
     await page.getByRole('button', { name: '5', exact: true }).click();
     await page.getByRole('button', { name: '.', exact: true }).click();

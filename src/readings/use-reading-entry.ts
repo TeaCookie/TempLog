@@ -90,10 +90,10 @@ export function useReadingEntry(session: ReadingEntrySession) {
   }
 
   /**
-   * Clear the focused cell (#132): a saved value becomes an empty cell —
-   * visibly cleared here and uploaded as empty at Finish, with the old
-   * value kept only in the cell history. With no saved value it just
-   * empties the unsaved draft. Focus stays on the cell either way.
+   * Clear the focused cell (#132): a recorded cell (value or recorded
+   * empty) is wiped back to untouched — visibly "—" here and uploaded
+   * as not recorded at Finish. With no recorded entry it just empties
+   * the unsaved draft. Focus stays on the cell either way.
    */
   async function clearCell() {
     if (saving || !session.editableNow()) return;
@@ -101,11 +101,6 @@ export function useReadingEntry(session: ReadingEntrySession) {
     if (!recorded) {
       setValue('');
       setStatus('Entry cleared.');
-      return;
-    }
-    if (recorded.state === 'empty') {
-      setValue('');
-      setStatus('Cell is already empty.');
       return;
     }
     setSaving(true); setStatus('');

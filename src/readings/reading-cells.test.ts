@@ -119,17 +119,21 @@ test('mark product empty advances to the next row, or stays on the last row', ()
   assert.equal(last.status, 'Product saved on this phone. All 50 rows are complete.');
 });
 
-test('clear cell empties a saved value on either field, appends history, and keeps focus', () => {
+test('clear cell wipes a recorded cell back to untouched on either field and keeps focus', () => {
   const saved = applyManualReading({ cells: emptyCells(), focused: { row: 2, field: 'temp' }, reading: -16.4, skipProduct: false, recordedAt: at });
   const clearedTemp = applyCellClear({ cells: saved.cells, focused: { row: 2, field: 'temp' }, recordedAt: at });
-  assert.equal(clearedTemp.cells[2].temp?.state, 'empty');
-  assert.equal(clearedTemp.cells[2].temp?.history.length, 2);
-  assert.deepEqual(clearedTemp.cells[2].temp?.history[1], { state: 'empty', recordedAt: at });
+  // Untouched ("—"), not the recorded-empty state: no entry at all.
+  assert.equal(clearedTemp.cells[2].temp, undefined);
   assert.deepEqual(clearedTemp.nextFocus, { row: 2, field: 'temp' });
   assert.equal(clearedTemp.status, 'Cell cleared. Enter a new reading or move to another cell.');
 
   const savedProduct = applyManualReading({ cells: clearedTemp.cells, focused: { row: 2, field: 'product' }, reading: -5, skipProduct: false, recordedAt: at });
   const clearedProduct = applyCellClear({ cells: savedProduct.cells, focused: { row: 2, field: 'product' }, recordedAt: at });
-  assert.equal(clearedProduct.cells[2].product?.state, 'empty');
-  assert.equal(clearedProduct.cells[2].temp?.state, 'empty');
+  assert.equal(clearedProduct.cells[2].product, undefined);
+
+  // A recorded-empty product (Mark empty) is wiped to untouched too.
+  const emptied = applyProductEmpty({ cells: savedProduct.cells, focused: { row: 2, field: 'product' }, recordedAt: at });
+  assert.equal(emptied.cells[2].product?.state, 'empty');
+  const wipedEmpty = applyCellClear({ cells: emptied.cells, focused: { row: 2, field: 'product' }, recordedAt: at });
+  assert.equal(wipedEmpty.cells[2].product, undefined);
 });
