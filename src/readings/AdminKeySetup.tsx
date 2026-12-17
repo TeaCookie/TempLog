@@ -154,6 +154,7 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
   const [signingRecord, setSigningRecord] = React.useState<{ publicKeyPem: string; keyId: string } | null>(null);
   const [signingPrivateKeyPem, setSigningPrivateKeyPem] = React.useState('');
   const [signingStatus, setSigningStatus] = React.useState('');
+  const [directoryVersion, setDirectoryVersion] = React.useState<number | null>(null);
 
   const backgroundDecryption = React.useMemo(() => createBrowserBackgroundDecryption(), []);
 
@@ -311,6 +312,22 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
         recoveryKdfIterations: recoveryEnvelope.kdfIterations,
       });
       resetUnlockBackoff(backoffStorage, created.identity?.managerIdentityId ?? 'current-admin-key');
+      // Owner bootstrap (#138): generate the signing keypair alongside the
+      // admin key, wrapped with the admin-key-derived secret. Best-effort:
+      // the signing panel's create button remains the fallback.
+      if (isOwner) {
+        try {
+          const signingPair = await generateSigningKeyPair();
+          const signingEnvelope = await createPassphraseEnvelope(signingPair.privateKeyPem, btoa(privatePem));
+          const signingResponse = await apiRequest('/api/readings/owner-signing-key', jsonBody({
+            publicKeyPem: signingPair.publicKeyPem, keyId: signingPair.keyId, ...signingEnvelope,
+          }));
+          if (signingResponse.ok) {
+            setSigningRecord({ publicKeyPem: signingPair.publicKeyPem, keyId: signingPair.keyId });
+            setSigningPrivateKeyPem(signingPair.privateKeyPem);
+          }
+        } catch { /* signing panel create button remains available */ }
+      }
       // storedKey state is still null in this closure on first setup, so
       // pass the just-created public key explicitly (see accept below).
       // Await pair verification so the recovery-key print screen only
@@ -354,21 +371,27 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
         publicKeyPem: string; keyId: string; encryptedPrivateKey: string; salt: string; iv: string; kdfIterations: number;
       };
       setSigningRecord({ publicKeyPem: record.publicKeyPem, keyId: record.keyId });
-      const derivedSecret = btoa(unlockedAdminPrivateKeyPem);
       try {
-        setSigningPrivateKeyPem(await unlockWithPassphrase(record, derivedSecret));
-        setSigningStatus('');
-        return;
-      } catch { /* fall through to the legacy passphrase wrapping */ }
-      if (unlockPassphrase) {
-        try {
-          setSigningPrivateKeyPem(await unlockWithPassphrase(record, unlockPassphrase));
-          setSigningStatus('');
-          return;
-        } catch { /* both derivations failed */ }
+        const existing = await apiRequest('/api/readings/manager-directory');
+        setDirectoryVersion(existing.ok ? ((await existing.json()) as { version: number }).version : null);
+      } catch { /* directory state stays unknown */ }
+      const derivedSecret = btoa(unlockedAdminPrivateKeyPem);
+      let unwrapped = '';
+      try {
+        unwrapped = await unlockWithPassphrase(record, derivedSecret);
+      } catch {
+        if (unlockPassphrase) {
+          try { unwrapped = await unlockWithPassphrase(record, unlockPassphrase); } catch { unwrapped = ''; }
+        }
       }
-      setSigningPrivateKeyPem('');
-      setSigningStatus('Could not unwrap the owner signing key with this unlocked admin key. Unlock with your admin passphrase to enable publishing.');
+      if (!unwrapped) {
+        setSigningPrivateKeyPem('');
+        setSigningStatus('Could not unwrap the owner signing key with this unlocked admin key. Unlock with your admin passphrase to enable publishing.');
+        return;
+      }
+      setSigningPrivateKeyPem(unwrapped);
+      setSigningStatus('');
+      await maybePublishDirectory(unwrapped);
     } catch {
       setSigningRecord(null);
       setSigningPrivateKeyPem('');
@@ -589,7 +612,8 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
       if (!response.ok) throw new Error(((await response.json()) as { error?: string }).error ?? 'Could not create the owner signing key.');
       setSigningRecord({ publicKeyPem: pair.publicKeyPem, keyId: pair.keyId });
       setSigningPrivateKeyPem(pair.privateKeyPem);
-      setSigningStatus('Owner signing key created. Give each recorder its fingerprint below (or the QR code) once, out-of-band; then publish the signed manager directory.');
+      setSigningStatus('Owner signing key created. Give each recorder its fingerprint below (or the QR code) once, out-of-band.');
+      await maybePublishDirectory(pair.privateKeyPem);
     } catch (error) {
       setSigningStatus(error instanceof Error ? error.message : 'Could not create the owner signing key.');
     } finally {
@@ -597,23 +621,55 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
     }
   }
 
+  async function fetchOfferableManagers(): Promise<Array<{ managerIdentityId: string; keyId: string }>> {
+    const keysResponse = await apiRequest('/api/readings/public-key');
+    if (!keysResponse.ok) throw new Error(((await keysResponse.json()) as { error?: string }).error ?? 'Could not load the manager keys.');
+    return ((await keysResponse.json()) as {
+      managers: Array<{ managerIdentityId: string; keyId: string }>;
+    }).managers.map(manager => ({ managerIdentityId: manager.managerIdentityId, keyId: manager.keyId }));
+  }
+
+  async function publishDirectoryVersion(
+    signingPem: string,
+    version: number,
+    managers: Array<{ managerIdentityId: string; keyId: string }>,
+  ): Promise<void> {
+    const directory = canonicalManagerDirectory(version, managers);
+    const signature = await signManagerDirectory(signingPem, directory);
+    const response = await apiRequest('/api/readings/manager-directory', jsonBody({ version, directory, signature }));
+    if (!response.ok) throw new Error(((await response.json()) as { error?: string }).error ?? 'Could not publish the manager directory.');
+    setDirectoryVersion(version);
+  }
+
+  // Automatic publish (#138): the directory content is a deterministic
+  // function of the current manager set and the server re-verifies
+  // signature + set equality + monotonic version, so publishing on
+  // unlock when the set changed adds no trust risk. Manual publish
+  // below remains as a force/repair path.
+  async function maybePublishDirectory(signingPem: string) {
+    try {
+      const managers = await fetchOfferableManagers();
+      const existing = await apiRequest('/api/readings/manager-directory');
+      let latest: { version: number; directory: string } | null = null;
+      if (existing.ok) latest = await existing.json() as { version: number; directory: string };
+      setDirectoryVersion(latest?.version ?? null);
+      if (latest && canonicalManagerDirectory(latest.version, managers) === latest.directory) return;
+      const nextVersion = (latest?.version ?? 0) + 1;
+      await publishDirectoryVersion(signingPem, nextVersion, managers);
+      setSigningStatus(`Signed manager directory v${nextVersion} published automatically for ${managers.length} manager(s).`);
+    } catch { /* best-effort: manual publish button remains */ }
+  }
+
   async function publishManagerDirectory() {
     if (!signingPrivateKeyPem) return;
     setBusy(true);
     setSigningStatus('');
     try {
-      const keysResponse = await apiRequest('/api/readings/public-key');
-      if (!keysResponse.ok) throw new Error(((await keysResponse.json()) as { error?: string }).error ?? 'Could not load the manager keys.');
-      const managers = ((await keysResponse.json()) as {
-        managers: Array<{ managerIdentityId: string; keyId: string }>;
-      }).managers.map(manager => ({ managerIdentityId: manager.managerIdentityId, keyId: manager.keyId }));
+      const managers = await fetchOfferableManagers();
       let version = 1;
       const existing = await apiRequest('/api/readings/manager-directory');
       if (existing.ok) version = ((await existing.json()) as { version: number }).version + 1;
-      const directory = canonicalManagerDirectory(version, managers);
-      const signature = await signManagerDirectory(signingPrivateKeyPem, directory);
-      const response = await apiRequest('/api/readings/manager-directory', jsonBody({ version, directory, signature }));
-      if (!response.ok) throw new Error(((await response.json()) as { error?: string }).error ?? 'Could not publish the manager directory.');
+      await publishDirectoryVersion(signingPrivateKeyPem, version, managers);
       setSigningStatus(`Signed manager directory v${version} published for ${managers.length} manager(s). Recorders verify it against your signing fingerprint automatically.`);
     } catch (error) {
       setSigningStatus(error instanceof Error ? error.message : 'Could not publish the manager directory.');
@@ -730,6 +786,9 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
               <>
                 <p>Share this signing fingerprint with each recorder once, out-of-band (in person, printed sheet, or the QR code). Recorders pin it and then verify every manager change against your signed directory automatically &mdash; no more gathering every manager&rsquo;s fingerprint.</p>
                 <AdminPublicKeyFingerprint publicKeyPem={signingRecord.publicKeyPem} showQr />
+                <p>{directoryVersion === null
+                  ? 'Manager directory: not published yet — it publishes automatically on unlock when managers change.'
+                  : `Manager directory: v${directoryVersion} published.`}</p>
                 <button type="button" disabled={busy || !signingPrivateKeyPem} onClick={() => void publishManagerDirectory()}>
                   Publish signed manager directory
                 </button>
