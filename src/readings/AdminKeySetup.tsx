@@ -31,6 +31,24 @@ import {
   resetUnlockBackoff,
 } from './unlock-attempts';
 import { MASTER_RECOVERY_AGREEMENT_TEXT, createMasterEnvelopeFromPrivateKey } from './master-recovery';
+import QRCode from 'qrcode';
+import {
+  canonicalManagerDirectory,
+  generateSigningKeyPair,
+  signManagerDirectory,
+} from './owner-directory';
+
+function FingerprintQr({ value }: { value: string }) {
+  const [src, setSrc] = React.useState('');
+  React.useEffect(() => {
+    let active = true;
+    void QRCode.toDataURL(value, { width: 220, margin: 2 })
+      .then((url) => { if (active) setSrc(url); })
+      .catch(() => { if (active) setSrc(''); });
+    return () => { active = false; };
+  }, [value]);
+  return src ? <img className="fingerprint-qr" src={src} alt="QR code encoding this fingerprint" width={180} height={180} /> : null;
+}
 
 function AdminPublicKeyFingerprint({ publicKeyPem }: { publicKeyPem: string }) {
   const [fingerprint, setFingerprint] = React.useState('');
@@ -41,10 +59,12 @@ function AdminPublicKeyFingerprint({ publicKeyPem }: { publicKeyPem: string }) {
       .catch(() => { if (active) setFingerprint('Could not calculate fingerprint.'); });
     return () => { active = false; };
   }, [publicKeyPem]);
+  const compact = fingerprint.replace(/ /g, '');
   return (
     <div className="key-fingerprint">
       <p>Share this SHA-256 fingerprint with each recorder through a separate trusted channel &mdash; in person or on a printed sheet, never only through TempLog itself. Each recorder types the full manager fingerprint set on their device before first recording; that proves the server is offering your real public key, not an attacker&rsquo;s. If a recorder&rsquo;s device reports that the set has changed, give them the new values the same way before they continue.</p>
       <code aria-label="Admin public key fingerprint">{fingerprint || 'Calculating fingerprint…'}</code>
+      {/^[A-F0-9]{64}$/.test(compact) && <FingerprintQr value={compact} />}
     </div>
   );
 }
@@ -124,6 +144,13 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
   // owner sees the bootstrap disclosure and master-envelope handoff below.
   const [isOwner, setIsOwner] = React.useState(false);
   const [masterKeyInput, setMasterKeyInput] = React.useState('');
+  // Owner signing key + signed manager directory (#138): the signing
+  // private key is decrypted at passphrase unlock (same passphrase as
+  // the admin key) and held only for this unlocked session.
+  const [signingRecord, setSigningRecord] = React.useState<{ publicKeyPem: string; keyId: string } | null>(null);
+  const [signingPrivateKeyPem, setSigningPrivateKeyPem] = React.useState('');
+  const [signingPassphrase, setSigningPassphrase] = React.useState('');
+  const [signingStatus, setSigningStatus] = React.useState('');
 
   const backgroundDecryption = React.useMemo(() => createBrowserBackgroundDecryption(), []);
 
@@ -165,6 +192,7 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
     unlockSessionRef.current = new UnlockSession({
       onLock: (reason) => {
         setPrivateKeyPem('');
+        setSigningPrivateKeyPem('');
         setUnitTypesConfig(null);
         setStatus(reason === 'manual'
           ? 'Admin key locked.'
@@ -308,6 +336,30 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
     setStatus('Admin key unlocked on this device.');
   }
 
+  // Owner only (#138): fetch the signing-key record at passphrase unlock
+  // and decrypt the signing private key with the same passphrase. A
+  // different signing passphrase leaves publishing disabled this session.
+  async function loadSigningKey(unlockPassphrase: string) {
+    try {
+      const response = await apiRequest('/api/readings/owner-signing-key/own');
+      if (!response.ok) { setSigningRecord(null); return; }
+      const record = await response.json() as {
+        publicKeyPem: string; keyId: string; encryptedPrivateKey: string; salt: string; iv: string; kdfIterations: number;
+      };
+      setSigningRecord({ publicKeyPem: record.publicKeyPem, keyId: record.keyId });
+      try {
+        setSigningPrivateKeyPem(await unlockWithPassphrase(record, unlockPassphrase));
+        setSigningStatus('');
+      } catch {
+        setSigningPrivateKeyPem('');
+        setSigningStatus('The signing key is protected by a different passphrase than your admin key. Lock and unlock with the signing passphrase to publish the directory.');
+      }
+    } catch {
+      setSigningRecord(null);
+      setSigningPrivateKeyPem('');
+    }
+  }
+
   async function unlockKey(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!storedKey) return;
@@ -324,6 +376,7 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
       const unlocked = await unlockWithPassphrase(storedKey, passphrase);
       await acceptUnlockedPrivateKey(unlocked);
       resetUnlockBackoff(backoffStorage, key);
+      if (isOwner || storedKey.isOwner) await loadSigningKey(passphrase);
     } catch (error) {
       const state = recordFailedUnlock(backoffStorage, key, Date.now());
       setNowMs(Date.now());
@@ -505,6 +558,52 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
   // master-recovery envelope from the unlocked private key and downloads it
   // as a file for the operator `attach-master` step; the raw key returns to
   // offline operator custody.
+  async function createSigningKey() {
+    if (!signingPassphrase) return;
+    setBusy(true);
+    setSigningStatus('');
+    try {
+      const pair = await generateSigningKeyPair();
+      const envelope = await createPassphraseEnvelope(pair.privateKeyPem, signingPassphrase);
+      const response = await apiRequest(
+        '/api/readings/owner-signing-key',
+        jsonBody({ publicKeyPem: pair.publicKeyPem, keyId: pair.keyId, ...envelope }),
+      );
+      if (!response.ok) throw new Error(((await response.json()) as { error?: string }).error ?? 'Could not create the owner signing key.');
+      setSigningRecord({ publicKeyPem: pair.publicKeyPem, keyId: pair.keyId });
+      setSigningPrivateKeyPem(pair.privateKeyPem);
+      setSigningStatus('Owner signing key created. Give each recorder its fingerprint below (or the QR code) once, out-of-band; then publish the signed manager directory.');
+    } catch (error) {
+      setSigningStatus(error instanceof Error ? error.message : 'Could not create the owner signing key.');
+    } finally {
+      setSigningPassphrase('');
+      setBusy(false);
+    }
+  }
+
+  async function publishManagerDirectory() {
+    if (!signingPrivateKeyPem) return;
+    setBusy(true);
+    setSigningStatus('');
+    try {
+      const keysResponse = await apiRequest('/api/readings/public-key');
+      if (!keysResponse.ok) throw new Error(((await keysResponse.json()) as { error?: string }).error ?? 'Could not load the manager keys.');
+      const managers = ((await keysResponse.json()) as {
+        managers: Array<{ managerIdentityId: string; keyId: string }>;
+      }).managers.map(manager => ({ managerIdentityId: manager.managerIdentityId, keyId: manager.keyId }));
+      let version = 1;
+      const existing = await apiRequest('/api/readings/manager-directory');
+      if (existing.ok) version = ((await existing.json()) as { version: number }).version + 1;
+      const directory = canonicalManagerDirectory(version, managers);
+      const signature = await signManagerDirectory(signingPrivateKeyPem, directory);
+      const response = await apiRequest('/api/readings/manager-directory', jsonBody({ version, directory, signature }));
+      if (!response.ok) throw new Error(((await response.json()) as { error?: string }).error ?? 'Could not publish the manager directory.');
+      setSigningStatus(`Signed manager directory v${version} published for ${managers.length} manager(s). Recorders verify it against your signing fingerprint automatically.`);
+    } catch (error) {
+      setSigningStatus(error instanceof Error ? error.message : 'Could not publish the manager directory.');
+    } finally { setBusy(false); }
+  }
+
   async function createMasterEnvelopeFile() {
     if (!privateKeyPem || !masterKeyInput.trim()) return;
     setBusy(true);
@@ -610,6 +709,28 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
             <button type="button" disabled={busy || !masterKeyInput.trim()} onClick={() => void createMasterEnvelopeFile()}>
               Create master recovery envelope file
             </button>
+            <h4>Owner signing key &amp; manager directory</h4>
+            {signingRecord ? (
+              <>
+                <p>Share this signing fingerprint with each recorder once, out-of-band (in person, printed sheet, or the QR code). Recorders pin it and then verify every manager change against your signed directory automatically &mdash; no more gathering every manager&rsquo;s fingerprint.</p>
+                <AdminPublicKeyFingerprint publicKeyPem={signingRecord.publicKeyPem} />
+                <button type="button" disabled={busy || !signingPrivateKeyPem} onClick={() => void publishManagerDirectory()}>
+                  Publish signed manager directory
+                </button>
+                {!signingPrivateKeyPem && <p>Unlock with your admin passphrase to enable publishing.</p>}
+              </>
+            ) : (
+              <>
+                <p>No owner signing key yet. Create one protected by the same passphrase as your admin key, give recorders its fingerprint once out-of-band, then publish the signed directory.</p>
+                <label htmlFor="admin-signing-passphrase">Admin passphrase for the signing key</label>
+                <input id="admin-signing-passphrase" type="password" autoComplete="off"
+                  value={signingPassphrase} onChange={(event) => setSigningPassphrase(event.target.value)} />
+                <button type="button" disabled={busy || !signingPassphrase.trim()} onClick={() => void createSigningKey()}>
+                  Create owner signing key
+                </button>
+              </>
+            )}
+            {signingStatus && <p role="status">{signingStatus}</p>}
           </div>
         )}
         <div className="biometric-unlock">

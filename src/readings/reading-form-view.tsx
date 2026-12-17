@@ -1,7 +1,7 @@
 import React from 'react';
 import type { LocalCells } from './local-session-store';
 import { READING_FIELDS, type FocusedCell } from './reading-cells';
-import { fingerprintEntryReachable, type KeyTrustStatus } from './key-trust-state';
+import { fingerprintEntryReachable, type KeyTrustStatus, type TrustEntryMode } from './key-trust-state';
 import type { VoiceLoadPhase, VoiceLoadProgress } from './voice-entry';
 
 /**
@@ -16,15 +16,71 @@ import type { VoiceLoadPhase, VoiceLoadProgress } from './voice-entry';
 export function KeyVerificationPanel(props: {
   keyTrustStatus: KeyTrustStatus;
   keyTrustMessage: string;
+  entryMode?: TrustEntryMode;
   fingerprintEntry: string;
   onFingerprintChange: (value: string) => void;
   onVerify: (event: React.FormEvent<HTMLFormElement>) => void;
   onRetry: () => void;
 }) {
   const { keyTrustStatus, keyTrustMessage, fingerprintEntry, onFingerprintChange, onVerify, onRetry } = props;
+  const entryMode = props.entryMode ?? 'full-set';
+  const ownerRoot = entryMode === 'owner-root';
   // Entry stays rendered and reachable in loading/error too (#121):
   // those states show the wait/retry guidance beside the same control.
   const needsEntry = fingerprintEntryReachable(keyTrustStatus);
+
+  // QR scanning (#138): the owner dashboard shows each fingerprint as a
+  // QR code; scanning it here fills the entry from the manager's screen
+  // (out-of-band) instead of hand-typing 64 hex characters per key.
+  const [scanError, setScanError] = React.useState('');
+  const [scanning, setScanning] = React.useState(false);
+  const videoRef = React.useRef<HTMLVideoElement | null>(null);
+  const streamRef = React.useRef<MediaStream | null>(null);
+  const scanTimerRef = React.useRef<number | undefined>(undefined);
+
+  const stopScan = React.useCallback(() => {
+    if (scanTimerRef.current !== undefined) window.clearInterval(scanTimerRef.current);
+    scanTimerRef.current = undefined;
+    streamRef.current?.getTracks().forEach(track => track.stop());
+    streamRef.current = null;
+    setScanning(false);
+  }, []);
+
+  React.useEffect(() => () => stopScan(), [stopScan]);
+
+  async function startScan() {
+    setScanError('');
+    const detectorCtor = (globalThis as {
+      BarcodeDetector?: new (options?: { formats: string[] }) => { detect(source: CanvasImageSource): Promise<Array<{ rawValue: string }>> };
+    }).BarcodeDetector;
+    if (!detectorCtor || !navigator.mediaDevices?.getUserMedia) {
+      setScanError('QR scanning is not available in this browser. Type or paste the fingerprint instead.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      streamRef.current = stream;
+      setScanning(true);
+      const video = videoRef.current;
+      if (!video) throw new Error('Camera preview unavailable.');
+      video.srcObject = stream;
+      await video.play();
+      const detector = new detectorCtor({ formats: ['qr_code'] });
+      scanTimerRef.current = window.setInterval(() => {
+        void detector.detect(video).then(codes => {
+          const raw = codes[0]?.rawValue;
+          if (raw) {
+            onFingerprintChange(fingerprintEntry ? `${fingerprintEntry}\n${raw}` : raw);
+            stopScan();
+          }
+        }).catch(() => { /* transient frame errors while scanning */ });
+      }, 300);
+    } catch {
+      stopScan();
+      setScanError('Camera unavailable. Allow camera access, or type or paste the fingerprint instead.');
+    }
+  }
+
   return (
     <section className="key-verification" aria-label="Admin public key verification">
       <h3>Verify manager encryption keys</h3>
@@ -36,20 +92,39 @@ export function KeyVerificationPanel(props: {
             New sessions are encrypted for every manager key the server offers this device.
             Before recording, prove the server is offering your managers&rsquo; real keys:
           </p>
-          <ol className="key-verification-steps">
-            <li>Ask your manager for the full set of SHA-256 fingerprints through a separate trusted channel &mdash; in person, or on a printed sheet. Your manager reads them from their own dashboard.</li>
-            <li>Type every fingerprint below exactly as given. Do not copy values from this device or from this app: typing back what the server just downloaded proves nothing.</li>
-            <li>TempLog compares what you typed with the downloaded keys and remembers the set on this device. It asks again only if the set changes.</li>
-          </ol>
+          {ownerRoot ? (
+            <ol className="key-verification-steps">
+              <li>Ask the owner for their signing fingerprint through a separate trusted channel &mdash; in person, on a printed sheet, or shown as a QR code on the owner&rsquo;s dashboard.</li>
+              <li>Scan the QR code below, paste the fingerprint from that trusted source, or type it exactly. Do not copy values from this device or from this app: copying back what the server just downloaded proves nothing.</li>
+              <li>TempLog verifies the owner-signed manager directory against that one fingerprint and remembers it on this device. Future manager changes verify automatically; it asks again only if the owner signing key changes.</li>
+            </ol>
+          ) : (
+            <ol className="key-verification-steps">
+              <li>Ask your manager for the full set of SHA-256 fingerprints through a separate trusted channel &mdash; in person, or on a printed sheet. Your manager reads them from their own dashboard.</li>
+              <li>Type every fingerprint below exactly as given, or scan/paste them from that trusted source. Do not copy values from this device or from this app: typing back what the server just downloaded proves nothing.</li>
+              <li>TempLog compares what you typed with the downloaded keys and remembers the set on this device. It asks again only if the set changes.</li>
+            </ol>
+          )}
           {keyTrustStatus === 'changed' && <p role="alert">{keyTrustMessage}</p>}
           {keyTrustStatus === 'error' && <p role="alert">{keyTrustMessage}</p>}
           {needsEntry && (
             <>
               <form onSubmit={onVerify}>
-                <label htmlFor="admin-public-key-fingerprint">Manager fingerprints from your manager (all managers)</label>
+                <label htmlFor="admin-public-key-fingerprint">
+                  {ownerRoot ? 'Owner signing fingerprint from the owner' : 'Manager fingerprints from your manager (all managers)'}
+                </label>
                 <input id="admin-public-key-fingerprint" autoComplete="off" spellCheck={false}
                   value={fingerprintEntry} onChange={(event) => onFingerprintChange(event.target.value)} required />
-                <button type="submit">{keyTrustStatus === 'changed' ? 'Verify changed fingerprint set' : 'Verify fingerprint set'}</button>
+                <button type="submit">
+                  {ownerRoot
+                    ? (keyTrustStatus === 'changed' ? 'Verify changed owner fingerprint' : 'Verify owner fingerprint')
+                    : (keyTrustStatus === 'changed' ? 'Verify changed fingerprint set' : 'Verify fingerprint set')}
+                </button>
+                <button type="button" onClick={() => scanning ? stopScan() : void startScan()}>
+                  {scanning ? 'Stop scanning' : 'Scan QR code'}
+                </button>
+                <video ref={videoRef} aria-label="QR scanner camera" muted playsInline hidden={!scanning} />
+                {scanError && <p role="alert">{scanError}</p>}
                 {keyTrustStatus === 'unverified' && keyTrustMessage && <p role="status">{keyTrustMessage}</p>}
                 {keyTrustStatus === 'loading' && (
                   <p role="status">{keyTrustMessage || 'Loading manager public keys…'}</p>

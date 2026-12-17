@@ -71,6 +71,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
         <KeyVerificationPanel
           keyTrustStatus={keyTrust.keyTrustStatus}
           keyTrustMessage={keyTrust.keyTrustMessage}
+          entryMode={keyTrust.entryMode}
           fingerprintEntry={keyTrust.fingerprintEntry}
           onFingerprintChange={keyTrust.setFingerprintEntry}
           onVerify={keyTrust.verifyAdminPublicKey}

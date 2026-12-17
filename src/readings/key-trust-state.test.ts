@@ -7,6 +7,8 @@ import {
   FINGERPRINT_VERIFIED_MESSAGE,
   MANAGER_KEYS_NOT_LOADED_MESSAGE,
   WAITING_FOR_SIGN_IN_MESSAGE,
+  directoryManagersMatchDownloaded,
+  enteredRootMatches,
   evaluateFingerprintVerification,
   fingerprintEntryReachable,
   fingerprintVerificationOutcome,
@@ -90,6 +92,33 @@ test('a successful verification transitions to trusted only when the pin persist
   // Mismatch and not-loaded never trust, persisted or not.
   assert.equal(fingerprintVerificationOutcome([owner], [owner, second], true).status, 'unverified');
   assert.equal(fingerprintVerificationOutcome([owner], [], true).status, 'unverified');
+});
+
+test('owner-root entry accepts exactly the signing fingerprint, nothing else (#138)', () => {
+  const root = 'C'.repeat(64);
+  assert.equal(enteredRootMatches([root], root), true);
+  assert.equal(enteredRootMatches([root.toLowerCase()], root), true);
+  assert.equal(enteredRootMatches([root, root], root), false);
+  assert.equal(enteredRootMatches(['D'.repeat(64)], root), false);
+  assert.equal(enteredRootMatches([], root), false);
+});
+
+test('signed directory managers must equal the downloaded key set (#138)', () => {
+  const downloaded = [
+    { managerIdentityId: 'mgr-a', keyId: 'A'.repeat(64) },
+    { managerIdentityId: 'mgr-b', keyId: 'B'.repeat(64) },
+  ];
+  assert.equal(directoryManagersMatchDownloaded([
+    { managerIdentityId: 'mgr-b', keyId: 'b'.repeat(64) },
+    { managerIdentityId: 'mgr-a', keyId: 'A'.repeat(64) },
+  ], downloaded), true);
+  // Substituted fingerprint, missing manager, and extra manager all fail.
+  assert.equal(directoryManagersMatchDownloaded([
+    { managerIdentityId: 'mgr-a', keyId: 'F'.repeat(64) },
+    { managerIdentityId: 'mgr-b', keyId: 'B'.repeat(64) },
+  ], downloaded), false);
+  assert.equal(directoryManagersMatchDownloaded([downloaded[0]], downloaded), false);
+  assert.equal(directoryManagersMatchDownloaded([], downloaded), false);
 });
 
 test('first verification on a surface explains per-install pinning (#135)', () => {

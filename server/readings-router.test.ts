@@ -1,11 +1,12 @@
-import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+﻿import assert from 'node:assert/strict';
+import { constants, generateKeyPairSync, sign } from 'node:crypto';
 import { after, before, test } from 'node:test';
 import type { Server } from 'node:http';
 import type { Pool } from 'pg';
 import { createApp } from './app.js';
 import { createFakeAuthService } from './auth.js';
 import { computeKeyId } from './manager-identities.js';
+import { canonicalManagerDirectory } from './owner-directory.js';
 
 process.env.NODE_ENV = 'test';
 
@@ -15,6 +16,8 @@ const recorderStamps = new Map<string, number>();
 const identities: Array<Record<string, unknown>> = [];
 const operations = new Map<string, Record<string, unknown>>();
 const securityEvents: Array<{ actor_uid: string; action: string; outcome: string; created_at: Date }> = [];
+const signingKeys: Array<Record<string, unknown>> = [];
+const managerDirectories: Array<Record<string, unknown>> = [];
 
 const database = {
   async query(sql: string, values: unknown[] = []) {
@@ -83,6 +86,38 @@ const database = {
       return user?.active
         ? { rows: [{ role: user.role, is_owner: user.isOwner, active_recorder_auth_time: recorderStamps.get(String(values[0])) ?? null }], rowCount: 1 }
         : { rows: [], rowCount: 0 };
+    }
+    if (sql.includes('INSERT INTO owner_signing_keys')) {
+      const [firebase_uid, public_key_pem, key_id, encrypted_private_key, salt, iv, kdf_iterations] = values;
+      if (signingKeys.some(row => row.firebase_uid === firebase_uid)) return { rows: [], rowCount: 0 };
+      signingKeys.push({ firebase_uid, public_key_pem, key_id, encrypted_private_key, salt, iv, kdf_iterations });
+      return { rows: [{ firebase_uid }], rowCount: 1 };
+    }
+    if (sql.includes('FROM owner_signing_keys') && sql.includes('JOIN app_users')) {
+      const row = signingKeys.find(candidate => {
+        const user = users.get(String(candidate.firebase_uid));
+        return user?.isOwner && user.active;
+      });
+      return { rows: row ? [{ public_key_pem: row.public_key_pem, key_id: row.key_id }] : [], rowCount: row ? 1 : 0 };
+    }
+    if (sql.includes('FROM owner_signing_keys')) {
+      const row = signingKeys.find(candidate => candidate.firebase_uid === values[0]);
+      return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    }
+    if (sql.includes('INSERT INTO manager_directories')) {
+      const [id, version, directory, signature, signing_key_id, created_by] = values;
+      managerDirectories.push({ id, version, directory, signature, signing_key_id, created_by });
+      return { rows: [{ id }], rowCount: 1 };
+    }
+    if (sql.includes('FROM manager_directories') && sql.includes('MAX(version)')) {
+      const v = managerDirectories.reduce((max, row) => Math.max(max, Number(row.version)), 0);
+      return { rows: [{ v }], rowCount: 1 };
+    }
+    if (sql.includes('FROM manager_directories')) {
+      const latest = [...managerDirectories].sort((a, b) => Number(b.version) - Number(a.version))[0];
+      if (!latest) return { rows: [], rowCount: 0 };
+      const signing = signingKeys.find(row => row.key_id === latest.signing_key_id);
+      return { rows: [{ ...latest, signing_public_key_pem: signing?.public_key_pem }], rowCount: 1 };
     }
     if (sql.includes('INSERT INTO manager_identities')) {
       const [id, firebase_uid, public_key_pem, key_id, is_owner, encrypted, salt, iv, kdf, rEnc, rSalt, rIv, rKdf] = values;
@@ -250,6 +285,77 @@ test('public-key list excludes identities whose manager account is inactive (#13
   } finally {
     second.active = true;
   }
+});
+
+test('owner signing key and signed manager directory (#138)', async () => {
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }) as string;
+  const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+  const keyId = computeKeyId(publicKeyPem);
+  const envelope = {
+    encryptedPrivateKey: 'A'.repeat(200),
+    salt: 'A'.repeat(22),
+    iv: 'A'.repeat(16),
+    kdfIterations: 600000,
+  };
+  const signingBody = JSON.stringify({ publicKeyPem, keyId, ...envelope });
+  const putSigningKey = (token: string, body = signingBody) => fetch(`${baseUrl}/api/readings/owner-signing-key`, {
+    method: 'PUT', headers: authed(token), body,
+  });
+
+  // Only the designated owner creates the signing key; once only.
+  assert.equal((await putSigningKey(secondToken)).status, 403);
+  assert.equal((await putSigningKey(ownerToken)).status, 201);
+  assert.equal((await putSigningKey(ownerToken)).status, 409);
+  assert.equal((await putSigningKey(ownerToken, JSON.stringify({ ...envelope, publicKeyPem, keyId: 'F'.repeat(64) }))).status, 400);
+
+  // Public fetch for recorders; own-record fetch is owner-only.
+  const publicSigning = await fetch(`${baseUrl}/api/readings/owner-signing-key`, { headers: authed(secondToken) });
+  assert.equal(publicSigning.status, 200);
+  const publicSigningBody = await publicSigning.json() as { publicKeyPem: string; keyId: string };
+  assert.equal(publicSigningBody.keyId, keyId);
+  assert.equal(publicSigningBody.publicKeyPem, publicKeyPem);
+  assert.equal((await fetch(`${baseUrl}/api/readings/owner-signing-key/own`, { headers: authed(secondToken) })).status, 403);
+  const ownSigning = await fetch(`${baseUrl}/api/readings/owner-signing-key/own`, { headers: authed(ownerToken) });
+  assert.equal(ownSigning.status, 200);
+  assert.equal(((await ownSigning.json()) as typeof envelope).encryptedPrivateKey, envelope.encryptedPrivateKey);
+
+  // No directory published yet.
+  assert.equal((await fetch(`${baseUrl}/api/readings/manager-directory`, { headers: authed(ownerToken) })).status, 404);
+
+  const pubkeys = await (await fetch(`${baseUrl}/api/readings/public-key`, { headers: authed(ownerToken) })).json() as {
+    managers: Array<{ managerIdentityId: string; keyId: string }>;
+  };
+  const canonical = canonicalManagerDirectory(1, pubkeys.managers);
+  const signDirectory = (text: string) => sign(
+    'RSA-SHA256', Buffer.from(text, 'utf8'),
+    { key: privateKeyPem, padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: constants.RSA_PSS_SALTLEN_DIGEST },
+  ).toString('base64url');
+  const putDirectory = (token: string, version: number, directory: string, signature: string) => fetch(
+    `${baseUrl}/api/readings/manager-directory`, {
+      method: 'PUT', headers: authed(token), body: JSON.stringify({ version, directory, signature }),
+    },
+  );
+
+  // Only the owner publishes; bad signature and stale sets are rejected.
+  assert.equal((await putDirectory(secondToken, 1, canonical, signDirectory(canonical))).status, 403);
+  assert.equal((await putDirectory(ownerToken, 1, canonical, signDirectory('tampered'))).status, 400);
+  const staleCanonical = canonicalManagerDirectory(1, pubkeys.managers.slice(0, 1));
+  assert.equal((await putDirectory(ownerToken, 1, staleCanonical, signDirectory(staleCanonical))).status, 400);
+
+  assert.equal((await putDirectory(ownerToken, 1, canonical, signDirectory(canonical))).status, 201);
+  // Version must advance monotonically.
+  assert.equal((await putDirectory(ownerToken, 1, canonical, signDirectory(canonical))).status, 409);
+
+  const directory = await fetch(`${baseUrl}/api/readings/manager-directory`, { headers: authed(secondToken) });
+  assert.equal(directory.status, 200);
+  const directoryBody = await directory.json() as {
+    version: number; directory: string; signature: string; signingKeyId: string; signingPublicKeyPem: string;
+  };
+  assert.equal(directoryBody.version, 1);
+  assert.equal(directoryBody.directory, canonical);
+  assert.equal(directoryBody.signingKeyId, keyId);
+  assert.equal(directoryBody.signingPublicKeyPem, publicKeyPem);
 });
 
 test('only the designated owner can initiate a rewrap operation over HTTP', async () => {
