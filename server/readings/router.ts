@@ -152,7 +152,13 @@ export function createReadingsRouter(
 
   router.get('/public-key', requireUser, ensureSchema, async (_request, response) => {
     try {
-      const managers = await listCurrentManagerIdentities(pool);
+      // Offer only identities whose manager account is still active
+      // (#138 key stacking): a leftover/revoked identity must not keep
+      // stacking into the fingerprint set recorders must confirm.
+      // Same active-account filter owner recovery applies.
+      const activeManagers = await pool.query("SELECT firebase_uid FROM app_users WHERE role = 'manager' AND active = TRUE");
+      const activeUids = new Set(activeManagers.rows.map(row => String(row.firebase_uid)));
+      const managers = (await listCurrentManagerIdentities(pool)).filter(manager => activeUids.has(manager.firebaseUid));
       if (!managers.length) {
         response.status(503).set('Cache-Control', 'no-store').json({ error: 'No manager has set up an encryption key yet' });
         return;

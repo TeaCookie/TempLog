@@ -72,6 +72,12 @@ const database = {
       recorderStamps.set(String(values[0]), Number(values[1]));
       return { rows: [], rowCount: 1 };
     }
+    if (sql.includes("FROM app_users WHERE role = 'manager' AND active = TRUE")) {
+      const rows = [...users.entries()]
+        .filter(([, user]) => user.active && user.role === 'manager')
+        .map(([firebase_uid]) => ({ firebase_uid }));
+      return { rows, rowCount: rows.length };
+    }
     if (sql.includes('SELECT role') && sql.includes('FROM app_users')) {
       const user = users.get(String(values[0]));
       return user?.active
@@ -231,6 +237,19 @@ test('managers create their own identity records and public-key lists every curr
     [computeKeyId(ownerBody.publicKeyPem), computeKeyId(secondBody.publicKeyPem)].sort(),
   );
   assert.equal(JSON.stringify(publicJson).includes('encryptedPrivateKey'), false);
+});
+
+test('public-key list excludes identities whose manager account is inactive (#138 key stacking)', async () => {
+  const second = users.get('second@example.test')!;
+  second.active = false;
+  try {
+    const publicKeys = await fetch(`${baseUrl}/api/readings/public-key`, { headers: authed(ownerToken) });
+    assert.equal(publicKeys.status, 200);
+    const body = await publicKeys.json() as { managers: Array<{ keyId: string }> };
+    assert.equal(body.managers.length, 1);
+  } finally {
+    second.active = true;
+  }
 });
 
 test('only the designated owner can initiate a rewrap operation over HTTP', async () => {
