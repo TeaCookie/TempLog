@@ -1,0 +1,274 @@
+import React from 'react';
+import {
+  beginManagerSmsEnrollment,
+  beginRecorderSmsEnrollment,
+  checkManagerEmailVerified,
+  checkRecorderEmailVerified,
+  completeManagerSmsEnrollment,
+  completeRecorderSmsEnrollment,
+  clearSmsEnrollmentIntent,
+  loadSmsEnrollmentIntent,
+  resendManagerEmailVerification,
+  resendRecorderEmailVerification,
+  saveSmsEnrollmentIntent,
+  sendManagerSmsEnrollment,
+  sendRecorderSmsEnrollment,
+  EmailVerificationRequiredError,
+} from './auth';
+import type { SmsMfaStep } from './recorder-mfa';
+
+/**
+ * Shared SMS enrollment form for managers and recorders (#134). Replaces the
+ * duplicated fused email+SMS step UI formerly in main.tsx and
+ * ManagerRecorders.tsx. Email verification and SMS enrollment are separate
+ * steps with separate actions: continuing after verifying never re-sends
+ * the verification email, resending it is its own button, and provider
+ * errors surface with their Firebase codes. The enrollment intent
+ * (email + phone, never the password) survives a refresh so enrollment can
+ * resume cleanly; already-enrolled accounts finish as success.
+ */
+export type SmsEnrollmentKind = 'manager' | 'recorder';
+
+type EnrollmentFns = {
+  begin(email: string, password: string, phone: string): Promise<SmsMfaStep>;
+  sendSms(phone: string): Promise<SmsMfaStep>;
+  complete(code: string): Promise<void>;
+  resendEmailVerification(): Promise<boolean>;
+  checkEmailVerified(): Promise<boolean>;
+};
+
+const FNS: Record<SmsEnrollmentKind, EnrollmentFns> = {
+  manager: {
+    begin: beginManagerSmsEnrollment,
+    sendSms: sendManagerSmsEnrollment,
+    complete: completeManagerSmsEnrollment,
+    resendEmailVerification: resendManagerEmailVerification,
+    checkEmailVerified: checkManagerEmailVerified,
+  },
+  recorder: {
+    begin: beginRecorderSmsEnrollment,
+    sendSms: sendRecorderSmsEnrollment,
+    complete: completeRecorderSmsEnrollment,
+    resendEmailVerification: resendRecorderEmailVerification,
+    checkEmailVerified: checkRecorderEmailVerified,
+  },
+};
+
+type Step = 'credentials' | 'email' | 'sms' | 'done';
+
+export function SmsEnrollmentForm(props: {
+  kind: SmsEnrollmentKind;
+  heading?: string;
+  initialEmail?: string;
+  initialPhone?: string;
+  /** Prefills the password field (sign-in routing already proved it once). */
+  initialPassword?: string;
+  /** When set (sign-in just failed for lack of SMS, or a manager just created
+   * the account), enrollment starts immediately with these credentials. */
+  autoStart?: { email: string; password: string; phone: string };
+  onDone?: (message: string) => void;
+}) {
+  const fns = FNS[props.kind];
+  const label = props.kind === 'manager' ? 'Manager' : 'Recorder';
+  const [email, setEmail] = React.useState(props.initialEmail ?? '');
+  const [password, setPassword] = React.useState(props.initialPassword ?? '');
+  const [phone, setPhone] = React.useState(props.initialPhone ?? '');
+  const [code, setCode] = React.useState('');
+  const [step, setStep] = React.useState<Step>('credentials');
+  const [status, setStatus] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  const autoStarted = React.useRef(false);
+
+  const applyStep = React.useCallback((result: SmsMfaStep, forEmail: string, forPhone: string) => {
+    if (result === 'already-enrolled') {
+      clearSmsEnrollmentIntent();
+      setStep('done');
+      const message = `${label} SMS verification is already enrolled for this account. Sign in now; you will enter an SMS code for daily sign-in on each new device or day.`;
+      setStatus(message);
+      props.onDone?.(message);
+      return;
+    }
+    if (result === 'email-verification-required') {
+      setStep('email');
+      setStatus(`Verify the email sent to ${forEmail} first. There is no rush: this step and SMS setup are separate, and you can resend the verification email below if needed.`);
+      return;
+    }
+    setStep('sms');
+    setCode('');
+    setStatus(`SMS verification code sent to ${forPhone}. Enter it to finish ${label.toLowerCase()} SMS enrollment.`);
+  }, [label, props]);
+
+  const runBegin = React.useCallback(async (forEmail: string, forPassword: string, forPhone: string) => {
+    setStatus('');
+    setBusy(true);
+    saveSmsEnrollmentIntent({ kind: props.kind, email: forEmail, phoneNumber: forPhone });
+    try {
+      const result = await fns.begin(forEmail, forPassword, forPhone);
+      applyStep(result, forEmail, forPhone);
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not start SMS enrollment.');
+    } finally {
+      setBusy(false);
+    }
+  }, [applyStep, fns, props.kind]);
+
+  // Resume hints + one-time auto-start from a just-failed sign-in / create.
+  React.useEffect(() => {
+    if (props.autoStart && !autoStarted.current) {
+      autoStarted.current = true;
+      setEmail(props.autoStart.email);
+      setPhone(props.autoStart.phone);
+      void runBegin(props.autoStart.email, props.autoStart.password, props.autoStart.phone);
+      return;
+    }
+    const intent = loadSmsEnrollmentIntent();
+    if (intent && intent.kind === props.kind) {
+      setEmail((current) => current || intent.email);
+      setPhone((current) => current || intent.phoneNumber);
+      setStatus('Enrollment was started before this page was refreshed. Enter your password to resume where it left off; a verified email or enrolled phone is kept, not restarted.');
+    }
+    // Mount-only resume/auto-start.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function submitBegin(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    await runBegin(email, password, phone);
+    setPassword('');
+  }
+
+  async function submitContinueToSms(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setStatus('');
+    setBusy(true);
+    try {
+      const result = await fns.sendSms(phone);
+      applyStep(result, email, phone);
+    } catch (error) {
+      if (error instanceof EmailVerificationRequiredError) {
+        setStatus(`${error.message} Use “Resend verification email” below if the link did not arrive.`);
+      } else {
+        setStatus(error instanceof Error ? error.message : 'Could not send the SMS code.');
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitResendEmail() {
+    setStatus('');
+    setBusy(true);
+    try {
+      const verified = await fns.resendEmailVerification();
+      setStatus(verified
+        ? 'This email address is verified. Continue to SMS setup below.'
+        : `A new verification email was sent to ${email}. Click the link in it, then continue to SMS setup.`);
+      if (verified) setStep('email');
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not resend the verification email.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitResendSms() {
+    setStatus('');
+    setBusy(true);
+    try {
+      const result = await fns.sendSms(phone);
+      applyStep(result, email, phone);
+      if (result === 'sms-sent') setStatus(`A new SMS verification code was sent to ${phone}.`);
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'Could not send another SMS verification code.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitVerifySms(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setStatus('');
+    setBusy(true);
+    try {
+      await fns.complete(code);
+      clearSmsEnrollmentIntent();
+      const message = `${label} SMS verification enrolled. Sign in now; you will enter an SMS code for daily sign-in on each new device or day.`;
+      setStatus(message);
+      setStep('done');
+      setCode('');
+      setPassword('');
+      props.onDone?.(message);
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : 'SMS enrollment could not be completed. You can request a new code and retry without recreating the account.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const heading = props.heading ?? `${label} SMS enrollment`;
+  const recaptchaId = props.kind === 'manager' ? 'manager-mfa-recaptcha' : 'recorder-mfa-recaptcha';
+
+  if (step === 'credentials') {
+    return (
+      <form className="panel stack-form auth-form" aria-label={heading} onSubmit={(event) => void submitBegin(event)}>
+        <h2>{heading}</h2>
+        <div id={recaptchaId} aria-hidden="true" />
+        <label>
+          {label} email
+          <input autoComplete="email" type="email" value={email} onChange={(event) => setEmail(event.target.value)} required disabled={busy} />
+        </label>
+        <label>
+          {label} password
+          <input autoComplete="current-password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} required disabled={busy} />
+        </label>
+        <label>
+          Phone number (E.164)
+          <input autoComplete="tel" type="tel" placeholder="+14155550123" value={phone} onChange={(event) => setPhone(event.target.value)} required disabled={busy} />
+        </label>
+        {status && <p role="status">{status}</p>}
+        <button type="submit" disabled={busy}>{busy ? 'Working…' : 'Start SMS enrollment'}</button>
+      </form>
+    );
+  }
+
+  if (step === 'email') {
+    return (
+      <form className="panel stack-form auth-form" aria-label={`${heading} — verify email`} onSubmit={(event) => void submitContinueToSms(event)}>
+        <h2>{heading}</h2>
+        <div id={recaptchaId} aria-hidden="true" />
+        <p>Step 1 of 2: verify your email. Click the verification link sent to {email}, then continue here. SMS setup is the next, separate step.</p>
+        {status && <p role="status">{status}</p>}
+        <button type="submit" disabled={busy}>{busy ? 'Working…' : 'I verified my email — continue to SMS setup'}</button>
+        <button type="button" disabled={busy} onClick={() => void submitResendEmail()}>
+          Resend verification email
+        </button>
+      </form>
+    );
+  }
+
+  if (step === 'sms') {
+    return (
+      <form className="panel stack-form auth-form" aria-label={`${heading} — verify SMS`} onSubmit={(event) => void submitVerifySms(event)}>
+        <h2>{heading}</h2>
+        <div id={recaptchaId} aria-hidden="true" />
+        <p>Step 2 of 2: enter the SMS code.</p>
+        <label>
+          SMS verification code sent to {phone}
+          <input autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]*" value={code} onChange={(event) => setCode(event.target.value)} required disabled={busy} />
+        </label>
+        {status && <p role="status">{status}</p>}
+        <button type="submit" disabled={busy}>{busy ? 'Working…' : 'Verify SMS and finish enrollment'}</button>
+        <button type="button" disabled={busy} onClick={() => void submitResendSms()}>
+          Send a new SMS code
+        </button>
+      </form>
+    );
+  }
+
+  return (
+    <div className="panel stack-form auth-form" aria-label={`${heading} — done`}>
+      <h2>{heading}</h2>
+      {status && <p role="status">{status}</p>}
+    </div>
+  );
+}

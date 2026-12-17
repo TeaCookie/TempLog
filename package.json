@@ -11,10 +11,11 @@
     "start": "tsx server/index.ts",
     "test:e2e": "playwright test",
     "prebuild": "node scripts/fetch-vosk.mjs",
-    "test": "tsx --test src/number-parser.test.ts src/recorder-mfa.test.ts src/password-reset.test.ts src/readings/admin-key-crypto.test.ts src/readings/key-trust-state.test.ts src/readings/biometric-unlock.test.ts src/readings/session-crypto.test.ts src/readings/rewrap-client.test.ts src/readings/master-recovery.test.ts src/readings/local-session-store.test.ts src/readings/session-sync.test.ts src/readings/unlock-session.test.ts src/readings/voiding.test.ts src/readings/day-graph.test.ts src/readings/history-graph.test.ts src/readings/hourly-view.test.ts src/readings/voice-entry.test.ts src/readings/data-export.test.ts src/readings/reading-cells.test.ts src/readings/manager-readings-table.test.ts src/readings/assignment-grid.test.ts src/readings/reading-entry.test.ts src/readings/recorder-session-state.test.ts src/readings/unit-types.test.ts src/readings/layouts.test.ts src/readings/layout-store.test.ts src/push/out-of-range.test.ts src/push/background-decryption.test.ts server/*.test.ts",
+    "test": "tsx --test src/number-parser.test.ts src/recorder-mfa.test.ts src/auth-session.test.ts src/password-reset.test.ts src/readings/admin-key-crypto.test.ts src/readings/key-trust-state.test.ts src/readings/biometric-unlock.test.ts src/readings/session-crypto.test.ts src/readings/rewrap-client.test.ts src/readings/master-recovery.test.ts src/readings/local-session-store.test.ts src/readings/session-sync.test.ts src/readings/unlock-session.test.ts src/readings/voiding.test.ts src/readings/day-graph.test.ts src/readings/history-graph.test.ts src/readings/hourly-view.test.ts src/readings/voice-entry.test.ts src/readings/data-export.test.ts src/readings/reading-cells.test.ts src/readings/manager-readings-table.test.ts src/readings/assignment-grid.test.ts src/readings/reading-entry.test.ts src/readings/recorder-session-state.test.ts src/readings/unit-types.test.ts src/readings/layouts.test.ts src/readings/layout-store.test.ts src/push/out-of-range.test.ts src/push/background-decryption.test.ts server/*.test.ts",
     "manager:access": "tsx server/provision-manager.ts",
     "admin:restore-purge": "tsx server/restore-purge.ts",
-    "seed:mock": "tsx scripts/seed-mock-data.ts"
+    "seed:mock": "tsx scripts/seed-mock-data.ts",
+    "mock:onboarding": "tsx scripts/mock-onboarding.ts"
   },
   "dependencies": {
     "express": "^5.1.0",

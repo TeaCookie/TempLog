@@ -55,7 +55,10 @@ export function trustStateForDownloadedKeys(
     status: 'unverified',
     message: legacyPinnedValue
       ? 'This device verified a single manager key previously. Get the full current fingerprint set from your managers through a separate trusted channel, then enter every value below.'
-      : 'Get the full manager fingerprint set from your managers through a separate trusted channel, then enter every value below.',
+      // #135: the pin is per browser/app origin, so entering it again on a
+      // different surface (browser vs installed app) is expected, not a loss
+      // of trust — say so at the prompt instead of surprising the recorder.
+      : 'This is the first verification on this browser or app install; each one keeps its own verified list, so entering the set here does not carry over to the other. Get the full manager fingerprint set from your managers through a separate trusted channel, then enter every value below.',
   };
 }
 
@@ -73,4 +76,28 @@ export function evaluateFingerprintVerification(
     return { accepted: false, message: FINGERPRINT_SET_MISMATCH_MESSAGE };
   }
   return { accepted: true };
+}
+
+export const FINGERPRINT_VERIFIED_MESSAGE =
+  'The full manager fingerprint set verified and saved on this device.';
+
+export const FINGERPRINT_SAVE_FAILED_MESSAGE =
+  'The fingerprints matched, but this browser or app could not save them on this device, so verification is not complete. Enable site storage for this app, then enter the set again.';
+
+/**
+ * The single outcome rule for a fingerprint submission (#135): accepted
+ * input transitions to `trusted` only when the pin was actually persisted
+ * (the caller confirms by reading it back); a save failure stays in the
+ * entry state with an actionable message instead of a dead-end error.
+ */
+export function fingerprintVerificationOutcome(
+  entered: string[],
+  currentKeyIds: string[],
+  persisted: boolean,
+): { status: 'trusted' | 'unverified'; message: string } {
+  const evaluated = evaluateFingerprintVerification(entered, currentKeyIds);
+  if (!evaluated.accepted) return { status: 'unverified', message: evaluated.message };
+  return persisted
+    ? { status: 'trusted', message: FINGERPRINT_VERIFIED_MESSAGE }
+    : { status: 'unverified', message: FINGERPRINT_SAVE_FAILED_MESSAGE };
 }

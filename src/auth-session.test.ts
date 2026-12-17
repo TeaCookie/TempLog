@@ -1,0 +1,32 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { authTimeFromIdToken, decideMeFailure, enrollmentRouteForRole } from './auth-session.js';
+
+test('enrollment routing is role-aware: recorders never land in the manager form (#134)', () => {
+  assert.equal(enrollmentRouteForRole('recorder'), 'recorder');
+  assert.equal(enrollmentRouteForRole('manager'), 'manager');
+  assert.equal(enrollmentRouteForRole('unknown'), 'choice');
+  assert.equal(enrollmentRouteForRole(undefined), 'choice');
+  assert.equal(enrollmentRouteForRole(null), 'choice');
+});
+
+test('a post-MFA 401 retries before it may sign out; other failures stay transient (#135)', () => {
+  // The stamp-race window: first 401 after SMS verification must retry.
+  assert.equal(decideMeFailure(401, 0), 'retry');
+  assert.equal(decideMeFailure(401, 1), 'retry');
+  // Only the exhausted sequence is definitive.
+  assert.equal(decideMeFailure(401, 2), 'sign-out');
+  assert.equal(decideMeFailure(401, 5), 'sign-out');
+  // Storage/network trouble must never bounce a just-verified session.
+  assert.equal(decideMeFailure(403, 0), 'transient');
+  assert.equal(decideMeFailure(503, 0), 'transient');
+  assert.equal(decideMeFailure(500, 9), 'transient');
+  assert.equal(decideMeFailure(null, 0), 'transient');
+});
+
+test('auth_time is read from the token payload for login-event dedupe (#135)', () => {
+  const payload = btoa(JSON.stringify({ auth_time: 1750000000 })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  assert.equal(authTimeFromIdToken(`header.${payload}.signature`), 1750000000);
+  assert.equal(authTimeFromIdToken('not-a-jwt'), undefined);
+  assert.equal(authTimeFromIdToken(`header.${btoa('{}')}.signature`), undefined);
+});

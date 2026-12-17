@@ -1,5 +1,15 @@
 import { deleteApp, getApp, getApps, initializeApp } from 'firebase/app';
+import { authTimeFromIdToken, decideMeFailure, enrollmentRouteForRole, type EnrollmentRoute } from './auth-session.js';
 import { createSmsMfaEnrollment, type RecorderMfaStep, type SmsMfaStep } from './recorder-mfa.js';
+
+export { enrollmentRouteForRole, type EnrollmentRoute } from './auth-session.js';
+export {
+  EmailVerificationRequiredError,
+  SmsEnrollmentError,
+  clearSmsEnrollmentIntent,
+  loadSmsEnrollmentIntent,
+  saveSmsEnrollmentIntent,
+} from './recorder-mfa.js';
 import {
   confirmPasswordReset as firebaseConfirmPasswordReset,
   getAuth,
@@ -33,8 +43,35 @@ export class SmsSecondFactorRequired extends Error {
 }
 
 export class SmsEnrollmentRequired extends Error {
-  constructor() {
-    super('SMS enrollment is required before this account can sign in. Use manager SMS enrollment to set it up.');
+  /**
+   * `role` is the account's server-side role when the enrollment-role hint
+   * succeeded (#134); routing must use it (recorders go to recorder
+   * enrollment, managers to manager enrollment). 'unknown' means the hint
+   * was unavailable and the UI must let the user choose.
+   */
+  constructor(readonly role: 'manager' | 'recorder' | 'unknown' = 'unknown', readonly email?: string) {
+    super('SMS enrollment is required before this account can sign in.');
+  }
+  get route(): EnrollmentRoute {
+    return enrollmentRouteForRole(this.role);
+  }
+}
+
+/** Internal: /me rejected a first-factor session; carries the token for the role hint before sign-out. */
+class SecondFactorRejectedError extends Error {
+  constructor(readonly token: string) {
+    super('A valid SMS second factor is required');
+  }
+}
+
+async function fetchEnrollmentRole(token: string): Promise<'manager' | 'recorder' | 'unknown'> {
+  try {
+    const response = await fetch('/api/auth/enrollment-role', { headers: { Authorization: `Bearer ${token}` } });
+    if (!response.ok) return 'unknown';
+    const { role } = await response.json() as { role?: unknown };
+    return role === 'manager' || role === 'recorder' ? role : 'unknown';
+  } catch {
+    return 'unknown';
   }
 }
 
@@ -85,8 +122,11 @@ async function verifyFirebaseSignIn(): Promise<SignedInUser> {
     .catch(() => undefined);
   const response = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });
   if (!response.ok) {
-    await signOut(firebaseAuth());
-    throw new Error('A valid SMS second factor is required');
+    // No sign-out here: the first-factor caller still needs the token to
+    // ask which enrollment form this account belongs to (#134), and the
+    // MFA-resolve caller must not lose its just-verified session to a
+    // transient stamp lag (#135). Callers decide.
+    throw new SecondFactorRejectedError(token);
   }
   return (await response.json() as { user: SignedInUser }).user;
 }
@@ -121,9 +161,12 @@ export async function signIn(email: string, password: string, smsCode?: string):
       return await verifyFirebaseSignIn();
     } catch (verifyError) {
       // First factor succeeded but the server rejected the session because no
-      // phone second factor is enrolled yet: route to enrollment, not a dead end.
-      if (verifyError instanceof Error && verifyError.message === 'A valid SMS second factor is required') {
-        throw new SmsEnrollmentRequired();
+      // phone second factor is enrolled yet: route to enrollment, not a dead
+      // end — role-aware (#134), so recorders never open the manager form.
+      if (verifyError instanceof SecondFactorRejectedError) {
+        const role = await fetchEnrollmentRole(verifyError.token);
+        await signOut(auth).catch(() => undefined);
+        throw new SmsEnrollmentRequired(role, email.trim().toLowerCase());
       }
       throw verifyError;
     }
@@ -136,7 +179,10 @@ export async function signIn(email: string, password: string, smsCode?: string):
     const resolver = getMultiFactorResolver(auth, error as Parameters<typeof getMultiFactorResolver>[1]);
     const phoneHint = resolver.hints.find((hint) => hint.factorId === PhoneMultiFactorGenerator.FACTOR_ID);
     if (!phoneHint || !('phoneNumber' in phoneHint) || typeof phoneHint.phoneNumber !== 'string') {
-      throw new SmsEnrollmentRequired();
+      const token = await auth.currentUser?.getIdToken().catch(() => undefined);
+      const role = token ? await fetchEnrollmentRole(token) : 'unknown';
+      await signOut(auth).catch(() => undefined);
+      throw new SmsEnrollmentRequired(role, email.trim().toLowerCase());
     }
 
     const recaptcha = new RecaptchaVerifier(auth, 'sms-recaptcha', { size: 'invisible' });
@@ -185,6 +231,16 @@ function createFirebaseSmsEnrollment(kind: 'recorder' | 'manager') {
           const assertion = PhoneMultiFactorGenerator.assertion(phoneCredential);
           await multiFactor(user).enroll(assertion, displayName);
         },
+        async enrolledPhoneNumbers() {
+          // Lets enrollment resume idempotently (#134): an already-enrolled
+          // phone (for example after the reported mid-flow manual fix) is
+          // success, not a restart. Provider errors propagate to the
+          // caller's typed wrapper.
+          const factors = multiFactor(user).enrolledFactors;
+          return factors
+            .filter((factor) => factor.factorId === PhoneMultiFactorGenerator.FACTOR_ID && 'phoneNumber' in factor)
+            .map((factor) => String((factor as unknown as { phoneNumber: unknown }).phoneNumber));
+        },
         async close() {
           await signOut(auth).catch(() => undefined);
           await deleteApp(app).catch(() => undefined);
@@ -213,6 +269,14 @@ export async function completeRecorderSmsEnrollment(code: string): Promise<void>
   await recorderMfaEnrollment.complete(code);
 }
 
+export async function resendRecorderEmailVerification(): Promise<boolean> {
+  return recorderMfaEnrollment.resendEmailVerification();
+}
+
+export async function checkRecorderEmailVerified(): Promise<boolean> {
+  return recorderMfaEnrollment.checkEmailVerified();
+}
+
 export async function cancelRecorderSmsEnrollment(): Promise<void> {
   await recorderMfaEnrollment.cancel();
 }
@@ -227,6 +291,14 @@ export async function sendManagerSmsEnrollment(phoneNumber: string): Promise<Sms
 
 export async function completeManagerSmsEnrollment(code: string): Promise<void> {
   await managerMfaEnrollment.complete(code);
+}
+
+export async function resendManagerEmailVerification(): Promise<boolean> {
+  return managerMfaEnrollment.resendEmailVerification();
+}
+
+export async function checkManagerEmailVerified(): Promise<boolean> {
+  return managerMfaEnrollment.checkEmailVerified();
 }
 
 export async function cancelManagerSmsEnrollment(): Promise<void> {
@@ -281,22 +353,69 @@ export function observeUser(callback: (user: SignedInUser | null) => void): () =
     return () => { active = false; };
   }
 
+  let knownUser: SignedInUser | null = null;
+  let lastLoginEventStamp: string | undefined;
+  const wait = (ms: number) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
   return onAuthStateChanged(firebaseAuth(), async (firebaseUser) => {
     if (!firebaseUser) {
+      knownUser = null;
       callback(null);
       return;
     }
+    // Record the login-event before /me whenever the SMS auth_time changed
+    // (#135): onAuthStateChanged fires as soon as MFA resolves, possibly
+    // before signIn()'s own login-event lands, and /me would then reject
+    // the fresh stamp as a stale device session. auth_time is stable
+    // across token refreshes, so this posts once per actual sign-in.
+    const postLoginEvent = async (token: string): Promise<void> => {
+      const stamp = `${firebaseUser.uid}:${authTimeFromIdToken(token) ?? ''}`;
+      if (stamp === lastLoginEventStamp) return;
+      lastLoginEventStamp = stamp;
+      await fetch('/api/auth/login-event', { method: 'POST', headers: { Authorization: `Bearer ${token}` } })
+        .catch(() => undefined);
+    };
     try {
-      const token = await firebaseUser.getIdToken();
-      const response = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });
-      if (!response.ok) {
-        await signOut(firebaseAuth());
-        callback(null);
+      let token = await firebaseUser.getIdToken();
+      await postLoginEvent(token);
+      for (let attempt = 0; ; attempt += 1) {
+        let response: Response;
+        try {
+          response = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });
+        } catch {
+          // Network failure is transient (#135): keep any known user and
+          // never sign the Firebase session out over it.
+          callback(knownUser);
+          return;
+        }
+        if (response.ok) {
+          knownUser = (await response.json() as { user: SignedInUser }).user;
+          callback(knownUser);
+          return;
+        }
+        const decision = decideMeFailure(response.status, attempt);
+        if (decision === 'retry') {
+          // Post-MFA stamp lag window: refresh the token, re-post the
+          // login-event, and look again before even considering sign-out.
+          await wait(600);
+          token = await firebaseUser.getIdToken(true).catch(() => token);
+          lastLoginEventStamp = undefined;
+          await postLoginEvent(token);
+          continue;
+        }
+        if (decision === 'sign-out') {
+          knownUser = null;
+          await signOut(firebaseAuth()).catch(() => undefined);
+          callback(null);
+          return;
+        }
+        // Transient (403/503/5xx): keep the session; re-emit the last known
+        // user so a just-verified recorder is not bounced to sign-in.
+        callback(knownUser);
         return;
       }
-      callback((await response.json() as { user: SignedInUser }).user);
     } catch {
-      callback(null);
+      callback(knownUser);
     }
   });
 }

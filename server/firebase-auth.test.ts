@@ -84,3 +84,24 @@ test('Firebase verification rejects first-factor-only tokens and accepts an enro
   assert.equal(user?.role, undefined);
   assert.equal(user?.smsAuthTime, now);
 });
+
+test('Firebase first-factor verification identifies the account for enrollment routing (#134)', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const adminAuth = {
+    async createUser() { throw new Error('Not used'); },
+    async deleteUser() {},
+    async updateUser() {},
+    async verifyIdToken(token: string) {
+      if (token === 'bad-token') throw new Error('bad token');
+      return { uid: 'recorder-uid', email: 'recorder@example.test', auth_time: now, firebase: {} };
+    },
+  } as unknown as FirebaseAdminAuth;
+  const auth = createFirebaseAuthService({ adminAuth });
+  // No SMS second factor in the token: verify() rejects, first-factor passes.
+  assert.equal(await auth.verify('first-factor-token'), null);
+  assert.deepEqual(await auth.verifyFirstFactor!('first-factor-token'), {
+    uid: 'recorder-uid',
+    email: 'recorder@example.test',
+  });
+  assert.equal(await auth.verifyFirstFactor!('bad-token'), null);
+});

@@ -12,6 +12,7 @@ import { getManagerKeyId, type SessionKeyRecipient } from './session-crypto';
 import {
   WAITING_FOR_SIGN_IN_MESSAGE,
   evaluateFingerprintVerification,
+  fingerprintVerificationOutcome,
   planManagerKeyLoad,
   trustStateForDownloadedKeys,
   type KeyTrustStatus,
@@ -114,6 +115,26 @@ export function useAdminKeyTrust(requireKeyVerification: boolean) {
         setKeyTrustMessage(trust.message);
       } catch (error) {
         if (!active) return;
+        // #135: a failed reload must not clobber an already-trusted device.
+        // If the cached set still matches the pin, stay trusted; the next
+        // successful load revalidates against the server list.
+        if (cachedManagers?.length) {
+          const cachedTrust = trustStateForDownloadedKeys(
+            cachedManagers.map(manager => ({ managerIdentityId: manager.managerIdentityId, keyId: manager.keyId ?? '' })),
+            localStorage.getItem(MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY),
+            localStorage.getItem(ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY),
+          );
+          if (cachedTrust.status === 'trusted') {
+            setManagers(cachedManagers.map(manager => ({
+              managerIdentityId: manager.managerIdentityId,
+              publicKeyPem: manager.publicKeyPem,
+              keyId: manager.keyId ?? '',
+            })));
+            setKeyTrustStatus('trusted');
+            setKeyTrustMessage(cachedTrust.message);
+            return;
+          }
+        }
         setKeyTrustStatus('error');
         setKeyTrustMessage(error instanceof Error ? error.message : 'Could not verify the manager public key.');
       }
@@ -131,24 +152,43 @@ export function useAdminKeyTrust(requireKeyVerification: boolean) {
   function verifyAdminPublicKey(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const entered = extractFingerprints(fingerprintEntry);
-    const current: PinnedManagerKey[] = managers.map(manager => ({
-      managerIdentityId: manager.managerIdentityId, keyId: manager.keyId,
+    // #135: fall back to the cached downloaded set when component state was
+    // lost (reload/remount race) but a verified list is already in memory,
+    // so entry is never evaluated against an empty current set.
+    const source = managers.length ? managers : (cachedManagers ?? []);
+    const current: PinnedManagerKey[] = source.map(manager => ({
+      managerIdentityId: manager.managerIdentityId, keyId: manager.keyId ?? '',
     }));
-    const outcome = evaluateFingerprintVerification(entered, current.map(manager => manager.keyId));
-    if (!outcome.accepted) {
-      setKeyTrustMessage(outcome.message);
+    const evaluated = evaluateFingerprintVerification(entered, current.map(manager => manager.keyId));
+    if (!evaluated.accepted) {
+      setKeyTrustMessage(evaluated.message);
       return;
     }
+    // Persist first, read back to confirm, and only then transition to
+    // trusted (#135): a saved pin must always come with the trusted state,
+    // and a failed save stays in the entry state with an actionable message.
+    let persisted = false;
     try {
-      localStorage.setItem(MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY, serializePinnedManagerKeys(current));
+      const serialized = serializePinnedManagerKeys(current);
+      localStorage.setItem(MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY, serialized);
       localStorage.removeItem(ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY);
-      setKeyTrustStatus('trusted');
-      setKeyTrustMessage('The full manager fingerprint set verified and saved on this device.');
-      setFingerprintEntry('');
+      persisted = localStorage.getItem(MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY) === serialized;
     } catch {
-      setKeyTrustStatus('error');
-      setKeyTrustMessage('This browser could not save the verified fingerprints. Enable site storage before recording.');
+      persisted = false;
     }
+    const outcome = fingerprintVerificationOutcome(entered, current.map(manager => manager.keyId), persisted);
+    if (outcome.status === 'trusted') {
+      if (!managers.length) {
+        setManagers(source.map(manager => ({
+          managerIdentityId: manager.managerIdentityId,
+          publicKeyPem: manager.publicKeyPem,
+          keyId: manager.keyId ?? '',
+        })));
+      }
+      setFingerprintEntry('');
+    }
+    setKeyTrustStatus(outcome.status);
+    setKeyTrustMessage(outcome.message);
   }
 
   const getUploadRecipients = useCallback(async (token: string): Promise<SessionKeyRecipient[]> => {
