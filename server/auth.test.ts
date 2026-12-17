@@ -5,7 +5,7 @@ import type { Pool } from 'pg';
 import { createApp } from './app.js';
 import { createFakeAuthService } from './auth.js';
 
-const roles = new Map<string, { email: string; role: string; active: boolean }>();
+const roles = new Map<string, { email: string; role: string; active: boolean; isOwner?: boolean }>();
 const recorderStamps = new Map<string, number>();
 let lastSnapshotVersion = 0;
 const database = {
@@ -13,12 +13,12 @@ const database = {
     if (sql.includes('CREATE TABLE') || sql.includes('ALTER TABLE') || sql.includes('DROP TABLE') || sql.includes('CREATE INDEX') || sql.includes('CREATE UNIQUE INDEX') || sql.includes('DELETE FROM sessions') || sql.includes('UPDATE sessions SET sync_completed_at = finalized_at')) return { rows: [], rowCount: 0 };
     if (sql.includes('security_events') || sql.includes('device_registrations')) return { rows: [], rowCount: 1 };
     if (sql.includes('INSERT INTO app_users')) {
-      roles.set(String(values[0]), { email: String(values[1]), role: String(values[2] ?? (sql.includes("'recorder'") ? 'recorder' : 'manager')), active: true });
+      roles.set(String(values[0]), { email: String(values[1]), role: String(values[2] ?? (sql.includes("'recorder'") ? 'recorder' : 'manager')), active: true, isOwner: roles.get(String(values[0]))?.isOwner ?? false });
       return { rows: [], rowCount: 1 };
     }
     if (sql.includes('SELECT role') && sql.includes('FROM app_users')) {
       const user = roles.get(String(values[0]));
-      return { rows: user?.active ? [{ role: user.role, is_owner: false, active_recorder_auth_time: recorderStamps.get(String(values[0])) ?? null }] : [], rowCount: user?.active ? 1 : 0 };
+      return { rows: user?.active ? [{ role: user.role, is_owner: user.isOwner ?? false, active_recorder_auth_time: recorderStamps.get(String(values[0])) ?? null }] : [], rowCount: user?.active ? 1 : 0 };
     }
     if (sql.includes('/* disable-recorder */')) {
       const user = roles.get(String(values[0]));
@@ -55,6 +55,7 @@ const database = {
 const auth = createFakeAuthService({ accounts: [
   { email: 'manager@example.test', password: 'manager-password', role: 'manager' },
   { email: 'manager2@example.test', password: 'manager-password', role: 'manager' },
+  { email: 'owner@example.test', password: 'owner-password', role: 'manager' },
   { email: 'recorder@example.test', password: 'recorder-password', role: 'recorder' },
 ] });
 const app = createApp(auth, database as unknown as Pool);
@@ -157,7 +158,9 @@ test('a manager can create a recorder and cannot create or promote a manager', a
   const response = await fetch(`${baseUrl}/api/recorders`, { method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'new-recorder@example.test', password: 'new-password', phoneNumber: '+14155550123' }) });
   assert.equal(response.status, 201);
   assert.equal(roles.get('new-recorder@example.test')?.role, 'recorder');
-  assert.equal((await fetch(`${baseUrl}/api/managers`, { method: 'POST', headers: { Authorization: `Bearer ${manager}` } })).status, 404);
+  // A plain manager cannot appoint managers — only the designated owner
+  // can (#134 follow-up); the endpoint exists but rejects non-owners.
+  assert.equal((await fetch(`${baseUrl}/api/managers`, { method: 'POST', headers: { Authorization: `Bearer ${manager}` } })).status, 403);
 });
 test('recorders cannot create or disable recorder accounts', async () => {
   const recorder = await login('recorder@example.test', 'recorder-password');
@@ -220,4 +223,50 @@ test('fake provider can add a second manager account from env (#136 mock)', asyn
   const signedIn = await service.signIn!('manager2@example.test', 'manager2-test-password');
   assert.equal(signedIn.user.role, 'manager');
   assert.equal((await service.verify(signedIn.token))?.role, 'manager');
+});
+
+test('only the designated owner can create managers from the UI (#134 follow-up)', async () => {
+  const postManager = (token: string | undefined, body: Record<string, unknown>) => fetch(`${baseUrl}/api/managers`, {
+    method: 'POST',
+    headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const validBody = { email: 'new-manager@example.test', password: 'new-manager-password', phoneNumber: '+14155550177' };
+
+  // Unauthenticated: rejected before the owner check.
+  assert.equal((await postManager(undefined, validBody)).status, 401);
+
+  // A non-owner manager cannot appoint managers — only the owner can.
+  const managerToken = await login('manager@example.test', 'manager-password');
+  // A recorder (freshly created: the fixture recorder's password was reset
+  // by the disable tests above) is rejected by the manager gate too.
+  const gateRecorder = await fetch(`${baseUrl}/api/recorders`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${managerToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'gate-recorder@example.test', password: 'gate-recorder-password', phoneNumber: '+14155550178' }),
+  });
+  assert.equal(gateRecorder.status, 201);
+  const recorderToken = await login('gate-recorder@example.test', 'gate-recorder-password');
+  assert.equal((await postManager(recorderToken, validBody)).status, 403);
+  const denied = await postManager(managerToken, validBody);
+  assert.equal(denied.status, 403);
+  assert.match((await denied.json() as { error: string }).error, /owner/);
+
+  // The designated owner creates the manager account.
+  const ownerToken = await login('owner@example.test', 'owner-password');
+  roles.get('owner@example.test')!.isOwner = true;
+  assert.equal((await postManager(ownerToken, { ...validBody, phoneNumber: '4155550177' })).status, 400);
+  const created = await postManager(ownerToken, validBody);
+  assert.equal(created.status, 201);
+  const createdBody = await created.json() as { user: { uid: string; email: string; role: string } };
+  assert.equal(createdBody.user.uid, 'new-manager@example.test');
+  assert.equal(createdBody.user.role, 'manager');
+
+  // Duplicate email/phone conflicts; the new manager can sign in as a
+  // plain (non-owner) manager.
+  assert.equal((await postManager(ownerToken, validBody)).status, 409);
+  const newManagerToken = await login('new-manager@example.test', 'new-manager-password');
+  const me = await (await get('/api/auth/me', newManagerToken)).json() as { user: { role: string; isOwner: boolean } };
+  assert.equal(me.user.role, 'manager');
+  assert.equal(me.user.isOwner, false);
 });

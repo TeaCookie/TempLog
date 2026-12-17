@@ -192,7 +192,7 @@ function App() {
           </div>
           {user && (
             <div className="header-account">
-              <p className="signed-in">Signed in as {user.email} ({user.role})</p>
+              <p className="signed-in">Signed in as {user.email} ({user.isOwner ? 'owner' : user.role})</p>
               <button type="button" className="sign-out-button" onClick={() => void submitSignOut()}>Sign out</button>
             </div>
           )}

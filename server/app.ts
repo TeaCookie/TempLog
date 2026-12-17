@@ -279,6 +279,38 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
       response.status(500).json({ error: 'Could not create recorder account' });
     }
   });
+  // Owner-creates-manager: only the designated owner may appoint new
+  // managers from the UI (owner *bootstrapping* itself stays CLI-only).
+  // The new manager finishes email + SMS enrollment at their own sign-in;
+  // the role claim stamped at creation routes them to manager enrollment.
+  app.post('/api/managers', requireManagerUser, async (request, response) => {
+    if (!request.authUser?.isOwner) { response.status(403).json({ error: 'Only the designated owner can create manager accounts' }); return; }
+    if (!auth.createManager) { response.status(501).json({ error: 'Manager account creation is not available' }); return; }
+    const body = request.body as { email?: unknown; password?: unknown; phoneNumber?: unknown } | undefined;
+    if (typeof body?.email !== 'string' || !/^\S+@\S+\.\S+$/.test(body.email.trim()) ||
+      typeof body.password !== 'string' || body.password.length < 6 ||
+      typeof body.phoneNumber !== 'string' || !/^\+[1-9]\d{7,14}$/.test(body.phoneNumber.trim())) {
+      response.status(400).json({ error: 'Enter a valid email, a password of at least 6 characters, and a phone number in E.164 format' }); return;
+    }
+    try {
+      const result = await auth.createManager(body.email, body.password, body.phoneNumber.trim());
+      try {
+        await database.query(`INSERT INTO app_users (firebase_uid,email,role,active) VALUES ($1,$2,'manager',TRUE)
+          ON CONFLICT (firebase_uid) DO UPDATE SET email=EXCLUDED.email, role='manager', active=TRUE, updated_at=NOW()`,
+          [result.user.uid, result.user.email]);
+      } catch (error) { await (auth.deleteAccount ?? auth.deleteRecorder)?.(result.user.uid).catch(() => undefined); throw error; }
+      await recordEventBestEffort({
+        actorUid: request.authUser.uid, actorEmail: request.authUser.email,
+        targetUid: result.user.uid, action: 'manager.onboarded', outcome: 'success',
+      });
+      response.set('Cache-Control', 'no-store').status(201).json(result);
+    } catch (error) {
+      const reason = (error as { reason?: string }).reason;
+      if (reason === 'already-exists') { response.status(409).json({ error: 'An account already uses that email or phone number' }); return; }
+      if (reason === 'invalid') { response.status(400).json({ error: 'Firebase rejected the account details' }); return; }
+      response.status(500).json({ error: 'Could not create manager account' });
+    }
+  });
   app.post('/api/recorders/:uid/disable', requireManagerUser, async (request, response) => {
     const uid = Array.isArray(request.params.uid) ? request.params.uid[0] : request.params.uid;
     try {

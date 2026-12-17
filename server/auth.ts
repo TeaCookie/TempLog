@@ -20,8 +20,12 @@ export type AuthService = {
   readonly provider: 'fake' | 'firebase';
   signIn?(email: string, password: string): Promise<{ token: string; user: AuthUser }>;
   createRecorder?(email: string, password: string, phoneNumber: string): Promise<{ user: AuthUser; enrollmentRequired?: boolean }>;
+  // Owner-creates-manager (#134 follow-up): like createRecorder but for a
+  // manager account (never the designated owner — that stays CLI-only).
+  createManager?(email: string, password: string, phoneNumber: string): Promise<{ user: AuthUser; enrollmentRequired?: boolean }>;
   disableRecorder?(uid: string): Promise<void>;
   deleteRecorder?(uid: string): Promise<void>;
+  deleteAccount?(uid: string): Promise<void>;
   verify(token: string): Promise<AuthUser | null>;
 };
 type FakeAccount = { email: string; password: string; phoneNumber?: string; role: UserRole };
@@ -64,6 +68,13 @@ export function createFakeAuthService(options: { accounts: FakeAccount[]; now?: 
       accounts.push(account);
       return { user: { uid: normalizedEmail, email: normalizedEmail, role: 'recorder' } };
     },
+    async createManager(email, password, phoneNumber) {
+      const normalizedEmail = email.trim().toLowerCase();
+      if (accounts.some(a => a.email.toLowerCase() === normalizedEmail || a.phoneNumber === phoneNumber)) throw new RecorderAccountError('already-exists');
+      const account = { email: normalizedEmail, password, phoneNumber, role: 'manager' as const };
+      accounts.push(account);
+      return { user: { uid: normalizedEmail, email: normalizedEmail, role: 'manager' } };
+    },
     async disableRecorder(uid) {
       // Disable and reset (issue #31): a fresh unknown password and no phone
       // number, so the old credentials cannot sign in again, and every live
@@ -80,6 +91,10 @@ export function createFakeAuthService(options: { accounts: FakeAccount[]; now?: 
       }
     },
     async deleteRecorder(uid) {
+      const index = accounts.findIndex(a => a.email.toLowerCase() === uid.toLowerCase());
+      if (index >= 0) accounts.splice(index, 1);
+    },
+    async deleteAccount(uid) {
       const index = accounts.findIndex(a => a.email.toLowerCase() === uid.toLowerCase());
       if (index >= 0) accounts.splice(index, 1);
     },
@@ -138,7 +153,21 @@ export function createFirebaseAuthService(options: { projectId?: string; clientE
       });
       await adminAuth!.revokeRefreshTokens?.(uid);
     },
+    async createManager(email, password, _phoneNumber) {
+      try {
+        const user = await adminAuth!.createUser({ email: email.trim().toLowerCase(), password });
+        // Role claim for enrollment routing, as in createRecorder.
+        await adminAuth!.setCustomUserClaims?.(user.uid, { role: 'manager' }).catch(() => undefined);
+        return { user: { uid: user.uid, email: user.email!, role: 'manager' }, enrollmentRequired: true };
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        if (code === 'auth/email-already-exists' || code === 'auth/phone-number-already-exists') throw new RecorderAccountError('already-exists');
+        if (code === 'auth/invalid-phone-number' || code === 'auth/invalid-password' || code === 'auth/invalid-email') throw new RecorderAccountError('invalid');
+        throw error;
+      }
+    },
     async deleteRecorder(uid) { await adminAuth!.deleteUser(uid); },
+    async deleteAccount(uid) { await adminAuth!.deleteUser(uid); },
     async verify(token) {
       try {
         const decoded = await adminAuth!.verifyIdToken(token);

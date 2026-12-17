@@ -35,7 +35,7 @@ import {
   type PasswordResetAdapter,
 } from './password-reset.js';
 
-export type SignedInUser = { uid: string; email: string; role: 'manager' | 'recorder'; sessionExpiresAt: number };
+export type SignedInUser = { uid: string; email: string; role: 'manager' | 'recorder'; isOwner?: boolean; sessionExpiresAt: number };
 
 export class SmsSecondFactorRequired extends Error {
   constructor(readonly phoneNumber: string) {

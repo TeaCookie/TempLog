@@ -51,6 +51,15 @@ export function ManagerRecorders() {
   const [disableAccountId, setDisableAccountId] = React.useState('');
   const [disableStatus, setDisableStatus] = React.useState('');
   const [disableBusy, setDisableBusy] = React.useState(false);
+  // Owner-only manager appointment (#134 follow-up): the designated owner
+  // creates manager accounts here; managers never see this form. Detected
+  // from /api/auth/me like AdminKeySetup does.
+  const [isOwner, setIsOwner] = React.useState(false);
+  const [managerEmail, setManagerEmail] = React.useState('');
+  const [managerPassword, setManagerPassword] = React.useState('');
+  const [managerPhone, setManagerPhone] = React.useState('');
+  const [managerStatus, setManagerStatus] = React.useState('');
+  const [managerBusy, setManagerBusy] = React.useState(false);
 
   React.useEffect(() => {
     let active = true;
@@ -61,6 +70,18 @@ export function ManagerRecorders() {
       const result = await response.json() as { recorders?: Array<{ uid: string; email: string }> };
       if (active) setRecorderOptions(result.recorders ?? []);
     }).catch(() => { /* The assignment select stays empty until a reload succeeds. */ });
+    return () => { active = false; };
+  }, []);
+
+  React.useEffect(() => {
+    let active = true;
+    void getApiToken().then(async (token) => {
+      if (!token || !active) return;
+      const response = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });
+      if (!response.ok || !active) return;
+      const result = await response.json() as { user?: { isOwner?: boolean } };
+      if (active) setIsOwner(result.user?.isOwner === true);
+    }).catch(() => { /* Owner form stays hidden until a reload succeeds. */ });
     return () => { active = false; };
   }, []);
 
@@ -104,6 +125,34 @@ export function ManagerRecorders() {
         : message);
     } finally {
       setRecorderBusy(false);
+    }
+  }
+
+  async function submitCreateManager(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const phoneError = usPhoneValidationError(managerPhone);
+    if (phoneError) { setManagerStatus(phoneError); return; }
+    const e164Phone = toE164PhoneNumber(managerPhone)!;
+    setManagerStatus('');
+    setManagerBusy(true);
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Your sign-in has expired');
+      const response = await fetch('/api/managers', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: managerEmail, password: managerPassword, phoneNumber: e164Phone }),
+      });
+      const result = await response.json() as { error?: string; user?: { email: string } };
+      if (!response.ok) throw new Error(result.error ?? 'Could not create manager account');
+      setManagerStatus(`Manager account created for ${result.user?.email ?? managerEmail}. They finish setup (email verification + SMS) when they sign in.`);
+      setManagerEmail('');
+      setManagerPassword('');
+      setManagerPhone('');
+    } catch (error) {
+      setManagerStatus(error instanceof Error ? error.message : 'Could not create manager account');
+    } finally {
+      setManagerBusy(false);
     }
   }
 
@@ -344,6 +393,26 @@ export function ManagerRecorders() {
           {recorderMode === 'create' ? 'Already created this recorder? Resume setup' : 'Create a new recorder instead'}
         </button>
       </form>
+      )}
+      {isOwner && (
+        <form className="panel stack-form" aria-label="Create manager account" onSubmit={(event) => void submitCreateManager(event)}>
+          <h3>Create manager account</h3>
+          <p>Owner only. The new manager finishes email verification and SMS enrollment at their own sign-in; give them the temporary password through a separate trusted channel.</p>
+          <label>
+            Manager email
+            <input autoComplete="email" type="email" value={managerEmail} onChange={(event) => setManagerEmail(event.target.value)} required disabled={managerBusy} />
+          </label>
+          <label>
+            Temporary password
+            <input autoComplete="new-password" type="password" minLength={6} value={managerPassword} onChange={(event) => setManagerPassword(event.target.value)} required disabled={managerBusy} />
+          </label>
+          <label>
+            Phone number
+            <PhoneNumberInput value={managerPhone} onChange={setManagerPhone} required disabled={managerBusy} />
+          </label>
+          {managerStatus && <p role="status">{managerStatus}</p>}
+          <button type="submit" disabled={managerBusy}>{managerBusy ? 'Working…' : 'Create manager'}</button>
+        </form>
       )}
       <form className="panel stack-form" aria-label="Disable recorder account" onSubmit={(event) => void submitDisableRecorder(event)}>
         <h3>Disable and reset recorder account</h3>
