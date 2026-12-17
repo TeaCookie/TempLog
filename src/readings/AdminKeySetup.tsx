@@ -62,7 +62,11 @@ function AdminPublicKeyFingerprint({ publicKeyPem, showQr = false }: { publicKey
   const compact = fingerprint.replace(/ /g, '');
   return (
     <div className="key-fingerprint">
-      <p>Share this SHA-256 fingerprint with each recorder through a separate trusted channel &mdash; in person or on a printed sheet, never only through TempLog itself. Each recorder types the full manager fingerprint set on their device before first recording; that proves the server is offering your real public key, not an attacker&rsquo;s. If a recorder&rsquo;s device reports that the set has changed, give them the new values the same way before they continue.</p>
+      {showQr ? (
+        <p>Share this owner signing fingerprint with each recorder once through a separate trusted channel &mdash; in person, on a printed sheet, or the QR code below, never only through TempLog itself. Each recorder pins it on their device; after that, manager changes verify automatically against your signed directory.</p>
+      ) : (
+        <p>This is the fingerprint of your manager encryption key (the public key readings are encrypted to; your private key does the decrypting). Recorders normally verify the owner-signed manager directory instead of collecting these. This value is used when no directory is published yet (legacy full-set verification) and to identify this key in support and rewrap screens. Share it only through a separate trusted channel &mdash; in person or on a printed sheet &mdash; never only through TempLog itself.</p>
+      )}
       <code aria-label="Admin public key fingerprint">{fingerprint || 'Calculating fingerprint…'}</code>
       {showQr && /^[A-F0-9]{64}$/.test(compact) && <FingerprintQr value={compact} />}
     </div>
