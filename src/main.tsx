@@ -294,6 +294,7 @@ function App() {
                 initialEmail={enrollmentPrefillEmail}
                 initialPassword={enrollmentPrefillPassword}
                 heading={enrollmentKind === 'manager' ? 'Manager SMS enrollment' : 'Recorder SMS enrollment'}
+                onDone={() => setEnrollmentNotice('')}
               />
             </>
           )}        </main>
