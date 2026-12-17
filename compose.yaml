@@ -4,6 +4,15 @@ services:
     command: npm run dev
     environment:
       DATABASE_URL: postgres://templog:templog@db:5432/templog
+      # #136 mock harness (fake provider, local only): uncomment to add a
+      # second manager account (manager2@example.test) for multi-manager
+      # flows without Firebase. The fake provider refuses production use.
+      # FAKE_SECOND_MANAGER_EMAIL: manager2@example.test
+      # FAKE_SECOND_MANAGER_PASSWORD: manager2-test-password
+      # Firebase Auth emulator (with the emulator profile below): point the
+      # Admin SDK at it via FIREBASE_AUTH_EMULATOR_HOST=firebase-emulator:9099
+      # and use AUTH_PROVIDER=firebase with demo project credentials. The
+      # client also needs VITE_FIREBASE_* env at build/dev time.
     ports:
       - "5173:5173"
       - "3001:3001"
@@ -29,6 +38,22 @@ services:
       - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+
+  # #136 reproduction harness for #134/#135: local Firebase Auth emulator.
+  # Opt-in only (profile), so the default fake-provider stack is unchanged:
+  #   docker compose --profile emulator up firebase-emulator
+  # Then create accounts against http://localhost:9099 (Admin SDK with
+  # FIREBASE_AUTH_EMULATOR_HOST=firebase-emulator:9099, demo-templog project)
+  # to reproduce enrollment flows and provision a second manager locally.
+  firebase-emulator:
+    profiles: ["emulator"]
+    image: node:22-alpine
+    working_dir: /app
+    command: sh -c "npm install -g firebase-tools && firebase emulators:start --only auth --project demo-templog"
+    ports:
+      - "9099:9099"
+    volumes:
+      - .:/app
 
 volumes:
   node_modules:

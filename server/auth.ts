@@ -23,6 +23,11 @@ export type AuthService = {
   disableRecorder?(uid: string): Promise<void>;
   deleteRecorder?(uid: string): Promise<void>;
   verify(token: string): Promise<AuthUser | null>;
+  // First-factor-only identity (#134): proves the caller completed email +
+  // password sign-in without requiring the SMS second factor, so the server
+  // can report the account's role for enrollment routing. It grants nothing
+  // beyond that role lookup; every other endpoint still requires verify().
+  verifyFirstFactor?(token: string): Promise<{ uid: string; email: string } | null>;
 };
 type FakeAccount = { email: string; password: string; phoneNumber?: string; role: UserRole };
 class RecorderAccountError extends Error {
@@ -88,6 +93,11 @@ export function createFakeAuthService(options: { accounts: FakeAccount[]; now?: 
       if (!session || session.expiresAt <= now()) { sessions.delete(token); return null; }
       return session.user;
     },
+    async verifyFirstFactor(token) {
+      const session = sessions.get(token);
+      if (!session || session.expiresAt <= now()) return null;
+      return { uid: session.user.uid, email: session.user.email };
+    },
   };
 }
 export type FirebaseAdminAuth = Pick<ReturnType<typeof getAuth>, 'createUser' | 'deleteUser' | 'updateUser' | 'verifyIdToken' | 'revokeRefreshTokens'>;
@@ -134,16 +144,36 @@ export function createFirebaseAuthService(options: { projectId?: string; clientE
         return { uid: decoded.uid, email: decoded.email, sessionExpiresAt: dailySmsSessionExpiresAt(decoded.auth_time), smsAuthTime: decoded.auth_time };
       } catch { return null; }
     },
+    async verifyFirstFactor(token) {
+      try {
+        const decoded = await adminAuth!.verifyIdToken(token);
+        if (!decoded.email) return null;
+        return { uid: decoded.uid, email: decoded.email };
+      } catch { return null; }
+    },
   };
 }
 export function createAuthService(env: NodeJS.ProcessEnv = process.env): AuthService {
   const provider = env.AUTH_PROVIDER ?? (env.NODE_ENV === 'production' ? 'firebase' : 'fake');
   if (provider === 'fake') {
     if (env.NODE_ENV === 'production') throw new Error('The fake auth provider cannot be used in production');
-    return createFakeAuthService({ accounts: [
+    const accounts: FakeAccount[] = [
       { email: env.FAKE_MANAGER_EMAIL ?? 'manager@example.test', password: env.FAKE_MANAGER_PASSWORD ?? 'manager-test-password', role: 'manager' },
       { email: env.FAKE_RECORDER_EMAIL ?? 'recorder@example.test', password: env.FAKE_RECORDER_PASSWORD ?? 'recorder-test-password', role: 'recorder' },
-    ] });
+    ];
+    // #136 mock harness: an optional second manager so the Docker/fake stack
+    // can exercise multi-manager flows (owner + second manager onboarding)
+    // without Firebase. Fake sign-in upserts the app_users role row, so no
+    // provisioning CLI step is needed for this local-only account. The fake
+    // provider is refused in production (above), so this cannot reach prod.
+    if (env.FAKE_SECOND_MANAGER_EMAIL || env.FAKE_SECOND_MANAGER_PASSWORD) {
+      accounts.push({
+        email: env.FAKE_SECOND_MANAGER_EMAIL ?? 'manager2@example.test',
+        password: env.FAKE_SECOND_MANAGER_PASSWORD ?? 'manager2-test-password',
+        role: 'manager',
+      });
+    }
+    return createFakeAuthService({ accounts });
   }
   if (provider !== 'firebase') throw new Error(`Unsupported auth provider: ${provider}`);
   return createFirebaseAuthService({ projectId: env.FIREBASE_PROJECT_ID, clientEmail: env.FIREBASE_CLIENT_EMAIL, privateKey: env.FIREBASE_PRIVATE_KEY });

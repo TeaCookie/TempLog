@@ -10,5 +10,9 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["server", "api"]
+  "include": ["server", "api"],
+  // The onboarding mock harness intentionally imports browser crypto modules
+  // (src/readings/session-crypto) that are outside this program's NodeNext/
+  // no-DOM settings; it runs under tsx via npm test / mock:onboarding.
+  "exclude": ["server/onboarding-rewrap.mock.test.ts"]
 }

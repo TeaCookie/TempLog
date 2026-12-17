@@ -203,3 +203,42 @@ test('fake sign-in retains the 16-hour and UTC-day session limits', async () => 
   const session = await daily.signIn!('r@example.test', 'password');
   assert.equal(session.user.sessionExpiresAt, Date.parse('2026-12-06T00:00:00Z'));
 });
+
+test('enrollment-role reports the signed-in account role for routing (#134)', async () => {
+  const managerToken = await login('manager@example.test', 'manager-password');
+  const managerRole = await get('/api/auth/enrollment-role', managerToken);
+  assert.equal(managerRole.status, 200);
+  assert.deepEqual(await managerRole.json(), { role: 'manager' });
+
+  // A freshly created recorder (the shared fixture recorder's password is
+  // reset by the disable tests above, so create a new one through the API).
+  const created = await fetch(`${baseUrl}/api/recorders`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${managerToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: 'enroll-role-recorder@example.test', password: 'recorder-password', phoneNumber: '+14155550199' }),
+  });
+  assert.equal(created.status, 201);
+  const recorderToken = await login('enroll-role-recorder@example.test', 'recorder-password');
+  const recorderRole = await get('/api/auth/enrollment-role', recorderToken);
+  assert.equal(recorderRole.status, 200);
+  assert.deepEqual(await recorderRole.json(), { role: 'recorder' });
+
+  // No first-factor proof, no role: the hint must not enumerate accounts.
+  assert.equal((await get('/api/auth/enrollment-role')).status, 401);
+  assert.equal((await get('/api/auth/enrollment-role', 'bogus-token')).status, 401);
+});
+
+test('fake provider can add a second manager account from env (#136 mock)', async () => {
+  const { createAuthService } = await import('./auth.js');
+  const service = createAuthService({
+    NODE_ENV: 'development',
+    FAKE_SECOND_MANAGER_EMAIL: 'manager2@example.test',
+    FAKE_SECOND_MANAGER_PASSWORD: 'manager2-test-password',
+  } as NodeJS.ProcessEnv);
+  const signedIn = await service.signIn!('manager2@example.test', 'manager2-test-password');
+  assert.equal(signedIn.user.role, 'manager');
+  assert.deepEqual(await service.verifyFirstFactor!(signedIn.token), {
+    uid: 'manager2@example.test',
+    email: 'manager2@example.test',
+  });
+});

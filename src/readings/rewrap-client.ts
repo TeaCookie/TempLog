@@ -138,28 +138,33 @@ export async function runRewrapOperation(
       });
   if (operation.state === 'committed') return operation;
 
-  await api.request(`/api/readings/rewrap/operations/${operation.id}/key-hashes`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ expectedKeyHashes }),
-  });
-
-  const batchSize = Math.max(1, options.batchSize ?? 25);
-  for (let index = 0; index < staged.length; index += batchSize) {
-    await api.request(`/api/readings/rewrap/operations/${operation.id}/wraps`, {
+  // A resumed operation that already reached `verified` accepts no further
+  // wrap uploads (the server rejects them in that state, #136 mock): skip
+  // straight to the commit check below instead of re-staging.
+  if (operation.state !== 'verified') {
+    await api.request(`/api/readings/rewrap/operations/${operation.id}/key-hashes`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ wraps: staged.slice(index, index + batchSize) }),
+      body: JSON.stringify({ expectedKeyHashes }),
+    });
+
+    const batchSize = Math.max(1, options.batchSize ?? 25);
+    for (let index = 0; index < staged.length; index += batchSize) {
+      await api.request(`/api/readings/rewrap/operations/${operation.id}/wraps`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wraps: staged.slice(index, index + batchSize) }),
+      });
+    }
+
+    await verifyOwnRewrapWraps(api, {
+      operationId: operation.id,
+      privateKeyPem: options.privateKeyPem,
+      ownManagerIdentityId: options.ownManagerIdentityId,
+      expectedKeyHashes,
+      rawKeys,
     });
   }
-
-  await verifyOwnRewrapWraps(api, {
-    operationId: operation.id,
-    privateKeyPem: options.privateKeyPem,
-    ownManagerIdentityId: options.ownManagerIdentityId,
-    expectedKeyHashes,
-    rawKeys,
-  });
 
   const afterVerify = await api.request<RewrapOperationSummary>(`/api/readings/rewrap/operations/${operation.id}`);
   if (afterVerify.state === 'committed') return afterVerify;

@@ -2,11 +2,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { serializePinnedManagerKeys } from './admin-key-crypto';
 import {
+  FINGERPRINT_SAVE_FAILED_MESSAGE,
   FINGERPRINT_SET_MISMATCH_MESSAGE,
+  FINGERPRINT_VERIFIED_MESSAGE,
   MANAGER_KEYS_NOT_LOADED_MESSAGE,
   WAITING_FOR_SIGN_IN_MESSAGE,
   evaluateFingerprintVerification,
   fingerprintEntryReachable,
+  fingerprintVerificationOutcome,
   planManagerKeyLoad,
   trustStateForDownloadedKeys,
 } from './key-trust-state';
@@ -69,4 +72,30 @@ test('verification before keys load is actionable and never pins a partial set',
   // The complete current set, in any order, verifies.
   assert.deepEqual(evaluateFingerprintVerification([second, owner], [owner, second]), { accepted: true });
   assert.deepEqual(evaluateFingerprintVerification([owner], [owner]), { accepted: true });
+});
+
+test('a successful verification transitions to trusted only when the pin persisted (#135)', () => {
+  const owner = 'A'.repeat(64);
+  const second = 'B'.repeat(64);
+
+  assert.deepEqual(fingerprintVerificationOutcome([owner, second], [owner, second], true), {
+    status: 'trusted',
+    message: FINGERPRINT_VERIFIED_MESSAGE,
+  });
+  // Matched but not saved: stays actionable, never claims trust.
+  assert.deepEqual(fingerprintVerificationOutcome([owner, second], [owner, second], false), {
+    status: 'unverified',
+    message: FINGERPRINT_SAVE_FAILED_MESSAGE,
+  });
+  // Mismatch and not-loaded never trust, persisted or not.
+  assert.equal(fingerprintVerificationOutcome([owner], [owner, second], true).status, 'unverified');
+  assert.equal(fingerprintVerificationOutcome([owner], [], true).status, 'unverified');
+});
+
+test('first verification on a surface explains per-install pinning (#135)', () => {
+  const owner = { managerIdentityId: 'manager-owner', keyId: 'A'.repeat(64) };
+  const trust = trustStateForDownloadedKeys([owner], null, null);
+  assert.equal(trust.status, 'unverified');
+  assert.match(trust.message, /first verification on this browser or app install/);
+  assert.match(trust.message, /does not carry over/);
 });
