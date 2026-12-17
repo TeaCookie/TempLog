@@ -12,6 +12,7 @@ export {
 } from './recorder-mfa.js';
 import {
   confirmPasswordReset as firebaseConfirmPasswordReset,
+  connectAuthEmulator,
   getAuth,
   inMemoryPersistence,
   getMultiFactorResolver,
@@ -94,6 +95,23 @@ let pendingSmsSignIn: {
 const useFakeProvider = import.meta.env.VITE_AUTH_PROVIDER !== 'firebase';
 const fakeTokenKey = 'templog.fake-auth-token';
 
+const emulatorHost = import.meta.env.VITE_FIREBASE_AUTH_EMULATOR_HOST as string | undefined;
+const emulatorConnected = new WeakSet<object>();
+
+/**
+ * Local Firebase Auth emulator (#136 UI test harness): when
+ * VITE_FIREBASE_AUTH_EMULATOR_HOST is set (e.g. "localhost:9099"), point
+ * every Auth instance — primary and secondary enrollment apps — at the
+ * emulator. Unset in real deployments, where this is a no-op.
+ */
+function connectEmulatorIfConfigured(auth: ReturnType<typeof getAuth>): void {
+  if (!emulatorHost || emulatorConnected.has(auth)) return;
+  emulatorConnected.add(auth);
+  try {
+    connectAuthEmulator(auth, `http://${emulatorHost}`, { disableWarnings: true });
+  } catch { /* already connected or emulator URL invalid: real Auth still loads */ }
+}
+
 function firebaseAuth() {
   const config = {
     apiKey: import.meta.env.VITE_FIREBASE_API_KEY,
@@ -102,7 +120,9 @@ function firebaseAuth() {
     appId: import.meta.env.VITE_FIREBASE_APP_ID,
   };
   const app = getApps().length ? getApp() : initializeApp(config);
-  return getAuth(app);
+  const auth = getAuth(app);
+  connectEmulatorIfConfigured(auth);
+  return auth;
 }
 
 async function currentFakeUser(): Promise<SignedInUser | null> {
@@ -221,6 +241,7 @@ function createFirebaseSmsEnrollment(kind: 'recorder' | 'manager') {
     async signInWithEmailAndPassword(email, password) {
       const app = initializeApp(firebaseAuth().app.options, appName);
     const auth = getAuth(app);
+    connectEmulatorIfConfigured(auth);
     try {
       await setPersistence(auth, inMemoryPersistence);
       const credential = await signInWithEmailAndPassword(auth, email, password);

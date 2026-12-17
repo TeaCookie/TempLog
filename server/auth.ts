@@ -95,9 +95,16 @@ export function createFirebaseAuthService(options: { projectId?: string; clientE
   let adminAuth = options.adminAuth;
   if (!adminAuth) {
     const { projectId, clientEmail, privateKey } = options;
-    if (!projectId || !clientEmail || !privateKey) throw new Error('Firebase Auth requires FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY');
-    const app = getApps()[0] ?? initializeApp({ credential: cert({ projectId, clientEmail, privateKey: privateKey.replace(/\\n/g, '\n') }), projectId });
-    adminAuth = getAuth(app);
+    if (process.env.FIREBASE_AUTH_EMULATOR_HOST) {
+      // Local emulator (#136 UI harness): no service-account credentials;
+      // the Admin SDK talks to the emulator named by the env host.
+      const app = getApps()[0] ?? initializeApp({ projectId: projectId ?? 'demo-templog' });
+      adminAuth = getAuth(app);
+    } else {
+      if (!projectId || !clientEmail || !privateKey) throw new Error('Firebase Auth requires FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY');
+      const app = getApps()[0] ?? initializeApp({ credential: cert({ projectId, clientEmail, privateKey: privateKey.replace(/\\n/g, '\n') }), projectId });
+      adminAuth = getAuth(app);
+    }
   }
   return {
     provider: 'firebase',
