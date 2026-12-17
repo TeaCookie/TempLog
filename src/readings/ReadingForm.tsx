@@ -123,7 +123,6 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
             onToggleSkipProduct={entry.toggleSkipProduct}
             onDigit={entry.enterDigit}
             onBackspace={entry.backspace}
-            onClear={entry.clearValue}
             onMove={entry.moveFocus}
             onMarkProductEmpty={() => void entry.markProductEmpty()}
             onSave={() => void entry.saveReading()}

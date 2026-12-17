@@ -120,9 +120,6 @@ export function useReadingEntry(session: ReadingEntrySession) {
     focusCell, moveFocus, enterDigit, handleKeyDown,
     saveReading, markProductEmpty,
     backspace: () => setValue((current) => current.slice(0, -1)),
-    // Clear only empties the unsaved numpad draft; a saved cell is never
-    // deleted here (overwrite with Save & next, or Mark empty for product).
-    clearValue: () => { setValue(''); setStatus('Entry cleared.'); },
     toggleNegative: () => setNegative((current) => !current),
     toggleSkipProduct: () => setSkipProduct((current) => !current),
     /** Session callback: clear the numpad draft after a local commit. */

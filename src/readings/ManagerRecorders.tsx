@@ -14,6 +14,8 @@ import {
   weekStartForDate,
 } from './assignment-grid';
 import { selectionRectangle, shouldStartCellDrag, type CellCoordinate } from './manager-readings-table';
+import { PhoneNumberInput } from '../phone-number-input';
+import { toE164PhoneNumber, usPhoneValidationError } from '../phone-number';
 
 /**
  * Manager "Recorders" page: create or resume a recorder account (with SMS
@@ -67,6 +69,9 @@ export function ManagerRecorders() {
 
   async function submitCreateRecorder(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const phoneError = usPhoneValidationError(recorderPhone);
+    if (phoneError) { setRecorderStatus(phoneError); return; }
+    const e164Phone = toE164PhoneNumber(recorderPhone)!;
     setRecorderStatus('');
     setRecorderBusy(true);
     let recorderCreated = false;
@@ -76,7 +81,7 @@ export function ManagerRecorders() {
       const response = await fetch('/api/recorders', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: recorderEmail, password: recorderPassword, phoneNumber: recorderPhone }),
+        body: JSON.stringify({ email: recorderEmail, password: recorderPassword, phoneNumber: e164Phone }),
       });
       const result = await response.json() as {
         error?: string;
@@ -94,11 +99,11 @@ export function ManagerRecorders() {
       }
       setRecorderEnrollmentPending(true);
       setRecorderEnrollmentStep('email');
-      const step = await beginRecorderSmsEnrollment(recorderEmail, recorderPassword, recorderPhone);
+      const step = await beginRecorderSmsEnrollment(recorderEmail, recorderPassword, e164Phone);
       setRecorderEnrollmentStep(step === 'email-verification-required' ? 'email' : 'sms');
       setRecorderStatus(step === 'email-verification-required'
         ? `Verify the email sent to ${recorderEmail}, then return here and continue SMS setup.`
-        : `SMS verification code sent to ${recorderPhone}. Verify it to finish setting up this recorder.`);
+        : `SMS verification code sent to ${e164Phone}. Verify it to finish setting up this recorder.`);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Could not create recorder account';
       setRecorderStatus(recorderCreated
@@ -290,16 +295,19 @@ export function ManagerRecorders() {
 
   async function submitResumeRecorderEnrollment(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const phoneError = usPhoneValidationError(recorderPhone);
+    if (phoneError) { setRecorderStatus(phoneError); return; }
+    const e164Phone = toE164PhoneNumber(recorderPhone)!;
     setRecorderStatus('');
     setRecorderBusy(true);
     setRecorderEnrollmentPending(true);
     setRecorderEnrollmentStep('email');
     try {
-      const step = await beginRecorderSmsEnrollment(recorderEmail, recorderPassword, recorderPhone);
+      const step = await beginRecorderSmsEnrollment(recorderEmail, recorderPassword, e164Phone);
       setRecorderEnrollmentStep(step === 'email-verification-required' ? 'email' : 'sms');
       setRecorderStatus(step === 'email-verification-required'
         ? `Verify the email sent to ${recorderEmail}, then continue SMS setup.`
-        : `SMS verification code sent to ${recorderPhone}. Verify it to finish setting up this recorder.`);
+        : `SMS verification code sent to ${e164Phone}. Verify it to finish setting up this recorder.`);
     } catch (error) {
       setRecorderStatus(error instanceof Error ? error.message : 'Could not resume recorder enrollment.');
     } finally {
@@ -308,13 +316,16 @@ export function ManagerRecorders() {
   }
 
   async function submitResendRecorderSms() {
+    const phoneError = usPhoneValidationError(recorderPhone);
+    if (phoneError) { setRecorderStatus(phoneError); return; }
+    const e164Phone = toE164PhoneNumber(recorderPhone)!;
     setRecorderStatus('');
     setRecorderBusy(true);
     try {
-      await sendRecorderSmsEnrollment(recorderPhone);
+      await sendRecorderSmsEnrollment(e164Phone);
       setRecorderEnrollmentStep('sms');
       setRecorderEnrollmentCode('');
-      setRecorderStatus(`A new SMS verification code was sent to ${recorderPhone}.`);
+      setRecorderStatus(`A new SMS verification code was sent to ${e164Phone}.`);
     } catch (error) {
       setRecorderStatus(error instanceof Error ? error.message : 'Could not send another SMS verification code.');
     } finally {
@@ -324,13 +335,16 @@ export function ManagerRecorders() {
 
   async function submitContinueRecorderEnrollment(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const phoneError = usPhoneValidationError(recorderPhone);
+    if (phoneError) { setRecorderStatus(phoneError); return; }
+    const e164Phone = toE164PhoneNumber(recorderPhone)!;
     setRecorderStatus('');
     setRecorderBusy(true);
     try {
-      await sendRecorderSmsEnrollment(recorderPhone);
+      await sendRecorderSmsEnrollment(e164Phone);
       setRecorderEnrollmentStep('sms');
       setRecorderEnrollmentCode('');
-      setRecorderStatus(`SMS verification code sent to ${recorderPhone}. Verify it to finish setting up this recorder.`);
+      setRecorderStatus(`SMS verification code sent to ${e164Phone}. Verify it to finish setting up this recorder.`);
     } catch (error) {
       setRecorderStatus(error instanceof Error ? error.message : 'Email verification is still required before SMS enrollment can continue.');
     } finally {
@@ -380,15 +394,15 @@ export function ManagerRecorders() {
               <input autoComplete="current-password" type="password" minLength={6} value={recorderPassword} onChange={(event) => setRecorderPassword(event.target.value)} required />
             </label>
             <label>
-              Phone number (E.164)
-              <input autoComplete="tel" type="tel" placeholder="+14155550123" value={recorderPhone} onChange={(event) => setRecorderPhone(event.target.value)} required />
+              Phone number
+              <PhoneNumberInput value={recorderPhone} onChange={setRecorderPhone} required />
             </label>
           </>
         ) : recorderEnrollmentStep === 'email' ? (
           <p>Verify the email sent to {recorderEmail}, if needed, then continue. If SMS setup previously failed, continuing retries the SMS request without creating another account.</p>
         ) : (
           <label>
-            SMS verification code sent to {recorderPhone}
+            SMS verification code sent to {toE164PhoneNumber(recorderPhone) ?? recorderPhone}
             <input autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]*" value={recorderEnrollmentCode} onChange={(event) => setRecorderEnrollmentCode(event.target.value)} required />
           </label>
         )}
