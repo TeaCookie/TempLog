@@ -44,10 +44,12 @@ export class SmsSecondFactorRequired extends Error {
 
 export class SmsEnrollmentRequired extends Error {
   /**
-   * `role` is the account's server-side role when the enrollment-role hint
-   * succeeded (#134); routing must use it (recorders go to recorder
-   * enrollment, managers to manager enrollment). 'unknown' means the hint
-   * was unavailable and the UI must let the user choose.
+   * `role` comes from the role custom claim in the account's own ID token
+   * (#134, set at recorder creation / manager provisioning); routing must
+   * use it (recorders go to recorder enrollment, managers to manager
+   * enrollment). 'unknown' (no claim — e.g. accounts created before claims
+   * existed) means the UI must let the user choose. The server exposes no
+   * role lookup before SMS verification.
    */
   constructor(readonly role: 'manager' | 'recorder' | 'unknown' = 'unknown', readonly email?: string) {
     super('SMS enrollment is required before this account can sign in.');
@@ -57,18 +59,25 @@ export class SmsEnrollmentRequired extends Error {
   }
 }
 
-/** Internal: /me rejected a first-factor session; carries the token for the role hint before sign-out. */
+/**
+ * Internal: /me rejected a first-factor session. Status 401 means the SMS
+ * second factor is missing/invalid (enrollment routing applies); 403 means
+ * the account has no active TempLog role (disabled or never provisioned)
+ * and must be treated as unauthenticated, never routed to enrollment.
+ */
 class SecondFactorRejectedError extends Error {
-  constructor(readonly token: string) {
-    super('A valid SMS second factor is required');
+  constructor(readonly status: number) {
+    super(status === 403
+      ? 'This account has no active TempLog role.'
+      : 'A valid SMS second factor is required');
   }
 }
 
-async function fetchEnrollmentRole(token: string): Promise<'manager' | 'recorder' | 'unknown'> {
+/** Role for enrollment routing from the caller's own ID token claims (#134). */
+async function roleFromIdTokenClaims(): Promise<'manager' | 'recorder' | 'unknown'> {
   try {
-    const response = await fetch('/api/auth/enrollment-role', { headers: { Authorization: `Bearer ${token}` } });
-    if (!response.ok) return 'unknown';
-    const { role } = await response.json() as { role?: unknown };
+    const result = await firebaseAuth().currentUser?.getIdTokenResult(false);
+    const role = result?.claims.role;
     return role === 'manager' || role === 'recorder' ? role : 'unknown';
   } catch {
     return 'unknown';
@@ -122,11 +131,11 @@ async function verifyFirebaseSignIn(): Promise<SignedInUser> {
     .catch(() => undefined);
   const response = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });
   if (!response.ok) {
-    // No sign-out here: the first-factor caller still needs the token to
-    // ask which enrollment form this account belongs to (#134), and the
-    // MFA-resolve caller must not lose its just-verified session to a
-    // transient stamp lag (#135). Callers decide.
-    throw new SecondFactorRejectedError(token);
+    // No sign-out here: callers decide — the first-factor caller routes
+    // to enrollment (or rejects a role-less account), and the MFA-resolve
+    // caller must not lose its just-verified session to a transient
+    // stamp lag (#135).
+    throw new SecondFactorRejectedError(response.status);
   }
   return (await response.json() as { user: SignedInUser }).user;
 }
@@ -164,8 +173,14 @@ export async function signIn(email: string, password: string, smsCode?: string):
       // phone second factor is enrolled yet: route to enrollment, not a dead
       // end — role-aware (#134), so recorders never open the manager form.
       if (verifyError instanceof SecondFactorRejectedError) {
-        const role = await fetchEnrollmentRole(verifyError.token);
+        // Read the claim before sign-out clears the current user.
+        const role = verifyError.status === 403 ? 'unknown' : await roleFromIdTokenClaims();
         await signOut(auth).catch(() => undefined);
+        if (verifyError.status === 403) {
+          // No active role (disabled/unprovisioned): unauthenticated,
+          // never an enrollment route.
+          throw new Error('This account has no active TempLog role. If you expected access, ask your manager to check your account.');
+        }
         throw new SmsEnrollmentRequired(role, email.trim().toLowerCase());
       }
       throw verifyError;
@@ -179,8 +194,7 @@ export async function signIn(email: string, password: string, smsCode?: string):
     const resolver = getMultiFactorResolver(auth, error as Parameters<typeof getMultiFactorResolver>[1]);
     const phoneHint = resolver.hints.find((hint) => hint.factorId === PhoneMultiFactorGenerator.FACTOR_ID);
     if (!phoneHint || !('phoneNumber' in phoneHint) || typeof phoneHint.phoneNumber !== 'string') {
-      const token = await auth.currentUser?.getIdToken().catch(() => undefined);
-      const role = token ? await fetchEnrollmentRole(token) : 'unknown';
+      const role = await roleFromIdTokenClaims();
       await signOut(auth).catch(() => undefined);
       throw new SmsEnrollmentRequired(role, email.trim().toLowerCase());
     }
@@ -409,8 +423,9 @@ export function observeUser(callback: (user: SignedInUser | null) => void): () =
           callback(null);
           return;
         }
-        // Transient (403/503/5xx): keep the session; re-emit the last known
+        // Transient (503/5xx): keep the session; re-emit the last known
         // user so a just-verified recorder is not bounced to sign-in.
+        // (403 never reaches here: decideMeFailure signs out on it.)
         callback(knownUser);
         return;
       }

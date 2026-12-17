@@ -107,6 +107,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
           />
           <RecorderControls
             focused={entry.focused}
+            focusedCellHasValue={cells[entry.focused.row][entry.focused.field]?.state === 'value'}
             value={entry.value}
             negative={entry.negative}
             skipProduct={entry.skipProduct}
@@ -123,6 +124,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
             onToggleSkipProduct={entry.toggleSkipProduct}
             onDigit={entry.enterDigit}
             onBackspace={entry.backspace}
+            onClear={() => void entry.clearCell()}
             onMove={entry.moveFocus}
             onMarkProductEmpty={() => void entry.markProductEmpty()}
             onSave={() => void entry.saveReading()}

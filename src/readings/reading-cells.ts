@@ -154,3 +154,26 @@ export function applyProductEmpty(args: {
     status: 'Product saved on this phone. All 50 rows are complete.',
   };
 }
+
+/**
+ * Clear-cell rules (#132): set the focused cell empty on either field,
+ * appending to its history like every other recorded change, and keep
+ * focus on the cell so a replacement reading can be entered right away.
+ * The empty state is what Finish uploads, so a cleared cell stays
+ * cleared on the manager side too — it does not resurrect the old value.
+ */
+export function applyCellClear(args: {
+  cells: LocalCells;
+  focused: FocusedCell;
+  recordedAt: string;
+  rowCount?: number;
+}): ManualSaveResult {
+  const { focused, recordedAt } = args;
+  const cells = args.cells.map((row, rowIndex) => rowIndex === focused.row
+    ? { ...row, [focused.field]: changedCell(row[focused.field], { state: 'empty', recordedAt }) } : row);
+  return {
+    cells,
+    nextFocus: focused,
+    status: 'Cell cleared. Enter a new reading or move to another cell.',
+  };
+}

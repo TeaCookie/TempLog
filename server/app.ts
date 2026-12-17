@@ -196,25 +196,10 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
     response.set('Cache-Control', 'no-store').json(result);
   });
   app.get('/api/auth/me', requireAuthenticatedUser, (request, response) => response.set('Cache-Control', 'no-store').json({ user: request.authUser }));
-  // Enrollment routing hint (#134): after first-factor sign-in succeeds but
-  // /me rejects the session for lack of an SMS factor, the client needs the
-  // account's role to open the recorder vs manager enrollment path. The
-  // caller proves first-factor sign-in with the token itself (no email
-  // lookup, so this cannot enumerate accounts), and the result grants
-  // nothing: all other endpoints still require the SMS-verified session.
-  app.get('/api/auth/enrollment-role', async (request, response) => {
-    const token = bearerToken(request);
-    if (!token || !auth.verifyFirstFactor) { response.status(401).json({ error: 'Sign-in is required' }); return; }
-    const identity = await auth.verifyFirstFactor(token);
-    if (!identity) { response.status(401).json({ error: 'Your sign-in has expired or is invalid' }); return; }
-    try {
-      const result = await database.query<{ role: UserRole }>(
-        'SELECT role FROM app_users WHERE firebase_uid = $1 AND active = TRUE', [identity.uid],
-      );
-      const role = result.rows[0]?.role;
-      response.set('Cache-Control', 'no-store').json({ role: role ?? 'unknown' });
-    } catch { response.status(503).json({ error: 'Authorization storage is unavailable' }); }
-  });
+  // No enrollment-role endpoint (#134): the client routes first-factor
+  // sign-ins from the role custom claim in its own ID token (set at
+  // recorder creation / manager provisioning), falling back to asking
+  // the user. The server never reveals an account's role pre-SMS.
   // Firebase sign-in completes client-side, so the client reports a verified
   // login here; the server derives the actor from the token, never the body.
   app.post('/api/auth/login-event', requireSignInEventUser, async (request, response) => {

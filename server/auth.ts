@@ -23,11 +23,6 @@ export type AuthService = {
   disableRecorder?(uid: string): Promise<void>;
   deleteRecorder?(uid: string): Promise<void>;
   verify(token: string): Promise<AuthUser | null>;
-  // First-factor-only identity (#134): proves the caller completed email +
-  // password sign-in without requiring the SMS second factor, so the server
-  // can report the account's role for enrollment routing. It grants nothing
-  // beyond that role lookup; every other endpoint still requires verify().
-  verifyFirstFactor?(token: string): Promise<{ uid: string; email: string } | null>;
 };
 type FakeAccount = { email: string; password: string; phoneNumber?: string; role: UserRole };
 class RecorderAccountError extends Error {
@@ -93,14 +88,9 @@ export function createFakeAuthService(options: { accounts: FakeAccount[]; now?: 
       if (!session || session.expiresAt <= now()) { sessions.delete(token); return null; }
       return session.user;
     },
-    async verifyFirstFactor(token) {
-      const session = sessions.get(token);
-      if (!session || session.expiresAt <= now()) return null;
-      return { uid: session.user.uid, email: session.user.email };
-    },
   };
 }
-export type FirebaseAdminAuth = Pick<ReturnType<typeof getAuth>, 'createUser' | 'deleteUser' | 'updateUser' | 'verifyIdToken' | 'revokeRefreshTokens'>;
+export type FirebaseAdminAuth = Pick<ReturnType<typeof getAuth>, 'createUser' | 'deleteUser' | 'updateUser' | 'verifyIdToken' | 'revokeRefreshTokens' | 'setCustomUserClaims'>;
 export function createFirebaseAuthService(options: { projectId?: string; clientEmail?: string; privateKey?: string; adminAuth?: FirebaseAdminAuth }): AuthService {
   let adminAuth = options.adminAuth;
   if (!adminAuth) {
@@ -114,6 +104,11 @@ export function createFirebaseAuthService(options: { projectId?: string; clientE
     async createRecorder(email, password, _phoneNumber) {
       try {
         const user = await adminAuth!.createUser({ email: email.trim().toLowerCase(), password });
+        // Role custom claim (#134): the client reads it from its own ID
+        // token to route first-factor sign-ins to recorder enrollment,
+        // without any server endpoint revealing roles. Best-effort: a
+        // missing claim falls back to the UI account-type picker.
+        await adminAuth!.setCustomUserClaims?.(user.uid, { role: 'recorder' }).catch(() => undefined);
         return { user: { uid: user.uid, email: user.email!, role: 'recorder' }, enrollmentRequired: true };
       } catch (error) {
         const code = (error as { code?: string }).code;
@@ -142,13 +137,6 @@ export function createFirebaseAuthService(options: { projectId?: string; clientE
         const decoded = await adminAuth!.verifyIdToken(token);
         if (!decoded.email || !isValidDailySmsSession(decoded.auth_time, decoded.firebase?.sign_in_second_factor)) return null;
         return { uid: decoded.uid, email: decoded.email, sessionExpiresAt: dailySmsSessionExpiresAt(decoded.auth_time), smsAuthTime: decoded.auth_time };
-      } catch { return null; }
-    },
-    async verifyFirstFactor(token) {
-      try {
-        const decoded = await adminAuth!.verifyIdToken(token);
-        if (!decoded.email) return null;
-        return { uid: decoded.uid, email: decoded.email };
       } catch { return null; }
     },
   };

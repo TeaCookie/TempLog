@@ -1,5 +1,10 @@
 type FirebaseIdentity = { uid: string; email?: string; disabled?: boolean };
-type FirebaseIdentityLookup = { getUser(uid: string): Promise<FirebaseIdentity> };
+type FirebaseIdentityLookup = {
+  getUser(uid: string): Promise<FirebaseIdentity>;
+  // Optional (#134): stamps the role custom claim the client reads from
+  // its own ID token for enrollment routing. Absent on test doubles.
+  setCustomUserClaims?(uid: string, claims: { role: string }): Promise<unknown>;
+};
 type RoleDatabase = {
   query(sql: string, values?: unknown[]): Promise<{ rows: Array<{ email: string; firebase_uid?: string }>; rowCount: number | null }>;
 };
@@ -61,6 +66,9 @@ export async function provisionManager(
     ON CONFLICT (firebase_uid) DO UPDATE SET email=EXCLUDED.email, role='manager', active=TRUE,
       is_owner = app_users.is_owner OR EXCLUDED.is_owner, updated_at=NOW()`,
     [identity.uid, identity.email, isOwner]);
+  // Role custom claim for enrollment routing (#134), best-effort like the
+  // recorder path: a missing claim falls back to the UI account picker.
+  await auth.setCustomUserClaims?.(identity.uid, { role: 'manager' }).catch(() => undefined);
   await recordEvent({
     actorUid: null, actorEmail: null, targetUid: identity.uid,
     action: 'manager.onboarded', outcome: 'success',

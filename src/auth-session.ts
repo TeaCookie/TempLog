@@ -22,8 +22,11 @@ export type MeFailureDecision = 'retry' | 'sign-out' | 'transient';
  * login-event stamp may not be recorded yet, so the first /me can 401 even
  * though the session is valid. Only an exhausted retry sequence (including
  * a forced token refresh + login-event re-post by the caller) is definitive
- * enough to sign the user out. Other statuses (403/503/5xx) and network
- * failures are transient: keep the Firebase session and any known user.
+ * enough to sign the user out on a 401. A 403 means the account has no
+ * active TempLog role (disabled or never provisioned): that is definitive
+ * too — treat the account as unauthenticated and sign out, keeping nothing.
+ * Other statuses (503/5xx) and network failures are transient: keep the
+ * Firebase session and any known user.
  * `status === null` means the fetch itself failed.
  */
 export function decideMeFailure(
@@ -31,6 +34,7 @@ export function decideMeFailure(
   attempt: number,
   maxAttempts = 2,
 ): MeFailureDecision {
+  if (status === 403) return 'sign-out';
   if (status === 401) return attempt < maxAttempts ? 'retry' : 'sign-out';
   return 'transient';
 }

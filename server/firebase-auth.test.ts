@@ -85,23 +85,20 @@ test('Firebase verification rejects first-factor-only tokens and accepts an enro
   assert.equal(user?.smsAuthTime, now);
 });
 
-test('Firebase first-factor verification identifies the account for enrollment routing (#134)', async () => {
-  const now = Math.floor(Date.now() / 1000);
+test('Firebase recorder creation stamps the role custom claim for enrollment routing (#134)', async () => {
+  const claims: Array<{ uid: string; claims: Record<string, unknown> }> = [];
   const adminAuth = {
-    async createUser() { throw new Error('Not used'); },
+    async createUser(record: { email: string }) { return { uid: 'new-recorder-uid', email: record.email }; },
     async deleteUser() {},
     async updateUser() {},
-    async verifyIdToken(token: string) {
-      if (token === 'bad-token') throw new Error('bad token');
-      return { uid: 'recorder-uid', email: 'recorder@example.test', auth_time: now, firebase: {} };
-    },
+    async revokeRefreshTokens() {},
+    async setCustomUserClaims(uid: string, customClaims: Record<string, unknown>) { claims.push({ uid, claims: customClaims }); },
+    async verifyIdToken() { throw new Error('Not used'); },
   } as unknown as FirebaseAdminAuth;
   const auth = createFirebaseAuthService({ adminAuth });
-  // No SMS second factor in the token: verify() rejects, first-factor passes.
-  assert.equal(await auth.verify('first-factor-token'), null);
-  assert.deepEqual(await auth.verifyFirstFactor!('first-factor-token'), {
-    uid: 'recorder-uid',
-    email: 'recorder@example.test',
-  });
-  assert.equal(await auth.verifyFirstFactor!('bad-token'), null);
+  const created = await auth.createRecorder!('new-recorder@example.test', 'new-password', '+14155550123');
+  assert.equal(created.user.uid, 'new-recorder-uid');
+  assert.equal(created.user.role, 'recorder');
+  assert.equal(created.enrollmentRequired, true);
+  assert.deepEqual(claims, [{ uid: 'new-recorder-uid', claims: { role: 'recorder' } }]);
 });

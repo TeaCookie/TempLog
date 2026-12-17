@@ -10,15 +10,17 @@ test('enrollment routing is role-aware: recorders never land in the manager form
   assert.equal(enrollmentRouteForRole(null), 'choice');
 });
 
-test('a post-MFA 401 retries before it may sign out; other failures stay transient (#135)', () => {
+test('a post-MFA 401 retries before it may sign out; 403 signs out at once; other failures stay transient (#135)', () => {
   // The stamp-race window: first 401 after SMS verification must retry.
   assert.equal(decideMeFailure(401, 0), 'retry');
   assert.equal(decideMeFailure(401, 1), 'retry');
-  // Only the exhausted sequence is definitive.
+  // Only the exhausted sequence is definitive on a 401.
   assert.equal(decideMeFailure(401, 2), 'sign-out');
   assert.equal(decideMeFailure(401, 5), 'sign-out');
+  // No active role (disabled/unprovisioned): unauthenticated, sign out now.
+  assert.equal(decideMeFailure(403, 0), 'sign-out');
+  assert.equal(decideMeFailure(403, 5), 'sign-out');
   // Storage/network trouble must never bounce a just-verified session.
-  assert.equal(decideMeFailure(403, 0), 'transient');
   assert.equal(decideMeFailure(503, 0), 'transient');
   assert.equal(decideMeFailure(500, 9), 'transient');
   assert.equal(decideMeFailure(null, 0), 'transient');

@@ -2,6 +2,7 @@ import React from 'react';
 import {
   advanceFocus,
   appendDigit,
+  applyCellClear,
   applyManualReading,
   applyProductEmpty,
   entrySeed,
@@ -88,6 +89,35 @@ export function useReadingEntry(session: ReadingEntrySession) {
     } finally { setSaving(false); }
   }
 
+  /**
+   * Clear the focused cell (#132): a saved value becomes an empty cell —
+   * visibly cleared here and uploaded as empty at Finish, with the old
+   * value kept only in the cell history. With no saved value it just
+   * empties the unsaved draft. Focus stays on the cell either way.
+   */
+  async function clearCell() {
+    if (saving || !session.editableNow()) return;
+    const recorded = cells[focused.row][focused.field];
+    if (!recorded) {
+      setValue('');
+      setStatus('Entry cleared.');
+      return;
+    }
+    if (recorded.state === 'empty') {
+      setValue('');
+      setStatus('Cell is already empty.');
+      return;
+    }
+    setSaving(true); setStatus('');
+    try {
+      const applied = applyCellClear({ cells, focused, recordedAt: new Date().toISOString(), rowCount: ROW_COUNT });
+      if (await session.commitCells(applied.cells)) {
+        setValue('');
+        setStatus(applied.status);
+      }
+    } finally { setSaving(false); }
+  }
+
   async function saveReading() {
     const reading = parseManualReading(value, negative);
     if (reading === null) { setStatus('Enter a valid temperature.'); return; }
@@ -118,7 +148,7 @@ export function useReadingEntry(session: ReadingEntrySession) {
     focusedRef, negativeRef, skipProductRef,
     setFocused, setFocusedAndRef,
     focusCell, moveFocus, enterDigit, handleKeyDown,
-    saveReading, markProductEmpty,
+    saveReading, markProductEmpty, clearCell,
     backspace: () => setValue((current) => current.slice(0, -1)),
     toggleNegative: () => setNegative((current) => !current),
     toggleSkipProduct: () => setSkipProduct((current) => !current),

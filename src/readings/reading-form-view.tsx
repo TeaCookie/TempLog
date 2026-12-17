@@ -229,6 +229,7 @@ function voiceLoadStatus(phase: VoiceLoadPhase, progress: VoiceLoadProgress | nu
 
 export function RecorderControls(props: {
   focused: FocusedCell;
+  focusedCellHasValue: boolean;
   value: string;
   negative: boolean;
   skipProduct: boolean;
@@ -245,16 +246,22 @@ export function RecorderControls(props: {
   onToggleSkipProduct: () => void;
   onDigit: (key: string) => void;
   onBackspace: () => void;
+  onClear: () => void;
   onMove: (rowDelta: number, fieldDelta: number) => void;
   onMarkProductEmpty: () => void;
   onSave: () => void;
 }) {
   const {
-    focused, value, negative, skipProduct, saving, entryClosed,
+    focused, focusedCellHasValue, value, negative, skipProduct, saving, entryClosed,
     requireKeyVerification, keyTrustStatus, voice, voiceFlash, voiceRejectCount, status,
   } = props;
   const controlsDisabled = saving || entryClosed;
   const saveDisabled = controlsDisabled || (requireKeyVerification && keyTrustStatus !== 'trusted');
+  // Clear (#132): with a saved value it commits an empty cell, so it is
+  // gated like Save; with only a draft it just empties the draft.
+  const clearDisabled = controlsDisabled
+    || (value === '' && !focusedCellHasValue)
+    || (focusedCellHasValue && saveDisabled);
   // Numpad decision (#132): keep the pad, slimmer and collapsible. It
   // stays the correction path when voice is unavailable or rejects a
   // reading; remove it only together with a replacement entry path.
@@ -328,6 +335,7 @@ export function RecorderControls(props: {
           </div>
         </div>
         <div className="recorder-actions">
+          <button type="button" disabled={clearDisabled} onClick={props.onClear}>Clear</button>
           {focused.field === 'product' && (
             <button type="button" disabled={saveDisabled}
               onClick={props.onMarkProductEmpty}>Mark empty & next</button>
