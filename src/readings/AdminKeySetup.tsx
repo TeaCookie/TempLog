@@ -50,7 +50,7 @@ function FingerprintQr({ value }: { value: string }) {
   return src ? <img className="fingerprint-qr" src={src} alt="QR code encoding this fingerprint" width={180} height={180} /> : null;
 }
 
-function AdminPublicKeyFingerprint({ publicKeyPem }: { publicKeyPem: string }) {
+function AdminPublicKeyFingerprint({ publicKeyPem, showQr = false }: { publicKeyPem: string; showQr?: boolean }) {
   const [fingerprint, setFingerprint] = React.useState('');
   React.useEffect(() => {
     let active = true;
@@ -64,7 +64,7 @@ function AdminPublicKeyFingerprint({ publicKeyPem }: { publicKeyPem: string }) {
     <div className="key-fingerprint">
       <p>Share this SHA-256 fingerprint with each recorder through a separate trusted channel &mdash; in person or on a printed sheet, never only through TempLog itself. Each recorder types the full manager fingerprint set on their device before first recording; that proves the server is offering your real public key, not an attacker&rsquo;s. If a recorder&rsquo;s device reports that the set has changed, give them the new values the same way before they continue.</p>
       <code aria-label="Admin public key fingerprint">{fingerprint || 'Calculating fingerprint…'}</code>
-      {/^[A-F0-9]{64}$/.test(compact) && <FingerprintQr value={compact} />}
+      {showQr && /^[A-F0-9]{64}$/.test(compact) && <FingerprintQr value={compact} />}
     </div>
   );
 }
@@ -713,7 +713,7 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
             {signingRecord ? (
               <>
                 <p>Share this signing fingerprint with each recorder once, out-of-band (in person, printed sheet, or the QR code). Recorders pin it and then verify every manager change against your signed directory automatically &mdash; no more gathering every manager&rsquo;s fingerprint.</p>
-                <AdminPublicKeyFingerprint publicKeyPem={signingRecord.publicKeyPem} />
+                <AdminPublicKeyFingerprint publicKeyPem={signingRecord.publicKeyPem} showQr />
                 <button type="button" disabled={busy || !signingPrivateKeyPem} onClick={() => void publishManagerDirectory()}>
                   Publish signed manager directory
                 </button>

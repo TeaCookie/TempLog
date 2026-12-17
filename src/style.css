@@ -732,6 +732,12 @@ button[type="submit"]:hover:not(:disabled) {
   border-radius: 0.45rem;
 }
 
+.fingerprint-qr {
+  display: block;
+  justify-self: center;
+  margin-inline: auto;
+}
+
 .biometric-unlock p,
 .background-checks p,
 .key-fingerprint p {
