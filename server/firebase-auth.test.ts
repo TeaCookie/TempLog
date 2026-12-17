@@ -84,3 +84,21 @@ test('Firebase verification rejects first-factor-only tokens and accepts an enro
   assert.equal(user?.role, undefined);
   assert.equal(user?.smsAuthTime, now);
 });
+
+test('Firebase recorder creation stamps the role custom claim for enrollment routing (#134)', async () => {
+  const claims: Array<{ uid: string; claims: Record<string, unknown> }> = [];
+  const adminAuth = {
+    async createUser(record: { email: string }) { return { uid: 'new-recorder-uid', email: record.email }; },
+    async deleteUser() {},
+    async updateUser() {},
+    async revokeRefreshTokens() {},
+    async setCustomUserClaims(uid: string, customClaims: Record<string, unknown>) { claims.push({ uid, claims: customClaims }); },
+    async verifyIdToken() { throw new Error('Not used'); },
+  } as unknown as FirebaseAdminAuth;
+  const auth = createFirebaseAuthService({ adminAuth });
+  const created = await auth.createRecorder!('new-recorder@example.test', 'new-password', '+14155550123');
+  assert.equal(created.user.uid, 'new-recorder-uid');
+  assert.equal(created.user.role, 'recorder');
+  assert.equal(created.enrollmentRequired, true);
+  assert.deepEqual(claims, [{ uid: 'new-recorder-uid', claims: { role: 'recorder' } }]);
+});

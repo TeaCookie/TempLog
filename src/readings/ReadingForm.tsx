@@ -71,6 +71,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
         <KeyVerificationPanel
           keyTrustStatus={keyTrust.keyTrustStatus}
           keyTrustMessage={keyTrust.keyTrustMessage}
+          entryMode={keyTrust.entryMode}
           fingerprintEntry={keyTrust.fingerprintEntry}
           onFingerprintChange={keyTrust.setFingerprintEntry}
           onVerify={keyTrust.verifyAdminPublicKey}
@@ -107,6 +108,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
           />
           <RecorderControls
             focused={entry.focused}
+            focusedCellRecorded={cells[entry.focused.row][entry.focused.field] !== undefined}
             value={entry.value}
             negative={entry.negative}
             skipProduct={entry.skipProduct}
@@ -123,7 +125,7 @@ export function ReadingForm({ requireKeyVerification = false }: { requireKeyVeri
             onToggleSkipProduct={entry.toggleSkipProduct}
             onDigit={entry.enterDigit}
             onBackspace={entry.backspace}
-            onClear={entry.clearValue}
+            onClear={() => void entry.clearCell()}
             onMove={entry.moveFocus}
             onMarkProductEmpty={() => void entry.markProductEmpty()}
             onSave={() => void entry.saveReading()}

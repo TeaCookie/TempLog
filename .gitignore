@@ -5,3 +5,5 @@ public/vendor/
 .vercel
 .env*
 .neon
+compose.override.yaml
+firebase-debug.log

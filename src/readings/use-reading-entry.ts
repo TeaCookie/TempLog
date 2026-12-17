@@ -2,6 +2,7 @@ import React from 'react';
 import {
   advanceFocus,
   appendDigit,
+  applyCellClear,
   applyManualReading,
   applyProductEmpty,
   entrySeed,
@@ -88,6 +89,30 @@ export function useReadingEntry(session: ReadingEntrySession) {
     } finally { setSaving(false); }
   }
 
+  /**
+   * Clear the focused cell (#132): a recorded cell (value or recorded
+   * empty) is wiped back to untouched — visibly "—" here and uploaded
+   * as not recorded at Finish. With no recorded entry it just empties
+   * the unsaved draft. Focus stays on the cell either way.
+   */
+  async function clearCell() {
+    if (saving || !session.editableNow()) return;
+    const recorded = cells[focused.row][focused.field];
+    if (!recorded) {
+      setValue('');
+      setStatus('Entry cleared.');
+      return;
+    }
+    setSaving(true); setStatus('');
+    try {
+      const applied = applyCellClear({ cells, focused, recordedAt: new Date().toISOString(), rowCount: ROW_COUNT });
+      if (await session.commitCells(applied.cells)) {
+        setValue('');
+        setStatus(applied.status);
+      }
+    } finally { setSaving(false); }
+  }
+
   async function saveReading() {
     const reading = parseManualReading(value, negative);
     if (reading === null) { setStatus('Enter a valid temperature.'); return; }
@@ -118,11 +143,8 @@ export function useReadingEntry(session: ReadingEntrySession) {
     focusedRef, negativeRef, skipProductRef,
     setFocused, setFocusedAndRef,
     focusCell, moveFocus, enterDigit, handleKeyDown,
-    saveReading, markProductEmpty,
+    saveReading, markProductEmpty, clearCell,
     backspace: () => setValue((current) => current.slice(0, -1)),
-    // Clear only empties the unsaved numpad draft; a saved cell is never
-    // deleted here (overwrite with Save & next, or Mark empty for product).
-    clearValue: () => { setValue(''); setStatus('Entry cleared.'); },
     toggleNegative: () => setNegative((current) => !current),
     toggleSkipProduct: () => setSkipProduct((current) => !current),
     /** Session callback: clear the numpad draft after a local commit. */

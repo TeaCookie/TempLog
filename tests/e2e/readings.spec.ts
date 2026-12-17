@@ -92,7 +92,8 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await expect(page.getByRole('button', { name: 'Row 1 product: empty' })).toBeVisible();
     await page.getByRole('button', { name: 'Skip product: On' }).click();
     await page.getByRole('button', { name: 'Row 1 temperature: -16.4 degrees' }).click();
-    await page.getByRole('button', { name: 'Clear' }).click();
+    await page.getByRole('button', { name: 'Clear', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Row 1 temperature: not recorded' })).toBeVisible();
     await page.getByRole('button', { name: '1', exact: true }).click();
     await page.getByRole('button', { name: '5', exact: true }).click();
     await page.getByRole('button', { name: '.', exact: true }).click();
@@ -131,7 +132,7 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
 
     await page.route('**/api/readings/sessions/**', route => route.abort());
     await page.getByRole('button', { name: 'Row 1 temperature: -15.4 degrees' }).click();
-    await page.getByRole('button', { name: 'Clear' }).click();
+    for (let i = 0; i < 4; i++) await page.getByRole('button', { name: 'Backspace' }).click();
     await page.getByRole('button', { name: '1', exact: true }).click();
     await page.getByRole('button', { name: '4', exact: true }).click();
     await page.getByRole('button', { name: '.', exact: true }).click();
@@ -302,7 +303,9 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await expect(freshPage.locator('.manager-grid-corner')).toHaveCSS('width', '36px');
     await expect(details.getByRole('button', { name: 'Load history' })).toHaveCount(0);
     await expect(details.getByText('Reading history')).toBeVisible();
-    await expect(details.locator('.manager-grid-history p')).toHaveCount(3);
+    // Temp history: Clear wiped the -16.4 entry with the cell (#132 em-dash
+    // semantics), so only -15.4 (after Clear) and -14.4 (draft overwrite) remain.
+    await expect(details.locator('.manager-grid-history p')).toHaveCount(2);
 
     await freshPage.getByLabel('Measurement').selectOption('product');
     const productCell = freshPage.getByRole('button', { name: /Row 1, .*product, Empty/i });

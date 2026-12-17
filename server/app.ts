@@ -196,6 +196,10 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
     response.set('Cache-Control', 'no-store').json(result);
   });
   app.get('/api/auth/me', requireAuthenticatedUser, (request, response) => response.set('Cache-Control', 'no-store').json({ user: request.authUser }));
+  // No enrollment-role endpoint (#134): the client routes first-factor
+  // sign-ins from the role custom claim in its own ID token (set at
+  // recorder creation / manager provisioning), falling back to asking
+  // the user. The server never reveals an account's role pre-SMS.
   // Firebase sign-in completes client-side, so the client reports a verified
   // login here; the server derives the actor from the token, never the body.
   app.post('/api/auth/login-event', requireSignInEventUser, async (request, response) => {
@@ -273,6 +277,40 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
       if (reason === 'already-exists') { response.status(409).json({ error: 'An account already uses that email or phone number' }); return; }
       if (reason === 'invalid') { response.status(400).json({ error: 'Firebase rejected the account details' }); return; }
       response.status(500).json({ error: 'Could not create recorder account' });
+    }
+  });
+  // Owner-creates-manager: only the designated owner may appoint new
+  // managers from the UI (owner *bootstrapping* itself stays CLI-only).
+  // The new manager finishes email + SMS enrollment at their own sign-in;
+  // the role claim stamped at creation routes them to manager enrollment.
+  app.post('/api/managers', requireManagerUser, async (request, response) => {
+    if (!request.authUser?.isOwner) { response.status(403).json({ error: 'Only the designated owner can create manager accounts' }); return; }
+    if (!auth.createManager) { response.status(501).json({ error: 'Manager account creation is not available' }); return; }
+    const body = request.body as { email?: unknown; password?: unknown; phoneNumber?: unknown } | undefined;
+    // Phone is optional (#137): the manager supplies and proves their own
+    // number at SMS enrollment; validate its format only when sent.
+    if (typeof body?.email !== 'string' || !/^\S+@\S+\.\S+$/.test(body.email.trim()) ||
+      typeof body.password !== 'string' || body.password.length < 6 ||
+      (body.phoneNumber !== undefined && (typeof body.phoneNumber !== 'string' || !/^\+[1-9]\d{7,14}$/.test(body.phoneNumber.trim())))) {
+      response.status(400).json({ error: 'Enter a valid email and a password of at least 6 characters' }); return;
+    }
+    try {
+      const result = await auth.createManager(body.email, body.password, typeof body.phoneNumber === 'string' ? body.phoneNumber.trim() : '');
+      try {
+        await database.query(`INSERT INTO app_users (firebase_uid,email,role,active) VALUES ($1,$2,'manager',TRUE)
+          ON CONFLICT (firebase_uid) DO UPDATE SET email=EXCLUDED.email, role='manager', active=TRUE, updated_at=NOW()`,
+          [result.user.uid, result.user.email]);
+      } catch (error) { await (auth.deleteAccount ?? auth.deleteRecorder)?.(result.user.uid).catch(() => undefined); throw error; }
+      await recordEventBestEffort({
+        actorUid: request.authUser.uid, actorEmail: request.authUser.email,
+        targetUid: result.user.uid, action: 'manager.onboarded', outcome: 'success',
+      });
+      response.set('Cache-Control', 'no-store').status(201).json(result);
+    } catch (error) {
+      const reason = (error as { reason?: string }).reason;
+      if (reason === 'already-exists') { response.status(409).json({ error: 'An account already uses that email or phone number' }); return; }
+      if (reason === 'invalid') { response.status(400).json({ error: 'Firebase rejected the account details' }); return; }
+      response.status(500).json({ error: 'Could not create manager account' });
     }
   });
   app.post('/api/recorders/:uid/disable', requireManagerUser, async (request, response) => {

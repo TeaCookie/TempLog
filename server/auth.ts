@@ -20,8 +20,12 @@ export type AuthService = {
   readonly provider: 'fake' | 'firebase';
   signIn?(email: string, password: string): Promise<{ token: string; user: AuthUser }>;
   createRecorder?(email: string, password: string, phoneNumber: string): Promise<{ user: AuthUser; enrollmentRequired?: boolean }>;
+  // Owner-creates-manager (#134 follow-up): like createRecorder but for a
+  // manager account (never the designated owner — that stays CLI-only).
+  createManager?(email: string, password: string, phoneNumber: string): Promise<{ user: AuthUser; enrollmentRequired?: boolean }>;
   disableRecorder?(uid: string): Promise<void>;
   deleteRecorder?(uid: string): Promise<void>;
+  deleteAccount?(uid: string): Promise<void>;
   verify(token: string): Promise<AuthUser | null>;
 };
 type FakeAccount = { email: string; password: string; phoneNumber?: string; role: UserRole };
@@ -64,6 +68,13 @@ export function createFakeAuthService(options: { accounts: FakeAccount[]; now?: 
       accounts.push(account);
       return { user: { uid: normalizedEmail, email: normalizedEmail, role: 'recorder' } };
     },
+    async createManager(email, password, phoneNumber) {
+      const normalizedEmail = email.trim().toLowerCase();
+      if (accounts.some(a => a.email.toLowerCase() === normalizedEmail || (phoneNumber !== '' && a.phoneNumber === phoneNumber))) throw new RecorderAccountError('already-exists');
+      const account = { email: normalizedEmail, password, phoneNumber, role: 'manager' as const };
+      accounts.push(account);
+      return { user: { uid: normalizedEmail, email: normalizedEmail, role: 'manager' } };
+    },
     async disableRecorder(uid) {
       // Disable and reset (issue #31): a fresh unknown password and no phone
       // number, so the old credentials cannot sign in again, and every live
@@ -83,6 +94,10 @@ export function createFakeAuthService(options: { accounts: FakeAccount[]; now?: 
       const index = accounts.findIndex(a => a.email.toLowerCase() === uid.toLowerCase());
       if (index >= 0) accounts.splice(index, 1);
     },
+    async deleteAccount(uid) {
+      const index = accounts.findIndex(a => a.email.toLowerCase() === uid.toLowerCase());
+      if (index >= 0) accounts.splice(index, 1);
+    },
     async verify(token) {
       const session = sessions.get(token);
       if (!session || session.expiresAt <= now()) { sessions.delete(token); return null; }
@@ -90,20 +105,32 @@ export function createFakeAuthService(options: { accounts: FakeAccount[]; now?: 
     },
   };
 }
-export type FirebaseAdminAuth = Pick<ReturnType<typeof getAuth>, 'createUser' | 'deleteUser' | 'updateUser' | 'verifyIdToken' | 'revokeRefreshTokens'>;
+export type FirebaseAdminAuth = Pick<ReturnType<typeof getAuth>, 'createUser' | 'deleteUser' | 'updateUser' | 'verifyIdToken' | 'revokeRefreshTokens' | 'setCustomUserClaims'>;
 export function createFirebaseAuthService(options: { projectId?: string; clientEmail?: string; privateKey?: string; adminAuth?: FirebaseAdminAuth }): AuthService {
   let adminAuth = options.adminAuth;
   if (!adminAuth) {
     const { projectId, clientEmail, privateKey } = options;
-    if (!projectId || !clientEmail || !privateKey) throw new Error('Firebase Auth requires FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY');
-    const app = getApps()[0] ?? initializeApp({ credential: cert({ projectId, clientEmail, privateKey: privateKey.replace(/\\n/g, '\n') }), projectId });
-    adminAuth = getAuth(app);
+    if (process.env.FIREBASE_AUTH_EMULATOR_HOST) {
+      // Local emulator (#136 UI harness): no service-account credentials;
+      // the Admin SDK talks to the emulator named by the env host.
+      const app = getApps()[0] ?? initializeApp({ projectId: projectId ?? 'demo-templog' });
+      adminAuth = getAuth(app);
+    } else {
+      if (!projectId || !clientEmail || !privateKey) throw new Error('Firebase Auth requires FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY');
+      const app = getApps()[0] ?? initializeApp({ credential: cert({ projectId, clientEmail, privateKey: privateKey.replace(/\\n/g, '\n') }), projectId });
+      adminAuth = getAuth(app);
+    }
   }
   return {
     provider: 'firebase',
     async createRecorder(email, password, _phoneNumber) {
       try {
         const user = await adminAuth!.createUser({ email: email.trim().toLowerCase(), password });
+        // Role custom claim (#134): the client reads it from its own ID
+        // token to route first-factor sign-ins to recorder enrollment,
+        // without any server endpoint revealing roles. Best-effort: a
+        // missing claim falls back to the UI account-type picker.
+        await adminAuth!.setCustomUserClaims?.(user.uid, { role: 'recorder' }).catch(() => undefined);
         return { user: { uid: user.uid, email: user.email!, role: 'recorder' }, enrollmentRequired: true };
       } catch (error) {
         const code = (error as { code?: string }).code;
@@ -126,7 +153,21 @@ export function createFirebaseAuthService(options: { projectId?: string; clientE
       });
       await adminAuth!.revokeRefreshTokens?.(uid);
     },
+    async createManager(email, password, _phoneNumber) {
+      try {
+        const user = await adminAuth!.createUser({ email: email.trim().toLowerCase(), password });
+        // Role claim for enrollment routing, as in createRecorder.
+        await adminAuth!.setCustomUserClaims?.(user.uid, { role: 'manager' }).catch(() => undefined);
+        return { user: { uid: user.uid, email: user.email!, role: 'manager' }, enrollmentRequired: true };
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        if (code === 'auth/email-already-exists' || code === 'auth/phone-number-already-exists') throw new RecorderAccountError('already-exists');
+        if (code === 'auth/invalid-phone-number' || code === 'auth/invalid-password' || code === 'auth/invalid-email') throw new RecorderAccountError('invalid');
+        throw error;
+      }
+    },
     async deleteRecorder(uid) { await adminAuth!.deleteUser(uid); },
+    async deleteAccount(uid) { await adminAuth!.deleteUser(uid); },
     async verify(token) {
       try {
         const decoded = await adminAuth!.verifyIdToken(token);
@@ -140,10 +181,23 @@ export function createAuthService(env: NodeJS.ProcessEnv = process.env): AuthSer
   const provider = env.AUTH_PROVIDER ?? (env.NODE_ENV === 'production' ? 'firebase' : 'fake');
   if (provider === 'fake') {
     if (env.NODE_ENV === 'production') throw new Error('The fake auth provider cannot be used in production');
-    return createFakeAuthService({ accounts: [
+    const accounts: FakeAccount[] = [
       { email: env.FAKE_MANAGER_EMAIL ?? 'manager@example.test', password: env.FAKE_MANAGER_PASSWORD ?? 'manager-test-password', role: 'manager' },
       { email: env.FAKE_RECORDER_EMAIL ?? 'recorder@example.test', password: env.FAKE_RECORDER_PASSWORD ?? 'recorder-test-password', role: 'recorder' },
-    ] });
+    ];
+    // #136 mock harness: an optional second manager so the Docker/fake stack
+    // can exercise multi-manager flows (owner + second manager onboarding)
+    // without Firebase. Fake sign-in upserts the app_users role row, so no
+    // provisioning CLI step is needed for this local-only account. The fake
+    // provider is refused in production (above), so this cannot reach prod.
+    if (env.FAKE_SECOND_MANAGER_EMAIL || env.FAKE_SECOND_MANAGER_PASSWORD) {
+      accounts.push({
+        email: env.FAKE_SECOND_MANAGER_EMAIL ?? 'manager2@example.test',
+        password: env.FAKE_SECOND_MANAGER_PASSWORD ?? 'manager2-test-password',
+        role: 'manager',
+      });
+    }
+    return createFakeAuthService({ accounts });
   }
   if (provider !== 'firebase') throw new Error(`Unsupported auth provider: ${provider}`);
   return createFirebaseAuthService({ projectId: env.FIREBASE_PROJECT_ID, clientEmail: env.FIREBASE_CLIENT_EMAIL, privateKey: env.FIREBASE_PRIVATE_KEY });

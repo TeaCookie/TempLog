@@ -1,6 +1,33 @@
-// SMS second-factor enrollment flow, shared by recorders and managers (#71).
+// SMS second-factor enrollment flow, shared by recorders and managers (#71, #134).
 // The recorder-named exports are kept for compatibility; new code should use
 // the generic `SmsMfa*` names / `createSmsMfaEnrollment`.
+//
+// #134 fix shape: email verification and SMS enrollment are separate steps
+// with separate actions. `begin` sends the verification email once when the
+// address is unverified; `sendSms` never blindly re-sends it (that masked
+// every other Firebase error behind "verify again" and caused the reported
+// loop). Resending verification is an explicit `resendEmailVerification`
+// action, and continuing after verifying is `sendSms`. Already-enrolled
+// accounts resume idempotently instead of restarting enrollment. Firebase
+// error codes are preserved on thrown errors (`SmsEnrollmentError.code`) so
+// the UI can surface the real cause. The live session still lives in memory
+// on a secondary Firebase app, so a refresh ends it; the saved enrollment
+// *intent* (email + phone only, never the password) lets the UI offer a
+// clean one-click resume after a refresh instead of a dead loop.
+
+import { toE164PhoneNumber, usPhoneValidationError } from './phone-number.js';
+
+/**
+ * Normalize a phone entry to E.164 before it reaches Firebase (#133).
+ * Forms validate first to show the error inline; this backstop keeps
+ * every caller honest and fails with the same message, never a late
+ * Firebase format error.
+ */
+function e164PhoneNumber(phoneNumber: string): string {
+  const normalized = toE164PhoneNumber(phoneNumber);
+  if (!normalized) throw new Error(usPhoneValidationError(phoneNumber) ?? 'Enter a valid US phone number.');
+  return normalized;
+}
 
 export type RecorderMfaSession = {
   isEmailVerified(): Promise<boolean>;
@@ -8,54 +35,194 @@ export type RecorderMfaSession = {
   sendSmsCode(phoneNumber: string): Promise<string>;
   enrollSmsCode(verificationId: string, code: string): Promise<void>;
   close(): Promise<void>;
+  /** Phone numbers already enrolled as second factors, when the provider can report them. */
+  enrolledPhoneNumbers?(): Promise<string[]>;
 };
 
 export type RecorderMfaAdapter = {
   signInWithEmailAndPassword(email: string, password: string): Promise<RecorderMfaSession>;
 };
 
-export type RecorderMfaStep = 'email-verification-required' | 'sms-sent';
+export type RecorderMfaStep = 'email-verification-required' | 'sms-sent' | 'already-enrolled';
 
 export type SmsMfaSession = RecorderMfaSession;
 export type SmsMfaAdapter = RecorderMfaAdapter;
 export type SmsMfaStep = RecorderMfaStep;
 
+/** Typed enrollment failure carrying the provider (Firebase) error code when one exists. */
+export class SmsEnrollmentError extends Error {
+  readonly code: string | undefined;
+  constructor(message: string, options: { code?: string; cause?: unknown } = {}) {
+    super(message);
+    this.name = 'SmsEnrollmentError';
+    this.code = options.code;
+    if (options.cause !== undefined) (this as { cause?: unknown }).cause = options.cause;
+  }
+}
+
+/** The email address is not verified yet. Distinct from a provider failure: no SMS was attempted. */
+export class EmailVerificationRequiredError extends SmsEnrollmentError {
+  constructor(email?: string) {
+    super(
+      email
+        ? `Verify the email address ${email} first (use the verification link we sent), then continue to SMS setup.`
+        : 'Verify the email address first (use the verification link we sent), then continue to SMS setup.',
+    );
+    this.name = 'EmailVerificationRequiredError';
+  }
+}
+
+export function firebaseErrorCode(error: unknown): string | undefined {
+  if (error && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string') {
+    return (error as { code: string }).code;
+  }
+  return undefined;
+}
+
+/** Wrap a provider error without masking it: same message, code preserved. */
+export function toSmsEnrollmentError(error: unknown): SmsEnrollmentError {
+  if (error instanceof SmsEnrollmentError) return error;
+  const code = firebaseErrorCode(error);
+  const message = error instanceof Error ? error.message : 'SMS enrollment failed.';
+  return new SmsEnrollmentError(code ? `${message} (${code})` : message, { code, cause: error });
+}
+
+function isAlreadyEnrolledError(error: unknown): boolean {
+  const code = firebaseErrorCode(error) ?? '';
+  const message = error instanceof Error ? error.message : '';
+  return /already.*enroll/i.test(code) || /already.*enroll/i.test(message);
+}
+
 export function createSmsMfaEnrollment(adapter: SmsMfaAdapter) {
   let session: SmsMfaSession | undefined;
   let verificationId: string | undefined;
+  let pendingPhoneNumber: string | undefined;
+  let pendingEmail: string | undefined;
 
   async function cancel(): Promise<void> {
     const activeSession = session;
     session = undefined;
     verificationId = undefined;
-    await activeSession?.close();
+    pendingPhoneNumber = undefined;
+    pendingEmail = undefined;
+    await activeSession?.close().catch(() => undefined);
+  }
+
+  async function alreadyEnrolled(phoneNumber: string): Promise<boolean> {
+    if (!session?.enrolledPhoneNumbers) return false;
+    try {
+      const numbers = await session.enrolledPhoneNumbers();
+      return numbers.includes(phoneNumber);
+    } catch {
+      // A failed lookup must not block enrollment; the enroll attempt itself
+      // stays idempotent via isAlreadyEnrolledError below.
+      return false;
+    }
+  }
+
+  async function requireSession(): Promise<SmsMfaSession> {
+    if (!session) {
+      throw new SmsEnrollmentError(
+        'Your enrollment session has ended (for example after a page refresh). Start enrollment again with your email and password; any progress already saved with Firebase, such as a verified email or an enrolled phone, will resume where it left off.',
+      );
+    }
+    return session;
   }
 
   async function sendSms(phoneNumber: string): Promise<SmsMfaStep> {
-    if (!session) throw new Error('Start SMS enrollment before requesting an SMS code.');
-    if (!await session.isEmailVerified()) {
-      await session.sendEmailVerification();
-      throw new Error('Verify the email address. A new verification email has been sent.');
+    const active = await requireSession();
+    const normalized = e164PhoneNumber(phoneNumber);
+    pendingPhoneNumber = normalized;
+    if (await alreadyEnrolled(normalized)) return 'already-enrolled';
+    let verified: boolean;
+    try {
+      verified = await active.isEmailVerified();
+    } catch (error) {
+      throw toSmsEnrollmentError(error);
     }
-    verificationId = await session.sendSmsCode(phoneNumber);
+    if (!verified) {
+      // Separate step, no blind re-send: the caller offers an explicit
+      // "resend verification email" action instead of masking real errors.
+      throw new EmailVerificationRequiredError(pendingEmail);
+    }
+    try {
+      verificationId = await active.sendSmsCode(normalized);
+    } catch (error) {
+      throw toSmsEnrollmentError(error);
+    }
     return 'sms-sent';
   }
 
   return {
     async begin(email: string, password: string, phoneNumber: string): Promise<SmsMfaStep> {
+      const normalized = e164PhoneNumber(phoneNumber);
       await cancel();
-      session = await adapter.signInWithEmailAndPassword(email, password);
-      if (!await session.isEmailVerified()) {
-        await session.sendEmailVerification();
-        return 'email-verification-required';
+      let signedIn: SmsMfaSession;
+      try {
+        signedIn = await adapter.signInWithEmailAndPassword(email, password);
+      } catch (error) {
+        throw toSmsEnrollmentError(error);
       }
-      verificationId = await session.sendSmsCode(phoneNumber);
-      return 'sms-sent';
+      session = signedIn;
+      pendingEmail = email;
+      pendingPhoneNumber = normalized;
+      try {
+        if (await alreadyEnrolled(normalized)) {
+          await cancel();
+          return 'already-enrolled';
+        }
+        if (!await session.isEmailVerified()) {
+          await session.sendEmailVerification();
+          return 'email-verification-required';
+        }
+        verificationId = await session.sendSmsCode(normalized);
+        return 'sms-sent';
+      } catch (error) {
+        // Keep the session so the caller can retry the failing step (for
+        // example after a failed SMS challenge send) without signing in again.
+        throw toSmsEnrollmentError(error);
+      }
     },
     sendSms,
+    /** Explicit resend of the verification email; returns whether the address is now verified. */
+    async resendEmailVerification(): Promise<boolean> {
+      const active = await requireSession();
+      try {
+        if (await active.isEmailVerified()) return true;
+        await active.sendEmailVerification();
+        return false;
+      } catch (error) {
+        throw toSmsEnrollmentError(error);
+      }
+    },
+    /** Re-check verification state (after the user clicks the email link) without sending anything. */
+    async checkEmailVerified(): Promise<boolean> {
+      const active = await requireSession();
+      try {
+        return await active.isEmailVerified();
+      } catch (error) {
+        throw toSmsEnrollmentError(error);
+      }
+    },
+    hasActiveSession(): boolean {
+      return session !== undefined;
+    },
     async complete(code: string): Promise<void> {
-      if (!session || !verificationId) throw new Error('Request an SMS verification code before submitting it.');
-      await session.enrollSmsCode(verificationId, code);
+      const active = await requireSession();
+      if (pendingPhoneNumber && await alreadyEnrolled(pendingPhoneNumber)) {
+        await cancel();
+        return;
+      }
+      if (!verificationId) throw new SmsEnrollmentError('Request an SMS verification code before submitting it.');
+      try {
+        await active.enrollSmsCode(verificationId, code);
+      } catch (error) {
+        if (isAlreadyEnrolledError(error)) {
+          await cancel();
+          return;
+        }
+        throw toSmsEnrollmentError(error);
+      }
       await cancel();
     },
     cancel,
@@ -63,3 +230,45 @@ export function createSmsMfaEnrollment(adapter: SmsMfaAdapter) {
 }
 
 export const createRecorderMfaEnrollment = createSmsMfaEnrollment;
+
+// Enrollment intent survives a refresh (email + phone + role kind only —
+// never the password, which the user re-enters to resume). Storage failures
+// (private mode, non-browser test envs) degrade to "no saved intent".
+const ENROLLMENT_INTENT_KEY = 'templog.sms-enrollment-intent';
+
+export type SmsEnrollmentIntent = {
+  kind: 'manager' | 'recorder';
+  email: string;
+  phoneNumber: string;
+  savedAt: number;
+};
+
+export function saveSmsEnrollmentIntent(intent: Omit<SmsEnrollmentIntent, 'savedAt'>): void {
+  try {
+    sessionStorage.setItem(ENROLLMENT_INTENT_KEY, JSON.stringify({ ...intent, savedAt: Date.now() }));
+  } catch { /* in-memory only */ }
+}
+
+export function loadSmsEnrollmentIntent(): SmsEnrollmentIntent | null {
+  try {
+    const raw = sessionStorage.getItem(ENROLLMENT_INTENT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SmsEnrollmentIntent>;
+    if (parsed.kind !== 'manager' && parsed.kind !== 'recorder') return null;
+    if (typeof parsed.email !== 'string' || typeof parsed.phoneNumber !== 'string') return null;
+    return {
+      kind: parsed.kind,
+      email: parsed.email,
+      phoneNumber: parsed.phoneNumber,
+      savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearSmsEnrollmentIntent(): void {
+  try {
+    sessionStorage.removeItem(ENROLLMENT_INTENT_KEY);
+  } catch { /* nothing to clear */ }
+}

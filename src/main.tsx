@@ -4,7 +4,8 @@ import './style.css';
 import { PushProof } from './push/PushProof';
 import { AdminKeySetup } from './readings/AdminKeySetup';
 import { ManagerDashboard } from './readings/ManagerDashboard';
-import { beginManagerSmsEnrollment, completeManagerSmsEnrollment, completePasswordReset, observeUser, sendManagerSmsEnrollment, sendPasswordResetEmail, signIn, signOutUser, SmsEnrollmentRequired, SmsSecondFactorRequired, verifyPasswordResetLink, type SignedInUser } from './auth';
+import { completePasswordReset, observeUser, sendPasswordResetEmail, signIn, signOutUser, SmsEnrollmentRequired, SmsSecondFactorRequired, verifyPasswordResetLink, type SignedInUser } from './auth';
+import { SmsEnrollmentForm, type SmsEnrollmentKind } from './SmsEnrollmentForm';
 import { PASSWORD_RESET_LINK_GUIDANCE_MESSAGE, parsePasswordResetLink, PasswordResetLinkError } from './password-reset';
 import { ReadingForm } from './readings/ReadingForm';
 
@@ -19,14 +20,12 @@ function App() {
   const [smsRequired, setSmsRequired] = React.useState(false);
   const [smsCode, setSmsCode] = React.useState('');
   const [smsPhone, setSmsPhone] = React.useState('');
-  const [managerEnrollmentOpen, setManagerEnrollmentOpen] = React.useState(false);
-  const [managerEnrollEmail, setManagerEnrollEmail] = React.useState('');
-  const [managerEnrollPassword, setManagerEnrollPassword] = React.useState('');
-  const [managerEnrollPhone, setManagerEnrollPhone] = React.useState('');
-  const [managerEnrollCode, setManagerEnrollCode] = React.useState('');
-  const [managerEnrollStep, setManagerEnrollStep] = React.useState<'email' | 'sms' | null>(null);
-  const [managerEnrollStatus, setManagerEnrollStatus] = React.useState('');
-  const [managerEnrollBusy, setManagerEnrollBusy] = React.useState(false);
+  const [enrollmentOpen, setEnrollmentOpen] = React.useState(false);
+  const [enrollmentKind, setEnrollmentKind] = React.useState<SmsEnrollmentKind>('manager');
+  const [enrollmentChoiceNeeded, setEnrollmentChoiceNeeded] = React.useState(false);
+  const [enrollmentNotice, setEnrollmentNotice] = React.useState('');
+  const [enrollmentPrefillEmail, setEnrollmentPrefillEmail] = React.useState('');
+  const [enrollmentPrefillPassword, setEnrollmentPrefillPassword] = React.useState('');
   const [forgotPasswordOpen, setForgotPasswordOpen] = React.useState(false);
   const [forgotEmail, setForgotEmail] = React.useState('');
   const [forgotStatus, setForgotStatus] = React.useState('');
@@ -119,9 +118,19 @@ function App() {
         setSmsPhone(error.phoneNumber);
         setSmsCode('');
       } else if (error instanceof SmsEnrollmentRequired) {
-        setManagerEnrollmentOpen(true);
-        setManagerEnrollEmail(email);
-        setManagerEnrollStatus('This manager account has no SMS second factor yet. Enroll SMS verification below, then sign in again. If enrollment fails, you can retry here without recreating the account.');
+        // Role-aware routing (#134): recorders open recorder enrollment,
+        // managers open manager enrollment; only an unknown role asks.
+        const route = error.route;
+        setEnrollmentKind(route === 'recorder' ? 'recorder' : 'manager');
+        setEnrollmentChoiceNeeded(route === 'choice');
+        setEnrollmentOpen(true);
+        setEnrollmentPrefillEmail(error.email ?? email);
+        setEnrollmentPrefillPassword(password);
+        setEnrollmentNotice(route === 'recorder'
+          ? 'This recorder account has no SMS second factor yet. Enroll SMS verification below, then sign in again. If setup was started by a manager and not finished, enrolling here finishes the same account — no new account is created.'
+          : route === 'manager'
+            ? 'This manager account has no SMS second factor yet. Enroll SMS verification below, then sign in again. If enrollment fails, you can retry here without recreating the account.'
+            : 'This account has no SMS second factor yet. Choose whether it is a manager or recorder account below, enroll SMS verification, then sign in again.');
       } else {
         setAuthError(error instanceof Error ? error.message : 'Sign-in failed');
       }
@@ -173,72 +182,6 @@ function App() {
     setUser(null);
   }
 
-  async function submitBeginManagerEnrollment(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setManagerEnrollStatus('');
-    setManagerEnrollBusy(true);
-    setManagerEnrollStep('email');
-    try {
-      const step = await beginManagerSmsEnrollment(managerEnrollEmail, managerEnrollPassword, managerEnrollPhone);
-      setManagerEnrollStep(step === 'email-verification-required' ? 'email' : 'sms');
-      setManagerEnrollStatus(step === 'email-verification-required'
-        ? `Verify the email sent to ${managerEnrollEmail}, then return here and continue SMS setup.`
-        : `SMS verification code sent to ${managerEnrollPhone}. Verify it to finish manager SMS enrollment.`);
-    } catch (error) {
-      setManagerEnrollStatus(error instanceof Error ? error.message : 'Could not start manager SMS enrollment.');
-    } finally {
-      setManagerEnrollBusy(false);
-    }
-  }
-
-  async function submitContinueManagerEnrollment(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setManagerEnrollStatus('');
-    setManagerEnrollBusy(true);
-    try {
-      await sendManagerSmsEnrollment(managerEnrollPhone);
-      setManagerEnrollStep('sms');
-      setManagerEnrollCode('');
-      setManagerEnrollStatus(`SMS verification code sent to ${managerEnrollPhone}. Verify it to finish manager SMS enrollment.`);
-    } catch (error) {
-      setManagerEnrollStatus(error instanceof Error ? error.message : 'Email verification is still required before SMS enrollment can continue.');
-    } finally {
-      setManagerEnrollBusy(false);
-    }
-  }
-
-  async function submitResendManagerSms() {
-    setManagerEnrollStatus('');
-    setManagerEnrollBusy(true);
-    try {
-      await sendManagerSmsEnrollment(managerEnrollPhone);
-      setManagerEnrollStep('sms');
-      setManagerEnrollCode('');
-      setManagerEnrollStatus(`A new SMS verification code was sent to ${managerEnrollPhone}.`);
-    } catch (error) {
-      setManagerEnrollStatus(error instanceof Error ? error.message : 'Could not send another SMS verification code.');
-    } finally {
-      setManagerEnrollBusy(false);
-    }
-  }
-
-  async function submitVerifyManagerEnrollment(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setManagerEnrollStatus('');
-    setManagerEnrollBusy(true);
-    try {
-      await completeManagerSmsEnrollment(managerEnrollCode);
-      setManagerEnrollStatus('Manager SMS verification enrolled. Sign in now; you will enter an SMS code for daily sign-in on each new device or day.');
-      setManagerEnrollPassword('');
-      setManagerEnrollCode('');
-      setManagerEnrollStep(null);
-    } catch (error) {
-      setManagerEnrollStatus(error instanceof Error ? error.message : 'SMS enrollment could not be completed. You can request a new code and retry without recreating the account.');
-    } finally {
-      setManagerEnrollBusy(false);
-    }
-  }
-
   return (
     <>
       <header className="app-header">
@@ -249,7 +192,7 @@ function App() {
           </div>
           {user && (
             <div className="header-account">
-              <p className="signed-in">Signed in as {user.email} ({user.role})</p>
+              <p className="signed-in">Signed in as {user.email} ({user.isOwner ? 'owner' : user.role})</p>
               <button type="button" className="sign-out-button" onClick={() => void submitSignOut()}>Sign out</button>
             </div>
           )}
@@ -333,55 +276,28 @@ function App() {
               <button type="submit" disabled={forgotBusy}>{forgotBusy ? 'Working…' : 'Send password reset email'}</button>
             </form>
           )}
-          <button type="button" className="enroll-toggle" onClick={() => { setManagerEnrollmentOpen(!managerEnrollmentOpen); setManagerEnrollStatus(''); }}>
-            {managerEnrollmentOpen ? 'Hide manager SMS enrollment' : 'New manager? Enroll SMS verification'}
+          <button type="button" className="enroll-toggle" onClick={() => { setEnrollmentOpen(!enrollmentOpen); setEnrollmentNotice(''); setEnrollmentChoiceNeeded(false); setEnrollmentKind('manager'); setEnrollmentPrefillEmail(email); }}>
+            {enrollmentOpen ? 'Hide SMS enrollment' : 'New here? Set up SMS verification'}
           </button>
-          {managerEnrollmentOpen && (
-            <form className="panel stack-form auth-form" aria-label="Manager SMS enrollment" onSubmit={(event) => void (
-              !managerEnrollStep ? submitBeginManagerEnrollment(event)
-              : managerEnrollStep === 'email' ? submitContinueManagerEnrollment(event)
-              : submitVerifyManagerEnrollment(event)
-            )}>
-              <h2>Manager SMS enrollment</h2>
-              <div id="manager-mfa-recaptcha" aria-hidden="true" />
-              {!managerEnrollStep ? (
-                <>
-                  <label>
-                    Manager email
-                    <input autoComplete="email" type="email" value={managerEnrollEmail} onChange={(event) => setManagerEnrollEmail(event.target.value)} required />
-                  </label>
-                  <label>
-                    Manager password
-                    <input autoComplete="current-password" type="password" value={managerEnrollPassword} onChange={(event) => setManagerEnrollPassword(event.target.value)} required />
-                  </label>
-                  <label>
-                    Phone number (E.164)
-                    <input autoComplete="tel" type="tel" placeholder="+14155550123" value={managerEnrollPhone} onChange={(event) => setManagerEnrollPhone(event.target.value)} required />
-                  </label>
-                </>
-              ) : managerEnrollStep === 'email' ? (
-                <p>Verify the email sent to {managerEnrollEmail}, if needed, then continue. If SMS setup previously failed, continuing retries the SMS request without creating another account.</p>
-              ) : (
-                <label>
-                  SMS verification code sent to {managerEnrollPhone}
-                  <input autoComplete="one-time-code" inputMode="numeric" pattern="[0-9]*" value={managerEnrollCode} onChange={(event) => setManagerEnrollCode(event.target.value)} required />
-                </label>
+          {enrollmentOpen && (
+            <>
+              {enrollmentNotice && <p role="status">{enrollmentNotice}</p>}
+              {enrollmentChoiceNeeded && (
+                <div role="group" aria-label="Account type for SMS enrollment">
+                  <button type="button" disabled={enrollmentKind === 'manager'} onClick={() => setEnrollmentKind('manager')}>Manager account</button>
+                  <button type="button" disabled={enrollmentKind === 'recorder'} onClick={() => setEnrollmentKind('recorder')}>Recorder account</button>
+                </div>
               )}
-              {managerEnrollStatus && <p role="status">{managerEnrollStatus}</p>}
-              <button type="submit" disabled={managerEnrollBusy}>
-                {managerEnrollBusy ? 'Working…' : !managerEnrollStep
-                  ? 'Start SMS enrollment and send code'
-                  : managerEnrollStep === 'email' ? 'Continue / retry SMS'
-                  : 'Verify SMS and finish enrollment'}
-              </button>
-              {managerEnrollStep === 'sms' && (
-                <button type="button" disabled={managerEnrollBusy} onClick={() => void submitResendManagerSms()}>
-                  Send a new SMS code
-                </button>
-              )}
-            </form>
-          )}
-        </main>
+              <SmsEnrollmentForm
+                key={`${enrollmentKind}:${enrollmentPrefillEmail}`}
+                kind={enrollmentKind}
+                initialEmail={enrollmentPrefillEmail}
+                initialPassword={enrollmentPrefillPassword}
+                heading={enrollmentKind === 'manager' ? 'Manager SMS enrollment' : 'Recorder SMS enrollment'}
+                onDone={() => setEnrollmentNotice('')}
+              />
+            </>
+          )}        </main>
       )}
     </>
   );

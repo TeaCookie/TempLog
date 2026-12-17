@@ -4,17 +4,26 @@ import {
   ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY,
   MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY,
   extractFingerprints,
+  getPublicKeyFingerprint,
   normalizeFingerprint,
   serializePinnedManagerKeys,
   type PinnedManagerKey,
 } from './admin-key-crypto';
+import { parseManagerDirectory, verifyManagerDirectory } from './owner-directory';
 import { getManagerKeyId, type SessionKeyRecipient } from './session-crypto';
 import {
+  DIRECTORY_INVALID_MESSAGE,
+  ROOT_FINGERPRINT_MISMATCH_MESSAGE,
+  ROOT_SAVE_FAILED_MESSAGE,
   WAITING_FOR_SIGN_IN_MESSAGE,
+  directoryManagersMatchDownloaded,
+  enteredRootMatches,
   evaluateFingerprintVerification,
+  fingerprintVerificationOutcome,
   planManagerKeyLoad,
   trustStateForDownloadedKeys,
   type KeyTrustStatus,
+  type TrustEntryMode,
 } from './key-trust-state';
 
 /**
@@ -31,7 +40,7 @@ import {
  * Pure trust decisions live in key-trust-state.ts.
  */
 
-export type { KeyTrustStatus } from './key-trust-state';
+export type { KeyTrustStatus, TrustEntryMode } from './key-trust-state';
 
 export type DownloadedManagerKey = { managerIdentityId: string; publicKeyPem: string; keyId: string };
 
@@ -39,6 +48,18 @@ let cachedManagers: SessionKeyRecipient[] | undefined;
 
 /** How often the token-waiting loop re-probes getApiToken() after SMS MFA. */
 const TOKEN_WAIT_INTERVAL_MS = 1000;
+
+/** Owner-signed directory pins (#138): root fingerprint + last seen version. */
+const OWNER_SIGNING_FINGERPRINT_STORAGE_KEY = 'templog.owner-signing-fingerprint.v1';
+const OWNER_DIRECTORY_VERSION_STORAGE_KEY = 'templog.owner-directory-version.v1';
+
+type FetchedDirectory = {
+  version: number;
+  directory: string;
+  signature: string;
+  signingPublicKeyPem: string;
+  signingKeyId: string;
+};
 
 function waitForTokenRetry(): Promise<void> {
   return new Promise((resolve) => { setTimeout(resolve, TOKEN_WAIT_INTERVAL_MS); });
@@ -52,6 +73,8 @@ export function useAdminKeyTrust(requireKeyVerification: boolean) {
   );
   const [keyTrustMessage, setKeyTrustMessage] = useState('');
   const [loadAttempt, setLoadAttempt] = useState(0);
+  const [entryMode, setEntryMode] = useState<TrustEntryMode>('full-set');
+  const directoryRef = useRef<FetchedDirectory | null>(null);
 
   // Latest trust state for the stable getUploadRecipients callback below.
   const managersRef = useRef(managers);
@@ -105,6 +128,70 @@ export function useAdminKeyTrust(requireKeyVerification: boolean) {
         cachedManagers = downloaded.map(manager => ({
           managerIdentityId: manager.managerIdentityId, publicKeyPem: manager.publicKeyPem, keyId: manager.keyId,
         }));
+        // Signed-directory mode (#138): when the owner has published a
+        // directory, trust anchors on the pinned owner signing root
+        // instead of the legacy full-set pin. Absent/failing directory
+        // fetch keeps the legacy flow below unchanged.
+        let fetchedDirectory: FetchedDirectory | null = null;
+        try {
+          const directoryResponse = await fetch('/api/readings/manager-directory', {
+            headers: { Authorization: `Bearer ${token}` },
+            cache: 'no-store',
+          });
+          if (directoryResponse.ok) {
+            const directory = await directoryResponse.json() as {
+              version?: unknown; directory?: unknown; signature?: unknown; signingPublicKeyPem?: unknown;
+            };
+            if (typeof directory.directory === 'string' && typeof directory.signature === 'string'
+              && typeof directory.signingPublicKeyPem === 'string' && typeof directory.version === 'number') {
+              fetchedDirectory = {
+                version: directory.version,
+                directory: directory.directory,
+                signature: directory.signature,
+                signingPublicKeyPem: directory.signingPublicKeyPem,
+                signingKeyId: normalizeFingerprint(await getPublicKeyFingerprint(directory.signingPublicKeyPem)),
+              };
+            }
+          }
+        } catch { fetchedDirectory = null; }
+        if (!active) return;
+        directoryRef.current = fetchedDirectory;
+        if (fetchedDirectory) {
+          setEntryMode('owner-root');
+          const parsed = parseManagerDirectory(fetchedDirectory.directory);
+          const pinnedRoot = localStorage.getItem(OWNER_SIGNING_FINGERPRINT_STORAGE_KEY);
+          const pinnedVersion = Number(localStorage.getItem(OWNER_DIRECTORY_VERSION_STORAGE_KEY) ?? 0) || 0;
+          const managersMatch = parsed !== null && directoryManagersMatchDownloaded(parsed.managers, downloaded);
+          if (pinnedRoot === fetchedDirectory.signingKeyId && parsed && parsed.version >= pinnedVersion && managersMatch) {
+            const signatureOk = await verifyManagerDirectory(
+              fetchedDirectory.signingPublicKeyPem, fetchedDirectory.directory, fetchedDirectory.signature,
+            );
+            if (!active) return;
+            if (!signatureOk) {
+              setKeyTrustStatus('changed');
+              setKeyTrustMessage(DIRECTORY_INVALID_MESSAGE);
+              return;
+            }
+            try { localStorage.setItem(OWNER_DIRECTORY_VERSION_STORAGE_KEY, String(parsed.version)); } catch { /* version pin is best-effort */ }
+            setKeyTrustStatus('trusted');
+            setKeyTrustMessage('This device verified the owner-signed manager directory.');
+            return;
+          }
+          if (pinnedRoot && pinnedRoot !== fetchedDirectory.signingKeyId) {
+            setKeyTrustStatus('changed');
+            setKeyTrustMessage('The owner signing key offered by the server has changed since this device pinned it. Get the new owner signing fingerprint from the owner through a separate trusted channel (their dashboard or its QR code), then enter it below. If nobody told you about a change, stop and contact your manager before continuing.');
+            return;
+          }
+          if (pinnedRoot) {
+            setKeyTrustStatus('changed');
+            setKeyTrustMessage(DIRECTORY_INVALID_MESSAGE);
+            return;
+          }
+          setKeyTrustStatus('unverified');
+          setKeyTrustMessage('This device has not verified the owner signing fingerprint yet. Get it from the owner through a separate trusted channel (the fingerprint or QR code on their dashboard), then enter that one fingerprint below.');
+          return;
+        }
+        setEntryMode('full-set');
         const trust = trustStateForDownloadedKeys(
           downloaded,
           localStorage.getItem(MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY),
@@ -114,6 +201,27 @@ export function useAdminKeyTrust(requireKeyVerification: boolean) {
         setKeyTrustMessage(trust.message);
       } catch (error) {
         if (!active) return;
+        // #135: a failed reload must not clobber an already-trusted device.
+        // If the cached set still matches the pin, stay trusted; the next
+        // successful load revalidates against the server list. Directory
+        // mode never falls back to the legacy pin.
+        if (!directoryRef.current && cachedManagers?.length) {
+          const cachedTrust = trustStateForDownloadedKeys(
+            cachedManagers.map(manager => ({ managerIdentityId: manager.managerIdentityId, keyId: manager.keyId ?? '' })),
+            localStorage.getItem(MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY),
+            localStorage.getItem(ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY),
+          );
+          if (cachedTrust.status === 'trusted') {
+            setManagers(cachedManagers.map(manager => ({
+              managerIdentityId: manager.managerIdentityId,
+              publicKeyPem: manager.publicKeyPem,
+              keyId: manager.keyId ?? '',
+            })));
+            setKeyTrustStatus('trusted');
+            setKeyTrustMessage(cachedTrust.message);
+            return;
+          }
+        }
         setKeyTrustStatus('error');
         setKeyTrustMessage(error instanceof Error ? error.message : 'Could not verify the manager public key.');
       }
@@ -128,27 +236,92 @@ export function useAdminKeyTrust(requireKeyVerification: boolean) {
     setLoadAttempt((attempt) => attempt + 1);
   }, []);
 
-  function verifyAdminPublicKey(event: FormEvent<HTMLFormElement>) {
+  async function verifyAdminPublicKey(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const entered = extractFingerprints(fingerprintEntry);
-    const current: PinnedManagerKey[] = managers.map(manager => ({
-      managerIdentityId: manager.managerIdentityId, keyId: manager.keyId,
-    }));
-    const outcome = evaluateFingerprintVerification(entered, current.map(manager => manager.keyId));
-    if (!outcome.accepted) {
-      setKeyTrustMessage(outcome.message);
+    // Owner-root mode (#138): the entered fingerprint must be the owner
+    // signing root; the directory signature + set equality do the rest.
+    const directoryInfo = directoryRef.current;
+    if (entryMode === 'owner-root' && directoryInfo) {
+      if (!enteredRootMatches(entered, directoryInfo.signingKeyId)) {
+        setKeyTrustMessage(ROOT_FINGERPRINT_MISMATCH_MESSAGE);
+        return;
+      }
+      const source = managers.length ? managers : (cachedManagers ?? []);
+      const downloaded: PinnedManagerKey[] = source.map(manager => ({
+        managerIdentityId: manager.managerIdentityId, keyId: manager.keyId ?? '',
+      }));
+      const parsed = parseManagerDirectory(directoryInfo.directory);
+      const signatureOk = parsed !== null && await verifyManagerDirectory(
+        directoryInfo.signingPublicKeyPem, directoryInfo.directory, directoryInfo.signature,
+      );
+      if (!parsed || !signatureOk || !directoryManagersMatchDownloaded(parsed.managers, downloaded)) {
+        setKeyTrustMessage(DIRECTORY_INVALID_MESSAGE);
+        return;
+      }
+      let persisted = false;
+      try {
+        localStorage.setItem(OWNER_SIGNING_FINGERPRINT_STORAGE_KEY, directoryInfo.signingKeyId);
+        localStorage.setItem(OWNER_DIRECTORY_VERSION_STORAGE_KEY, String(parsed.version));
+        localStorage.removeItem(MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY);
+        localStorage.removeItem(ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY);
+        persisted = localStorage.getItem(OWNER_SIGNING_FINGERPRINT_STORAGE_KEY) === directoryInfo.signingKeyId;
+      } catch {
+        persisted = false;
+      }
+      if (!persisted) {
+        setKeyTrustMessage(ROOT_SAVE_FAILED_MESSAGE);
+        return;
+      }
+      if (!managers.length && source.length) {
+        setManagers(source.map(manager => ({
+          managerIdentityId: manager.managerIdentityId,
+          publicKeyPem: manager.publicKeyPem,
+          keyId: manager.keyId ?? '',
+        })));
+      }
+      setFingerprintEntry('');
+      setKeyTrustStatus('trusted');
+      setKeyTrustMessage('Owner signing fingerprint verified and saved on this device. Future manager changes are verified against the owner-signed directory automatically.');
       return;
     }
-    try {
-      localStorage.setItem(MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY, serializePinnedManagerKeys(current));
-      localStorage.removeItem(ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY);
-      setKeyTrustStatus('trusted');
-      setKeyTrustMessage('The full manager fingerprint set verified and saved on this device.');
-      setFingerprintEntry('');
-    } catch {
-      setKeyTrustStatus('error');
-      setKeyTrustMessage('This browser could not save the verified fingerprints. Enable site storage before recording.');
+    // #135: fall back to the cached downloaded set when component state was
+    // lost (reload/remount race) but a verified list is already in memory,
+    // so entry is never evaluated against an empty current set.
+    const source = managers.length ? managers : (cachedManagers ?? []);
+    const current: PinnedManagerKey[] = source.map(manager => ({
+      managerIdentityId: manager.managerIdentityId, keyId: manager.keyId ?? '',
+    }));
+    const evaluated = evaluateFingerprintVerification(entered, current.map(manager => manager.keyId));
+    if (!evaluated.accepted) {
+      setKeyTrustMessage(evaluated.message);
+      return;
     }
+    // Persist first, read back to confirm, and only then transition to
+    // trusted (#135): a saved pin must always come with the trusted state,
+    // and a failed save stays in the entry state with an actionable message.
+    let persisted = false;
+    try {
+      const serialized = serializePinnedManagerKeys(current);
+      localStorage.setItem(MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY, serialized);
+      localStorage.removeItem(ADMIN_PUBLIC_KEY_FINGERPRINT_STORAGE_KEY);
+      persisted = localStorage.getItem(MANAGER_PUBLIC_KEY_PINNED_SET_STORAGE_KEY) === serialized;
+    } catch {
+      persisted = false;
+    }
+    const outcome = fingerprintVerificationOutcome(entered, current.map(manager => manager.keyId), persisted);
+    if (outcome.status === 'trusted') {
+      if (!managers.length) {
+        setManagers(source.map(manager => ({
+          managerIdentityId: manager.managerIdentityId,
+          publicKeyPem: manager.publicKeyPem,
+          keyId: manager.keyId ?? '',
+        })));
+      }
+      setFingerprintEntry('');
+    }
+    setKeyTrustStatus(outcome.status);
+    setKeyTrustMessage(outcome.message);
   }
 
   const getUploadRecipients = useCallback(async (token: string): Promise<SessionKeyRecipient[]> => {
@@ -187,6 +360,7 @@ export function useAdminKeyTrust(requireKeyVerification: boolean) {
     setFingerprintEntry,
     keyTrustStatus,
     keyTrustMessage,
+    entryMode,
     verifyAdminPublicKey,
     retryManagerKeyLoad,
     getUploadRecipients,

@@ -154,3 +154,32 @@ export function applyProductEmpty(args: {
     status: 'Product saved on this phone. All 50 rows are complete.',
   };
 }
+
+/**
+ * Clear-cell rules (#132): wipe the focused cell back to untouched (no
+ * recorded entry — the "—" every untouched cell shows) on either field,
+ * and keep focus on the cell so a replacement reading can be entered
+ * right away. This is deliberately different from the recorded `empty`
+ * state ("Empty" on a product cell = deliberately no product, via
+ * Mark empty & next): a cleared cell uploads as simply not recorded at
+ * Finish. The wiped entry, including its history, is discarded.
+ */
+export function applyCellClear(args: {
+  cells: LocalCells;
+  focused: FocusedCell;
+  recordedAt: string;
+  rowCount?: number;
+}): ManualSaveResult {
+  const { focused } = args;
+  const cells = args.cells.map((row, rowIndex) => {
+    if (rowIndex !== focused.row) return row;
+    const cleared = { ...row };
+    delete cleared[focused.field];
+    return cleared;
+  });
+  return {
+    cells,
+    nextFocus: focused,
+    status: 'Cell cleared. Enter a new reading or move to another cell.',
+  };
+}

@@ -24,6 +24,11 @@ import {
   type ManagerIdentityRecord,
 } from '../manager-identities.js';
 import { OWNER_RECOVERY_SCHEMA_SQL } from '../owner-recovery.js';
+import {
+  canonicalManagerDirectory,
+  parseManagerDirectory,
+  verifyManagerDirectorySignature,
+} from '../owner-directory.js';
 
 /**
  * Canonical identity-record APIs (issue #69; issue #74 stacks unlock timeout
@@ -103,6 +108,14 @@ export function createReadingsRouter(
     schemaReady ??= (async () => {
       for (const sql of MANAGER_IDENTITY_SCHEMA_SQL) await pool.query(sql);
       for (const sql of OWNER_RECOVERY_SCHEMA_SQL) await pool.query(sql);
+      await pool.query(`CREATE TABLE IF NOT EXISTS owner_signing_keys (
+        firebase_uid TEXT PRIMARY KEY, public_key_pem TEXT NOT NULL, key_id TEXT NOT NULL,
+        encrypted_private_key TEXT NOT NULL, salt TEXT NOT NULL, iv TEXT NOT NULL,
+        kdf_iterations INTEGER NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
+      await pool.query(`CREATE TABLE IF NOT EXISTS manager_directories (
+        id UUID PRIMARY KEY, version INTEGER NOT NULL UNIQUE, directory TEXT NOT NULL,
+        signature TEXT NOT NULL, signing_key_id TEXT NOT NULL, created_by TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
       await pool.query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS is_owner BOOLEAN NOT NULL DEFAULT FALSE');
       // One-time migration of the retired singleton vault into the designated
       // owner's identity record. The vault table itself is left in place but is
@@ -150,15 +163,133 @@ export function createReadingsRouter(
     catch { schemaReady = undefined; response.status(503).json({ error: 'Reading storage is unavailable' }); }
   };
 
+  // Identities eligible to be offered to recorders: current status AND an
+  // active manager account (#138 key stacking). Leftover identities from
+  // deleted/fake accounts and revoked managers drop out here even while
+  // their identity row still says 'current'.
+  const offerableManagers = async (): Promise<ManagerIdentityRecord[]> => {
+    const activeManagers = await pool.query("SELECT firebase_uid FROM app_users WHERE role = 'manager' AND active = TRUE");
+    const activeUids = new Set(activeManagers.rows.map(row => String(row.firebase_uid)));
+    return (await listCurrentManagerIdentities(pool)).filter(manager => activeUids.has(manager.firebaseUid));
+  };
+
   router.get('/public-key', requireUser, ensureSchema, async (_request, response) => {
     try {
-      const managers = await listCurrentManagerIdentities(pool);
+      const managers = await offerableManagers();
       if (!managers.length) {
         response.status(503).set('Cache-Control', 'no-store').json({ error: 'No manager has set up an encryption key yet' });
         return;
       }
       response.set('Cache-Control', 'no-store').json({ managers: managers.map(publicManagerJson) });
     } catch { response.status(503).json({ error: 'Could not load the encryption public keys' }); }
+  });
+
+  // Owner signing key + signed manager directory (#138): recorders pin
+  // the owner's signing fingerprint once (out-of-band/QR), then verify
+  // every published directory against it instead of gathering each
+  // manager's fingerprint. The private signing key never leaves the
+  // owner's browser unencrypted; the server stores only its passphrase
+  // envelope (own-record fetch, owner-only) and the public key.
+  router.put('/owner-signing-key', requireUser, ensureSchema, async (request, response) => {
+    if (!request.authUser?.isOwner) { response.status(403).json({ error: 'Only the designated owner can create the owner signing key' }); return; }
+    const body = request.body as { publicKeyPem?: unknown; keyId?: unknown; encryptedPrivateKey?: unknown; salt?: unknown; iv?: unknown; kdfIterations?: unknown } | undefined;
+    if (typeof body?.publicKeyPem !== 'string' || typeof body.keyId !== 'string') {
+      response.status(400).json({ error: 'An RSA public key and its fingerprint are required' }); return;
+    }
+    let keyId: string;
+    try { keyId = computeKeyId(body.publicKeyPem); }
+    catch { response.status(400).json({ error: 'Signing key must be a valid RSA-2048 public key' }); return; }
+    if (body.keyId !== keyId) { response.status(400).json({ error: 'Signing key fingerprint does not match the public key' }); return; }
+    const envelope = { encryptedPrivateKey: body.encryptedPrivateKey, salt: body.salt, iv: body.iv, kdfIterations: body.kdfIterations };
+    if (!isValidKeyEnvelope(envelope)) { response.status(400).json({ error: 'Signing key protection envelope is invalid' }); return; }
+    try {
+      const inserted = await pool.query(
+        `INSERT INTO owner_signing_keys (firebase_uid, public_key_pem, key_id, encrypted_private_key, salt, iv, kdf_iterations)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (firebase_uid) DO NOTHING RETURNING firebase_uid`,
+        [request.authUser.uid, body.publicKeyPem, keyId, envelope.encryptedPrivateKey, envelope.salt, envelope.iv, envelope.kdfIterations],
+      );
+      if (!inserted.rowCount) { response.status(409).json({ error: 'An owner signing key already exists' }); return; }
+      response.status(201).json({ keyId });
+    } catch { response.status(503).json({ error: 'Could not store the owner signing key' }); }
+  });
+
+  router.get('/owner-signing-key', requireUser, ensureSchema, async (_request, response) => {
+    try {
+      const result = await pool.query<{ public_key_pem: string; key_id: string }>(
+        `SELECT s.public_key_pem, s.key_id FROM owner_signing_keys s
+         JOIN app_users a ON a.firebase_uid = s.firebase_uid
+         WHERE a.is_owner = TRUE AND a.active = TRUE LIMIT 1`,
+      );
+      const row = result.rows[0];
+      if (!row) { response.status(404).json({ error: 'No owner signing key has been created yet' }); return; }
+      response.set('Cache-Control', 'no-store').json({ publicKeyPem: row.public_key_pem, keyId: row.key_id });
+    } catch { response.status(503).json({ error: 'Could not load the owner signing key' }); }
+  });
+
+  router.get('/owner-signing-key/own', requireUser, ensureSchema, async (request, response) => {
+    if (!request.authUser?.isOwner) { response.status(403).json({ error: 'Only the designated owner can access the owner signing key' }); return; }
+    try {
+      const result = await pool.query<{ public_key_pem: string; key_id: string; encrypted_private_key: string; salt: string; iv: string; kdf_iterations: number }>(
+        'SELECT public_key_pem, key_id, encrypted_private_key, salt, iv, kdf_iterations FROM owner_signing_keys WHERE firebase_uid = $1',
+        [request.authUser.uid],
+      );
+      const row = result.rows[0];
+      if (!row) { response.status(404).json({ error: 'No owner signing key has been created yet' }); return; }
+      response.set('Cache-Control', 'no-store').json({
+        publicKeyPem: row.public_key_pem, keyId: row.key_id,
+        encryptedPrivateKey: row.encrypted_private_key, salt: row.salt, iv: row.iv, kdfIterations: row.kdf_iterations,
+      });
+    } catch { response.status(503).json({ error: 'Could not load the owner signing key' }); }
+  });
+
+  router.get('/manager-directory', requireUser, ensureSchema, async (_request, response) => {
+    try {
+      const result = await pool.query<{ version: number; directory: string; signature: string; signing_key_id: string; signing_public_key_pem: string }>(
+        `SELECT d.version, d.directory, d.signature, d.signing_key_id, s.public_key_pem AS signing_public_key_pem
+         FROM manager_directories d JOIN owner_signing_keys s ON s.key_id = d.signing_key_id
+         ORDER BY d.version DESC LIMIT 1`,
+      );
+      const row = result.rows[0];
+      if (!row) { response.status(404).json({ error: 'No manager directory has been published yet' }); return; }
+      response.set('Cache-Control', 'no-store').json({
+        version: Number(row.version), directory: row.directory, signature: row.signature,
+        signingKeyId: row.signing_key_id, signingPublicKeyPem: row.signing_public_key_pem,
+      });
+    } catch { response.status(503).json({ error: 'Could not load the manager directory' }); }
+  });
+
+  router.put('/manager-directory', requireUser, ensureSchema, async (request, response) => {
+    if (!request.authUser?.isOwner) { response.status(403).json({ error: 'Only the designated owner can publish the manager directory' }); return; }
+    const body = request.body as { version?: unknown; directory?: unknown; signature?: unknown } | undefined;
+    if (typeof body?.directory !== 'string' || typeof body.signature !== 'string' || typeof body.version !== 'number') {
+      response.status(400).json({ error: 'A directory version, canonical directory text, and signature are required' }); return;
+    }
+    const parsed = parseManagerDirectory(body.directory);
+    if (!parsed || parsed.version !== body.version) { response.status(400).json({ error: 'Manager directory is invalid' }); return; }
+    const canonical = canonicalManagerDirectory(parsed.version, parsed.managers);
+    if (canonical !== body.directory) { response.status(400).json({ error: 'Manager directory must be in canonical form' }); return; }
+    try {
+      const signing = await pool.query<{ public_key_pem: string; key_id: string }>(
+        'SELECT public_key_pem, key_id FROM owner_signing_keys WHERE firebase_uid = $1', [request.authUser.uid],
+      );
+      const signingRow = signing.rows[0];
+      if (!signingRow) { response.status(400).json({ error: 'Create the owner signing key before publishing the directory' }); return; }
+      if (!verifyManagerDirectorySignature(signingRow.public_key_pem, canonical, body.signature)) {
+        response.status(400).json({ error: 'Manager directory signature is invalid' }); return;
+      }
+      const offerable = await offerableManagers();
+      const expected = canonicalManagerDirectory(parsed.version, offerable.map(manager => ({ managerIdentityId: manager.managerIdentityId, keyId: manager.keyId })));
+      if (expected !== canonical) { response.status(400).json({ error: 'Manager directory does not match the current managers' }); return; }
+      const latest = await pool.query<{ v: number | string }>('SELECT COALESCE(MAX(version), 0) AS v FROM manager_directories');
+      if (parsed.version !== Number(latest.rows[0]?.v ?? 0) + 1) {
+        response.status(409).json({ error: 'Manager directory version must be the next version' }); return;
+      }
+      await pool.query(
+        'INSERT INTO manager_directories (id, version, directory, signature, signing_key_id, created_by) VALUES ($1,$2,$3,$4,$5,$6)',
+        [randomUUID(), parsed.version, canonical, body.signature, signingRow.key_id, request.authUser.uid],
+      );
+      response.status(201).json({ version: parsed.version });
+    } catch { response.status(503).json({ error: 'Could not publish the manager directory' }); }
   });
 
 

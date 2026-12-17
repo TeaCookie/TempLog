@@ -1,9 +1,11 @@
 import {
   fingerprintSetMatches,
+  normalizeFingerprint,
   parsePinnedManagerKeys,
   pinnedManagerKeysMatch,
   type PinnedManagerKey,
 } from './admin-key-crypto';
+import type { DirectoryManager } from './owner-directory';
 
 /**
  * Pure manager-key trust decisions for the recorder verification flow
@@ -20,7 +22,7 @@ export const WAITING_FOR_SIGN_IN_MESSAGE =
   'Waiting for sign-in to finish after SMS verification. The manager keys load automatically as soon as your sign-in is ready; keep this page open.';
 
 export const MANAGER_KEYS_NOT_LOADED_MESSAGE =
-  'The manager keys have not loaded yet. Wait for them to load, or use Retry loading manager keys, then enter the full fingerprint set from your manager.';
+  'The manager keys have not loaded yet. Wait for them to load, or reload this page, then enter the fingerprint(s) from your manager.';
 
 export const FINGERPRINT_SET_MISMATCH_MESSAGE =
   'The entered fingerprints do not match the full manager set offered by the server. Check the values your manager gave you and try again. Do not copy fingerprints from this device: that would prove nothing.';
@@ -55,7 +57,10 @@ export function trustStateForDownloadedKeys(
     status: 'unverified',
     message: legacyPinnedValue
       ? 'This device verified a single manager key previously. Get the full current fingerprint set from your managers through a separate trusted channel, then enter every value below.'
-      : 'Get the full manager fingerprint set from your managers through a separate trusted channel, then enter every value below.',
+      // #135: the pin is per browser/app origin, so entering it again on a
+      // different surface (browser vs installed app) is expected, not a loss
+      // of trust — say so at the prompt instead of surprising the recorder.
+      : 'This is the first verification on this browser or app install; each one keeps its own verified list, so entering the set here does not carry over to the other. Get the full manager fingerprint set from your managers through a separate trusted channel, then enter every value below.',
   };
 }
 
@@ -73,4 +78,62 @@ export function evaluateFingerprintVerification(
     return { accepted: false, message: FINGERPRINT_SET_MISMATCH_MESSAGE };
   }
   return { accepted: true };
+}
+
+export const FINGERPRINT_VERIFIED_MESSAGE =
+  'The full manager fingerprint set verified and saved on this device.';
+
+export const FINGERPRINT_SAVE_FAILED_MESSAGE =
+  'The fingerprints matched, but this browser or app could not save them on this device, so verification is not complete. Enable site storage for this app, then enter the set again.';
+
+/**
+ * The single outcome rule for a fingerprint submission (#135): accepted
+ * input transitions to `trusted` only when the pin was actually persisted
+ * (the caller confirms by reading it back); a save failure stays in the
+ * entry state with an actionable message instead of a dead-end error.
+ */
+/**
+ * Signed-directory trust mode (#138): when the server offers an
+ * owner-signed manager directory, the recorder pins only the owner's
+ * signing fingerprint (the root) once, out-of-band. Manager additions
+ * and removals then verify through the owner's signature instead of
+ * re-gathering every manager's fingerprint. Without a directory the
+ * legacy full-set entry above applies unchanged.
+ */
+export type TrustEntryMode = 'full-set' | 'owner-root';
+
+export const ROOT_FINGERPRINT_MISMATCH_MESSAGE =
+  'The owner signing fingerprint you entered does not match the owner signing key offered for this device. Ask the owner for the current signing fingerprint from their dashboard (or its QR code), then try again. Do not copy fingerprints from this device: that would prove nothing.';
+
+export const ROOT_SAVE_FAILED_MESSAGE =
+  'The owner fingerprint matched, but this browser or app could not save it on this device, so verification is not complete. Enable site storage for this app, then enter the owner fingerprint again.';
+
+export const DIRECTORY_INVALID_MESSAGE =
+  'The signed manager directory does not match the manager keys offered for this device, or its owner signature is invalid. Do not record readings: ask the owner to republish the manager directory, then reload this page.';
+
+/** The single entered fingerprint must be exactly the signing root (#138). */
+export function enteredRootMatches(entered: string[], signingKeyId: string): boolean {
+  return entered.length === 1 && normalizeFingerprint(entered[0]) === normalizeFingerprint(signingKeyId);
+}
+
+/** Directory entries and downloaded keys must be the same set (IDs + fingerprints). */
+export function directoryManagersMatchDownloaded(
+  directoryManagers: DirectoryManager[],
+  downloaded: PinnedManagerKey[],
+): boolean {
+  if (!directoryManagers.length || directoryManagers.length !== downloaded.length) return false;
+  const downloadedById = new Map(downloaded.map(manager => [manager.managerIdentityId, normalizeFingerprint(manager.keyId)]));
+  return directoryManagers.every(manager => downloadedById.get(manager.managerIdentityId) === normalizeFingerprint(manager.keyId));
+}
+
+export function fingerprintVerificationOutcome(
+  entered: string[],
+  currentKeyIds: string[],
+  persisted: boolean,
+): { status: 'trusted' | 'unverified'; message: string } {
+  const evaluated = evaluateFingerprintVerification(entered, currentKeyIds);
+  if (!evaluated.accepted) return { status: 'unverified', message: evaluated.message };
+  return persisted
+    ? { status: 'trusted', message: FINGERPRINT_VERIFIED_MESSAGE }
+    : { status: 'unverified', message: FINGERPRINT_SAVE_FAILED_MESSAGE };
 }
