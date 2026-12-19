@@ -1,17 +1,27 @@
 import React from 'react';
 import {
   beginManagerSmsEnrollment,
+  beginPrimaryManagerSmsEnrollment,
+  beginPrimaryRecorderSmsEnrollment,
   beginRecorderSmsEnrollment,
   checkManagerEmailVerified,
+  checkPrimaryManagerEmailVerified,
+  checkPrimaryRecorderEmailVerified,
   checkRecorderEmailVerified,
   completeManagerSmsEnrollment,
+  completePrimaryManagerSmsEnrollment,
+  completePrimaryRecorderSmsEnrollment,
   completeRecorderSmsEnrollment,
   clearSmsEnrollmentIntent,
   loadSmsEnrollmentIntent,
   resendManagerEmailVerification,
+  resendPrimaryManagerEmailVerification,
+  resendPrimaryRecorderEmailVerification,
   resendRecorderEmailVerification,
   saveSmsEnrollmentIntent,
   sendManagerSmsEnrollment,
+  sendPrimaryManagerSmsEnrollment,
+  sendPrimaryRecorderSmsEnrollment,
   sendRecorderSmsEnrollment,
   EmailVerificationRequiredError,
 } from './auth';
@@ -56,6 +66,26 @@ const FNS: Record<SmsEnrollmentKind, EnrollmentFns> = {
   },
 };
 
+// Self-enrollment on the retained primary session (#139): the begin
+// wrappers ignore the password argument (there is no password field in
+// this mode) and require the signed-in session to match the email.
+const PRIMARY_FNS: Record<SmsEnrollmentKind, EnrollmentFns> = {
+  manager: {
+    begin: (email, _password, phone) => beginPrimaryManagerSmsEnrollment(email, phone),
+    sendSms: sendPrimaryManagerSmsEnrollment,
+    complete: completePrimaryManagerSmsEnrollment,
+    resendEmailVerification: resendPrimaryManagerEmailVerification,
+    checkEmailVerified: checkPrimaryManagerEmailVerified,
+  },
+  recorder: {
+    begin: (email, _password, phone) => beginPrimaryRecorderSmsEnrollment(email, phone),
+    sendSms: sendPrimaryRecorderSmsEnrollment,
+    complete: completePrimaryRecorderSmsEnrollment,
+    resendEmailVerification: resendPrimaryRecorderEmailVerification,
+    checkEmailVerified: checkPrimaryRecorderEmailVerified,
+  },
+};
+
 type Step = 'credentials' | 'email' | 'sms' | 'done';
 
 export function SmsEnrollmentForm(props: {
@@ -68,11 +98,22 @@ export function SmsEnrollmentForm(props: {
   /** When set (sign-in just failed for lack of SMS, or a manager just created
    * the account), enrollment starts immediately with these credentials. */
   autoStart?: { email: string; password: string; phone: string };
+  /**
+   * 'primary' (#139 self-enrollment): enroll on the retained first-factor
+   * primary session — no credentials step, and completion establishes the
+   * session via the parent's onDone handler. 'secondary' (default):
+   * throwaway-app enrollment that ends with "sign in now" (the inline
+   * manager-enrolls-recorder flow, where a different account enrolls).
+   */
+  sessionMode?: 'primary' | 'secondary';
+  /** Signed-in account email for primary mode (displayed, not editable). */
+  primaryEmail?: string;
   onDone?: (message: string) => void;
 }) {
-  const fns = FNS[props.kind];
+  const isPrimary = props.sessionMode === 'primary';
+  const fns = isPrimary ? PRIMARY_FNS[props.kind] : FNS[props.kind];
   const label = props.kind === 'manager' ? 'Manager' : 'Recorder';
-  const [email, setEmail] = React.useState(props.initialEmail ?? '');
+  const [email, setEmail] = React.useState(props.initialEmail ?? props.primaryEmail ?? '');
   const [password, setPassword] = React.useState(props.initialPassword ?? '');
   const [phone, setPhone] = React.useState(props.initialPhone ?? '');
   const [code, setCode] = React.useState('');
@@ -85,7 +126,9 @@ export function SmsEnrollmentForm(props: {
     if (result === 'already-enrolled') {
       clearSmsEnrollmentIntent();
       setStep('done');
-      const message = `${label} SMS verification is already enrolled for this account. Sign in now; you will enter an SMS code for daily sign-in on each new device or day.`;
+      const message = isPrimary
+        ? `${label} SMS verification is already enrolled for this account. Finishing your sign-in…`
+        : `${label} SMS verification is already enrolled for this account. Sign in now; you will enter an SMS code for daily sign-in on each new device or day.`;
       setStatus(message);
       props.onDone?.(message);
       return;
@@ -130,7 +173,12 @@ export function SmsEnrollmentForm(props: {
     if (intent && intent.kind === props.kind) {
       setEmail((current) => current || intent.email);
       setPhone((current) => current || intent.phoneNumber);
-      setStatus('Enrollment was started before this page was refreshed. Enter your password to resume where it left off; a verified email or enrolled phone is kept, not restarted.');
+      // Primary mode has no password to resume with (#139): the signed-in
+      // session is authoritative, so only prefill the phone. A lost
+      // session surfaces the adapter's "sign in again" error on submit.
+      if (!isPrimary) {
+        setStatus('Enrollment was started before this page was refreshed. Enter your password to resume where it left off; a verified email or enrolled phone is kept, not restarted.');
+      }
     }
     // Mount-only resume/auto-start.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -197,7 +245,9 @@ export function SmsEnrollmentForm(props: {
     try {
       await fns.complete(code);
       clearSmsEnrollmentIntent();
-      const message = `${label} SMS verification enrolled. Sign in now; you will enter an SMS code for daily sign-in on each new device or day.`;
+      const message = isPrimary
+        ? `${label} SMS verification enrolled. You're signed in now — no need to sign in again or enter another SMS code.`
+        : `${label} SMS verification enrolled. Sign in now; you will enter an SMS code for daily sign-in on each new device or day.`;
       setStatus(message);
       setStep('done');
       setCode('');
@@ -212,6 +262,25 @@ export function SmsEnrollmentForm(props: {
 
   const heading = props.heading ?? `${label} SMS enrollment`;
   const recaptchaId = props.kind === 'manager' ? 'manager-mfa-recaptcha' : 'recorder-mfa-recaptcha';
+
+  if (step === 'credentials' && isPrimary) {
+    // #139 self-enrollment: already signed in on the primary session, so
+    // there is no password to re-enter — just the phone to enroll. The
+    // password state stays empty and the primary adapter ignores it.
+    return (
+      <form className="panel stack-form auth-form" aria-label={heading} onSubmit={(event) => void submitBegin(event)}>
+        <h2>{heading}</h2>
+        <div id={recaptchaId} aria-hidden="true" />
+        <p>You&rsquo;re signed in as {email}. Enroll SMS verification for this account — when you finish, you&rsquo;ll stay signed in with no second SMS code afterwards.</p>
+        <label>
+          Phone number
+          <PhoneNumberInput value={phone} onChange={setPhone} required disabled={busy} />
+        </label>
+        {status && <p role="status">{status}</p>}
+        <button type="submit" disabled={busy}>{busy ? 'Working…' : 'Start SMS enrollment'}</button>
+      </form>
+    );
+  }
 
   if (step === 'credentials') {
     return (

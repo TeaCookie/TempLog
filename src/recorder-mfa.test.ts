@@ -84,6 +84,39 @@ test('already-enrolled accounts resume idempotently instead of re-enrolling (#13
   assert.equal(enrollment.hasActiveSession(), false);
 });
 
+test('primary-session enrollment adapters remain reusable after completion (#139)', async () => {
+  // The #139 primary adapter wraps the already-signed-in primary session
+  // and its close() is a no-op, unlike the secondary-app adapter whose
+  // close signs out and deletes the throwaway app. The shared state
+  // machine still calls close() on completion; the contract this pins
+  // is that the underlying session survives it and can enroll again
+  // (the session that completes enrollment becomes the signed-in one).
+  const fake = createSession();
+  fake.verifyEmail();
+  let closeCalls = 0;
+  const enrollment = createSmsMfaEnrollment({
+    async signInWithEmailAndPassword(email) {
+      // Primary adapter ignores the password and requires the existing
+      // session to belong to this email (see auth.ts).
+      assert.equal(email, 'manager@example.test');
+      return {
+        ...fake.session,
+        async close() { closeCalls += 1; },
+      };
+    },
+  });
+  assert.equal(await enrollment.begin('manager@example.test', '', '+14155550123'), 'sms-sent');
+  await enrollment.complete('123456');
+  assert.equal(enrollment.hasActiveSession(), false);
+  assert.equal(await enrollment.begin('manager@example.test', '', '+14155550123'), 'sms-sent');
+  await enrollment.complete('654321');
+  assert.deepEqual(fake.calls, [
+    'check-email', 'send-sms:+14155550123', 'enroll:verification-id:123456',
+    'check-email', 'send-sms:+14155550123', 'enroll:verification-id:654321',
+  ]);
+  assert.equal(closeCalls, 2);
+});
+
 test('provider error codes surface instead of a generic verification message (#134)', async () => {
   const quotaError = Object.assign(new Error('Quota exceeded for quota metric'), { code: 'auth/quota-exceeded' });
   const session: RecorderMfaSession = {
