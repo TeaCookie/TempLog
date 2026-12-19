@@ -39,6 +39,19 @@ export function decideMeFailure(
   return 'transient';
 }
 
+export type EnrollmentCompletionAction = 'daily-fallback' | 'failed';
+
+/**
+ * After in-place primary enrollment (#139), the refreshed token's /me
+ * verdict decides how completion proceeds: a 401 means the provider's
+ * post-enrollment token still lacks an accepted second factor, so the
+ * client auto-drives the daily SMS sign-in (zero manual re-entry);
+ * anything else is a hard failure the caller surfaces.
+ */
+export function enrollmentCompletionAction(rejectedStatus: number): EnrollmentCompletionAction {
+  return rejectedStatus === 401 ? 'daily-fallback' : 'failed';
+}
+
 /**
  * Unverified `auth_time` claim from a Firebase ID token, used only to dedupe
  * login-event posts (the stamp is stable across token refreshes). Never

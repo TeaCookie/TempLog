@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { authTimeFromIdToken, decideMeFailure, enrollmentRouteForRole } from './auth-session.js';
+import { authTimeFromIdToken, decideMeFailure, enrollmentCompletionAction, enrollmentRouteForRole } from './auth-session.js';
 
 test('enrollment routing is role-aware: recorders never land in the manager form (#134)', () => {
   assert.equal(enrollmentRouteForRole('recorder'), 'recorder');
@@ -24,6 +24,13 @@ test('a post-MFA 401 retries before it may sign out; 403 signs out at once; othe
   assert.equal(decideMeFailure(503, 0), 'transient');
   assert.equal(decideMeFailure(500, 9), 'transient');
   assert.equal(decideMeFailure(null, 0), 'transient');
+});
+
+test('post-enrollment /me rejection routes only a 401 to the daily-SMS fallback (#139)', () => {
+  assert.equal(enrollmentCompletionAction(401), 'daily-fallback');
+  assert.equal(enrollmentCompletionAction(403), 'failed');
+  assert.equal(enrollmentCompletionAction(500), 'failed');
+  assert.equal(enrollmentCompletionAction(503), 'failed');
 });
 
 test('auth_time is read from the token payload for login-event dedupe (#135)', () => {
