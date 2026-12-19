@@ -1,7 +1,10 @@
 services:
   app:
     build: .
-    command: npm run dev
+    # Populate the Firebase Auth emulator from app_users before serving, so
+    # accounts survive emulator restarts (#136). mock-auth-sync no-ops when
+    # FIREBASE_AUTH_EMULATOR_HOST is unset (default fake-provider stack).
+    command: sh -c "npx tsx scripts/mock-auth-sync.ts; npm run dev"
     environment:
       DATABASE_URL: postgres://templog:templog@db:5432/templog
       # #136 mock harness (fake provider, local only): uncomment to add a

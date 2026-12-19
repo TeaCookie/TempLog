@@ -17,6 +17,7 @@
     "seed:mock": "tsx scripts/seed-mock-data.ts",
     "mock:seed": "tsx scripts/mock-seed.ts",
     "mock:appoint": "tsx scripts/mock-seed.ts appoint",
+    "mock:sync-auth": "tsx scripts/mock-auth-sync.ts",
     "mock:onboarding": "tsx scripts/mock-onboarding.ts"
   },
   "dependencies": {
