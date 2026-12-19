@@ -8,8 +8,11 @@ import {
   runBulkRevert,
   runRevertUndo,
   runSessionRevert,
+  isWrappedForAllManagers,
   runRewrapOperation,
+  sessionWrapManagerIds,
   verifyOwnRewrapWraps,
+  verifyPendingRewrapOperations,
   type ManagerReplacementAck,
   type RevertScope,
   type RevertUndoAck,
@@ -85,6 +88,9 @@ class FakeRewrapApi implements RewrapApi {
         missingVerifications: 0,
       };
       return this.summary() as T;
+    }
+    if (method === 'GET' && path === '/api/readings/rewrap/operations') {
+      return { operations: this.operation && this.operation.state !== 'committed' ? [this.summary()] : [] } as T;
     }
     if (!this.operation) throw new Error('No operation');
     if (method === 'GET' && path === `/api/readings/rewrap/operations/${this.operation.id}`) {
@@ -233,6 +239,85 @@ test('second manager verifies their own wrap before owner commit, without payloa
   const updated = api.sessions.get(sessionId)!;
   assert.equal(updated.ciphertext, retained.ciphertext);
   assert.deepEqual(await decryptSession(updated, second.privateKeyPem, { managerIdentityId: second.managerIdentityId }), payload);
+});
+
+test('rewrap skips sessions the acting key cannot unwrap and rewraps the rest', async () => {
+  const owner = await makeManager('manager-owner');
+  const other = await makeManager('manager-other');
+  const goodId = '11111111-2222-4333-8444-555555555601';
+  const badId = '11111111-2222-4333-8444-555555555602';
+  const good = await encryptSession(payload, [{ managerIdentityId: owner.managerIdentityId, publicKeyPem: owner.publicKeyPem }]);
+  const bad = await encryptSession(payload, [{ managerIdentityId: other.managerIdentityId, publicKeyPem: other.publicKeyPem }]);
+  const records = [
+    { id: goodId, envelope: good },
+    { id: badId, envelope: bad },
+  ];
+  const api = new FakeRewrapApi(records);
+  const result = await runRewrapOperation(api, {
+    kind: 'migration',
+    privateKeyPem: owner.privateKeyPem,
+    ownManagerIdentityId: owner.managerIdentityId,
+    targetManagers: [{ managerIdentityId: owner.managerIdentityId, publicKeyPem: owner.publicKeyPem }],
+    sessions: records,
+  });
+  assert.equal(result.state, 'committed');
+  assert.deepEqual(result.skippedSessionIds, [badId]);
+  assert.deepEqual(api.operation!.sessionIds, [goodId]);
+  // The skipped session is untouched; the rewrapped one still decrypts.
+  assert.equal(api.sessions.get(badId), bad);
+  assert.deepEqual(await decryptSession(api.sessions.get(goodId)!, owner.privateKeyPem), payload);
+});
+
+test('a manager verifies pending wraps via verifyPendingRewrapOperations without an owner button', async () => {
+  const owner = await makeManager('manager-owner');
+  const second = await makeManager('manager-second');
+  const retained = await encryptSession(payload, [{ managerIdentityId: owner.managerIdentityId, publicKeyPem: owner.publicKeyPem }]);
+  const records = [{ id: sessionId, envelope: retained }];
+  const api = new FakeRewrapApi(records);
+  const targets = [
+    { managerIdentityId: owner.managerIdentityId, publicKeyPem: owner.publicKeyPem },
+    { managerIdentityId: second.managerIdentityId, publicKeyPem: second.publicKeyPem },
+  ];
+  const firstRun = await runRewrapOperation(api, {
+    kind: 'onboarding',
+    privateKeyPem: owner.privateKeyPem,
+    ownManagerIdentityId: owner.managerIdentityId,
+    targetManagers: targets,
+    sessions: records,
+  });
+  assert.equal(firstRun.missingVerifications, 1);
+
+  // The fake does not model the server's initiator-only commit rule, so
+  // the helper's commit attempt lands here; on the real server it would
+  // 403 and leave the operation `verified` for the owner's resume.
+  const outcomes = await verifyPendingRewrapOperations(api, {
+    privateKeyPem: second.privateKeyPem,
+    ownManagerIdentityId: second.managerIdentityId,
+  });
+  assert.equal(outcomes.length, 1);
+  assert.equal(outcomes[0].id, firstRun.id);
+  assert.equal(api.summary().missingVerifications, 0);
+  assert.deepEqual(
+    await decryptSession(api.sessions.get(sessionId)!, second.privateKeyPem, { managerIdentityId: second.managerIdentityId }),
+    payload,
+  );
+});
+
+test('wrap coverage helpers distinguish already-wrapped sessions from ones needing rewrap', async () => {
+  const owner = await makeManager('manager-owner');
+  const second = await makeManager('manager-second');
+  const envelope = await encryptSession(payload, [
+    { managerIdentityId: owner.managerIdentityId, publicKeyPem: owner.publicKeyPem },
+    { managerIdentityId: second.managerIdentityId, publicKeyPem: second.publicKeyPem },
+  ]);
+  assert.deepEqual(sessionWrapManagerIds(envelope).sort(), [owner.managerIdentityId, second.managerIdentityId].sort());
+  assert.equal(isWrappedForAllManagers(envelope, [owner.managerIdentityId, second.managerIdentityId]), true);
+  assert.equal(isWrappedForAllManagers(envelope, [owner.managerIdentityId]), true);
+  assert.equal(isWrappedForAllManagers(envelope, [owner.managerIdentityId, 'manager-third']), false);
+  assert.equal(isWrappedForAllManagers(envelope, []), false);
+  const legacy = { version: 1, iv: envelope.iv, ciphertext: envelope.ciphertext, wrappedKey: 'legacy' } as unknown as EncryptedSession;
+  assert.deepEqual(sessionWrapManagerIds(legacy), []);
+  assert.equal(isWrappedForAllManagers(legacy, [owner.managerIdentityId]), false);
 });
 
 function fullPayload(): SessionPayload {

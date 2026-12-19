@@ -41,22 +41,47 @@ export type RewrapOperationSummary = {
   committedAt?: string | null;
   missingWraps: number;
   missingVerifications: number;
+  /**
+   * Sessions the acting key could not unwrap, excluded from this run and
+   * left stored unchanged (client-side only; never persisted server-side).
+   * Present on summaries returned by runRewrapOperation in this browser.
+   */
+  skippedSessionIds?: string[];
 };
 
 type StagedWrap = { sessionId: string; managerIdentityId: string; keyId: string; wrappedKey: string };
+
+/** Manager identity IDs a session envelope currently carries wraps for (v2); legacy v1 envelopes carry none in this shape. */
+export function sessionWrapManagerIds(envelope: EncryptedSession): string[] {
+  return envelope.version === 2 ? envelope.wraps.map(wrap => wrap.managerIdentityId) : [];
+}
+
+/** True when the envelope already has a wrap for every target manager (no rewrap needed for it). */
+export function isWrappedForAllManagers(envelope: EncryptedSession, targetManagerIdentityIds: string[]): boolean {
+  const wrapped = new Set(sessionWrapManagerIds(envelope));
+  return targetManagerIdentityIds.length > 0 && targetManagerIdentityIds.every(id => wrapped.has(id));
+}
 
 async function unwrapLocalKeys(
   privateKeyPem: string,
   ownManagerIdentityId: string,
   sessions: RetainedSessionRecord[],
-): Promise<Map<string, Uint8Array<ArrayBuffer>>> {
+): Promise<{ rawKeys: Map<string, Uint8Array<ArrayBuffer>>; skippedSessionIds: string[] }> {
   const rawKeys = new Map<string, Uint8Array<ArrayBuffer>>();
+  const skippedSessionIds: string[] = [];
   for (const session of sessions) {
-    rawKeys.set(session.id, await unwrapEnvelopeSessionKey(session.envelope, privateKeyPem, {
-      managerIdentityId: ownManagerIdentityId,
-    }));
+    try {
+      rawKeys.set(session.id, await unwrapEnvelopeSessionKey(session.envelope, privateKeyPem, {
+        managerIdentityId: ownManagerIdentityId,
+      }));
+    } catch {
+      // Sessions this key cannot unwrap (e.g. sealed for a retired key
+      // generation) are skipped, not fatal: one orphaned retained
+      // session must not abort rewrapping every readable session.
+      skippedSessionIds.push(session.id);
+    }
   }
-  return rawKeys;
+  return { rawKeys, skippedSessionIds };
 }
 
 /** Verify the acting manager's own staged wraps hash to the expected raw-key hashes. */
@@ -110,11 +135,19 @@ export async function runRewrapOperation(
 ): Promise<RewrapOperationSummary> {
   if (!options.targetManagers.length) throw new Error('At least one target manager is required.');
   if (!options.sessions.length) throw new Error('There are no retained sessions to rewrap.');
-  const rawKeys = await unwrapLocalKeys(options.privateKeyPem, options.ownManagerIdentityId, options.sessions);
+  const { rawKeys, skippedSessionIds } = await unwrapLocalKeys(
+    options.privateKeyPem, options.ownManagerIdentityId, options.sessions,
+  );
+  const rewrappableSessions = options.sessions.filter(session => rawKeys.has(session.id));
+  if (!rewrappableSessions.length) {
+    throw new Error('No retained sessions can be unwrapped with this key; nothing to rewrap.');
+  }
+  const withSkipped = (summary: RewrapOperationSummary): RewrapOperationSummary =>
+    skippedSessionIds.length ? { ...summary, skippedSessionIds } : summary;
 
   const staged: StagedWrap[] = [];
   const expectedKeyHashes: Record<string, string> = {};
-  for (const session of options.sessions) {
+  for (const session of rewrappableSessions) {
     const { rawKeyHash, wraps } = await rewrapEnvelopeSessionKey(
       session.envelope, options.privateKeyPem, options.targetManagers,
       { managerIdentityId: options.ownManagerIdentityId },
@@ -131,12 +164,12 @@ export async function runRewrapOperation(
         body: JSON.stringify({
           kind: options.kind,
           targetManagerIdentityIds: options.targetManagers.map(manager => manager.managerIdentityId),
-          sessionIds: options.sessions.map(session => session.id),
+          sessionIds: rewrappableSessions.map(session => session.id),
           retireManagerIdentityId: options.retireManagerIdentityId,
           expectedKeyHashes,
         }),
       });
-  if (operation.state === 'committed') return operation;
+  if (operation.state === 'committed') return withSkipped(operation);
 
   // A resumed operation that already reached `verified` accepts no further
   // wrap uploads (the server rejects them in that state, #136 mock): skip
@@ -167,9 +200,55 @@ export async function runRewrapOperation(
   }
 
   const afterVerify = await api.request<RewrapOperationSummary>(`/api/readings/rewrap/operations/${operation.id}`);
-  if (afterVerify.state === 'committed') return afterVerify;
-  if (afterVerify.missingVerifications > 0) return afterVerify;
-  return api.request<RewrapOperationSummary>(`/api/readings/rewrap/operations/${operation.id}/commit`, { method: 'POST' });
+  if (afterVerify.state === 'committed') return withSkipped(afterVerify);
+  if (afterVerify.missingVerifications > 0) return withSkipped(afterVerify);
+  const committed = await api.request<RewrapOperationSummary>(`/api/readings/rewrap/operations/${operation.id}/commit`, { method: 'POST' });
+  return withSkipped(committed);
+}
+
+/**
+ * Verify this manager's own staged wraps for every pending operation
+ * targeting them, so an ordinary unlock completes their side of an
+ * owner-initiated rewrap without a special button. Commit is attempted
+ * when nothing is missing, but the server only allows the initiating
+ * owner to commit, so non-initiators simply advance the operation to
+ * `verified` and the owner's next run/resume commits it. Per-operation
+ * failures (e.g. wraps not fully uploaded yet) skip that operation.
+ */
+export async function verifyPendingRewrapOperations(
+  api: RewrapApi,
+  options: { privateKeyPem: string; ownManagerIdentityId: string },
+): Promise<RewrapOperationSummary[]> {
+  const { operations } = await api.request<{ operations: RewrapOperationSummary[] }>(
+    '/api/readings/rewrap/operations',
+  );
+  const results: RewrapOperationSummary[] = [];
+  for (const operation of operations) {
+    if (operation.state === 'committed') continue;
+    try {
+      await verifyOwnRewrapWraps(api, {
+        operationId: operation.id,
+        privateKeyPem: options.privateKeyPem,
+        ownManagerIdentityId: options.ownManagerIdentityId,
+        expectedKeyHashes: operation.sessionKeyHashes,
+      });
+    } catch {
+      continue;
+    }
+    let current = await api.request<RewrapOperationSummary>(
+      `/api/readings/rewrap/operations/${operation.id}`,
+    ).catch(() => operation);
+    if (current.state !== 'committed' && current.missingVerifications === 0) {
+      try {
+        current = await api.request<RewrapOperationSummary>(
+          `/api/readings/rewrap/operations/${operation.id}/commit`,
+          { method: 'POST' },
+        );
+      } catch { /* Only the initiating owner may commit; leave verified. */ }
+    }
+    results.push(current);
+  }
+  return results;
 }
 
 /**

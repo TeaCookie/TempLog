@@ -36,6 +36,7 @@ function pageFromHash(): ManagerPageId {
 export function ManagerDashboard(props: {
   privateKeyPem: string;
   managerIdentityId?: string;
+  isOwner?: boolean;
   unitTypesConfig: UnitTypesConfig | null;
   onUnitTypesConfigChange: (config: UnitTypesConfig | null) => void;
   onLock: () => void;
@@ -74,6 +75,7 @@ export function ManagerDashboard(props: {
           <AdminReadings
             privateKeyPem={props.privateKeyPem}
             managerIdentityId={props.managerIdentityId}
+            isOwner={props.isOwner}
             unitTypesConfig={props.unitTypesConfig}
           />
         )}

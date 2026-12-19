@@ -13,6 +13,7 @@ import {
   getRewrapOperation,
   isValidKeyEnvelope,
   listCurrentManagerIdentities,
+  listPendingRewrapOperations,
   listStagedWrapsForManager,
   prepareRewrapOperation,
   recordRewrapVerification,
@@ -393,6 +394,13 @@ export function createReadingsRouter(
       });
       response.status(201).set('Cache-Control', 'no-store').json({ operation });
     } catch (error) { handleServiceError(error, response, 'Could not prepare the rewrap operation'); }
+  });
+
+  router.get('/rewrap/operations', requireManager, ensureSchema, async (request, response) => {
+    try {
+      const operations = await listPendingRewrapOperations(pool, request.authUser!.uid);
+      response.set('Cache-Control', 'no-store').json({ operations });
+    } catch (error) { handleServiceError(error, response, 'Could not list pending rewrap operations'); }
   });
 
   router.get('/rewrap/operations/:id', requireManager, ensureSchema, async (request, response) => {

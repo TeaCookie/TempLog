@@ -566,6 +566,37 @@ export async function getRewrapOperation(database: IdentityDatabase, operationId
   return { ...operation, ...coverage(operation, staged, verifications) };
 }
 
+/**
+ * Pending (uncommitted) rewrap operations whose target set includes the
+ * caller's current identity, newest first. Lets a manager discover that
+ * wraps are staged for them so their browser can verify its own wraps
+ * (see recordRewrapVerification) without knowing the operation ID.
+ */
+export async function listPendingRewrapOperations(
+  database: IdentityDatabase,
+  actorUid: string,
+): Promise<RewrapOperationSummary[]> {
+  const identity = await getCurrentIdentityForUser(database, actorUid);
+  if (!identity) return [];
+  const result = await database.query(
+    `SELECT ${OPERATION_COLUMNS} FROM rewrap_operations
+     WHERE state IN ('prepared', 'wraps-uploaded', 'verified')
+       AND target_manager_identity_ids @> $1
+     ORDER BY created_at DESC`,
+    [JSON.stringify([identity.managerIdentityId])],
+  );
+  const summaries: RewrapOperationSummary[] = [];
+  for (const row of result.rows) {
+    const operation = operationFromRow(row);
+    const [staged, verifications] = await Promise.all([
+      fetchStagedWraps(database, operation.id),
+      fetchVerifications(database, operation.id),
+    ]);
+    summaries.push({ ...operation, ...coverage(operation, staged, verifications) });
+  }
+  return summaries;
+}
+
 async function requireInitiatingOwner(database: IdentityDatabase, actorUid: string, operation: RewrapOperation): Promise<void> {
   if (operation.initiatedBy !== actorUid) {
     throw new IdentityServiceError('Only the manager who initiated this rewrap operation may continue it', 403);

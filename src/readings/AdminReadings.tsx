@@ -1,7 +1,7 @@
 import React from 'react';
 import { getApiToken } from '../auth';
 import { ManagerReadingsTable } from './ManagerReadingsTable';
-import { decryptSession, type EncryptedSession } from './session-crypto';
+import { decryptSession, unwrapEnvelopeSessionKey, type EncryptedSession } from './session-crypto';
 import {
   cellKey,
   voidKeySet,
@@ -17,8 +17,11 @@ import {
   utcDayKey,
 } from './day-graph';
 import {
+  isWrappedForAllManagers,
   runRewrapOperation,
+  verifyPendingRewrapOperations,
   type RewrapApi,
+  type RewrapOperationSummary,
 } from './rewrap-client';
 import {
   buildCsvExport,
@@ -47,9 +50,11 @@ type EncryptedSessionRecord = {
   voids?: VoidAnnotation[];
 };
 
-export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfig, resolveDoorId }: {
+export function AdminReadings({ privateKeyPem, managerIdentityId, isOwner, unitTypesConfig, resolveDoorId }: {
   privateKeyPem: string;
   managerIdentityId?: string;
+  /** Designated owner: only the owner may initiate rewraps (button hidden otherwise). */
+  isOwner?: boolean;
   /** Decrypted private unit types + limits (#29); highlighting also needs the #28 door resolver. */
   unitTypesConfig?: UnitTypesConfig | null;
   resolveDoorId?: DoorIdResolver;
@@ -61,6 +66,10 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const [status, setStatus] = React.useState('');
   const [loading, setLoading] = React.useState(false);
   const [rewrapping, setRewrapping] = React.useState(false);
+  // Latest pending rewrap operation targeting this manager, when known
+  // (loaded on unlock / after a rewrap run): drives the status line and
+  // the button label so progress is visible without pressing anything.
+  const [pendingRewrap, setPendingRewrap] = React.useState<RewrapOperationSummary | null>(null);
   const [graphDay, setGraphDay] = React.useState(() => new Date().toISOString().slice(0, 10));
   const [tableDay, setTableDay] = React.useState(() => new Date().toISOString().slice(0, 10));
   const [graphRow, setGraphRow] = React.useState(1);
@@ -213,25 +222,76 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
     }
   }
 
+  // Rewrap endpoints answer with an { operation } envelope; unwrap it so
+  // runRewrapOperation sees the bare summary it (and its tests) expect.
+  function makeRewrapApi(token: string): RewrapApi {
+    return {
+      async request<T>(path: string, init?: RequestInit): Promise<T> {
+        const response = await fetch(path, {
+          ...init,
+          headers: { Authorization: 'Bearer ' + token, ...(init?.headers ?? {}) },
+          cache: 'no-store',
+        });
+        const result = await response.json() as { error?: string; operation?: unknown };
+        if (!response.ok) throw new Error(result.error ?? 'Rewrap request failed.');
+        return (result && typeof result === 'object' && 'operation' in result ? result.operation : result) as T;
+      },
+    };
+  }
+
+  // On unlock, verify this manager's staged wraps for any pending owner
+  // rewrap targeting them, so their side completes without a special
+  // button — and surface where the operation stands either way, so the
+  // owner (and the verifying manager) can see progress without pressing
+  // anything. Runs once per unlocked key; failures are silent (the next
+  // unlock or owner run retries).
+  const pendingVerifyAttempt = React.useRef('');
+  React.useEffect(() => {
+    if (!privateKeyPem || !managerIdentityId) return;
+    const attemptKey = `${managerIdentityId}:${privateKeyPem}`;
+    if (pendingVerifyAttempt.current === attemptKey) return;
+    pendingVerifyAttempt.current = attemptKey;
+    void (async () => {
+      const token = await getApiToken().catch(() => null);
+      if (!token) return;
+      const api = makeRewrapApi(token);
+      const outcomes = await verifyPendingRewrapOperations(api, {
+        privateKeyPem,
+        ownManagerIdentityId: managerIdentityId,
+      }).catch(() => [] as RewrapOperationSummary[]);
+      const committed = outcomes.find((outcome) => outcome.state === 'committed');
+      if (committed) {
+        setPendingRewrap(null);
+        setStatus('Rewrap committed: retained sessions are now wrapped for every current manager. Load sessions to use them.');
+        return;
+      }
+      const verified = outcomes.find((outcome) => outcome.state === 'verified');
+      if (verified) {
+        setPendingRewrap(verified);
+        setStatus('Your rewrap wraps verified. Waiting for the initiating owner to commit — the owner continues from this Sessions tab.');
+        return;
+      }
+      // Nothing completed for this manager just now: if an operation is
+      // still pending, show exactly whose verifications are outstanding.
+      const pending = await api.request<{ operations: RewrapOperationSummary[] }>(
+        '/api/readings/rewrap/operations',
+      ).catch(() => null);
+      const latest = pending?.operations[0];
+      if (latest) {
+        setPendingRewrap(latest);
+        setStatus(`Rewrap in progress (${latest.state}): ${latest.missingVerifications} manager verification(s) remaining.`);
+      }
+    })();
+  }, [privateKeyPem, managerIdentityId]);
+
   async function rewrapForAllManagers() {
-    if (!managerIdentityId || rewrapping) return;
+    if (!managerIdentityId || !isOwner || rewrapping) return;
     setRewrapping(true);
     setStatus('');
     try {
       const token = await getApiToken();
       if (!token) throw new Error('Your sign-in has expired.');
-      const api: RewrapApi = {
-        async request<T>(path: string, init?: RequestInit): Promise<T> {
-          const response = await fetch(path, {
-            ...init,
-            headers: { Authorization: 'Bearer ' + token, ...(init?.headers ?? {}) },
-            cache: 'no-store',
-          });
-          const result = await response.json() as { error?: string };
-          if (!response.ok) throw new Error(result.error ?? 'Rewrap request failed.');
-          return result as T;
-        },
-      };
+      const api = makeRewrapApi(token);
       const publicKeys = await api.request<{
         managers?: Array<{ managerIdentityId: string; publicKeyPem: string; keyId?: string }>;
       }>('/api/readings/public-key');
@@ -242,16 +302,75 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
         setStatus('No retained sessions need rewrapping yet.');
         return;
       }
+      const targets = publicKeys.managers;
+      const targetIds = targets.map(manager => manager.managerIdentityId);
+      // Partition before asking: report exactly what this key can and
+      // cannot rewrap, and stop early when everything already carries a
+      // wrap for every current manager (pressing rewrap again must not
+      // stage a redundant operation).
+      const decryptable: typeof retained = [];
+      let skippedCount = 0;
+      for (const record of retained) {
+        try {
+          await unwrapEnvelopeSessionKey(record.envelope, privateKeyPem, { managerIdentityId });
+          decryptable.push(record);
+        } catch {
+          skippedCount += 1;
+        }
+      }
+      if (!decryptable.length) {
+        setStatus('No retained sessions can be unwrapped with this key; nothing to rewrap.');
+        return;
+      }
+      if (decryptable.every(record => isWrappedForAllManagers(record.envelope, targetIds))) {
+        setPendingRewrap(null);
+        setStatus('Retained sessions are already wrapped for every current manager. Nothing to rewrap.');
+        return;
+      }
+      const confirmed = window.confirm(
+        `REWRAP RETAINED SESSIONS?\n\n`
+        + `${decryptable.length} of ${retained.length} retained session(s) can be rewrapped with this key`
+        + (skippedCount ? `; ${skippedCount} will be skipped because this key cannot decrypt them` : '')
+        + `, for ${targets.length} current manager(s): ${targets.map(manager => manager.managerIdentityId.slice(0, 8)).join(', ')}.\n\n`
+        + 'What happens if you continue:\n'
+        + '• Replacement key wraps are staged on the server (sessions stay readable with their current wraps).\n'
+        + '• Each manager then verifies their own wrap; when all have verified, the staged wraps replace the old ones.\n'
+        + '• Session payloads are NOT re-encrypted.\n'
+        + '• Managers who are no longer current will lose access to these sessions after commit.\n\n'
+        + 'Continue?',
+      );
+      if (!confirmed) {
+        setStatus('Rewrap cancelled. No changes were made.');
+        return;
+      }
+      // Resume a matching pending operation instead of preparing a
+      // duplicate: same target set and covering every retained session.
+      let resumeOperationId: string | undefined;
+      try {
+        const { operations } = await api.request<{ operations: RewrapOperationSummary[] }>(
+          '/api/readings/rewrap/operations',
+        );
+        const targetIds = targets.map(manager => manager.managerIdentityId).sort().join(',');
+        resumeOperationId = operations.find(operation =>
+          [...operation.targetManagerIdentityIds].sort().join(',') === targetIds
+          && retained.every(record => operation.sessionIds.includes(record.id)),
+        )?.id;
+      } catch { /* Listing is best-effort; a fresh operation still works. */ }
       const operation = await runRewrapOperation(api, {
         kind: 'migration',
         privateKeyPem,
         ownManagerIdentityId: managerIdentityId,
-        targetManagers: publicKeys.managers,
+        targetManagers: targets,
         sessions: retained,
+        resumeOperationId,
       });
+      setPendingRewrap(operation.state === 'committed' ? null : operation);
+      const skippedNote = operation.skippedSessionIds?.length
+        ? ` ${operation.skippedSessionIds.length} session(s) were skipped because this key cannot decrypt them; they remain stored unchanged.`
+        : '';
       setStatus(operation.state === 'committed'
-        ? 'Retained sessions rewrapped for every current manager. Payloads were not re-encrypted.'
-        : `Rewrap is ${operation.state}. ${operation.missingVerifications} manager verification(s) are still needed before commit; sessions remain accessible with their current wraps.`);
+        ? 'Retained sessions rewrapped for every current manager. Payloads were not re-encrypted.' + skippedNote
+        : `Rewrap is ${operation.state}. ${operation.missingVerifications} manager verification(s) are still needed before commit; sessions remain accessible with their current wraps.` + skippedNote);
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not rewrap retained sessions.');
     } finally { setRewrapping(false); }
@@ -314,9 +433,9 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
         <button type="button" disabled={loading || sessions.length === 0} title={sessions.length === 0 ? 'Load and decrypt sessions first' : 'Download the decrypted sessions loaded on this device'} onClick={() => exportDecrypted('csv')}>Export CSV</button>
         <button type="button" disabled={loading || sessions.length === 0} title={sessions.length === 0 ? 'Load and decrypt sessions first' : 'Download the decrypted sessions loaded on this device'} onClick={() => exportDecrypted('json')}>Export JSON</button>
       </div>
-      {managerIdentityId && (
+      {managerIdentityId && isOwner && (
         <button type="button" disabled={rewrapping} onClick={() => void rewrapForAllManagers()}>
-          {rewrapping ? 'Rewrapping…' : 'Rewrap retained sessions for all current managers (owner)'}
+          {rewrapping ? 'Rewrapping…' : pendingRewrap ? 'Continue rewrap — resume & commit when verified (owner)' : 'Rewrap retained sessions for all current managers (owner)'}
         </button>
       )}
       <p>
