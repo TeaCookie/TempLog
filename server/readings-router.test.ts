@@ -156,9 +156,20 @@ const database = {
       operations.set(String(id), row);
       return { rows: [row], rowCount: 1 };
     }
+    if (sql.includes('FROM rewrap_operations') && sql.includes('WHERE state IN')) {
+      const wanted = JSON.parse(String(values[0])) as string[];
+      const rows = [...operations.values()].filter(row =>
+        row.state !== 'committed'
+        && wanted.every(id => (row.target_manager_identity_ids as string[]).includes(id)),
+      );
+      return { rows, rowCount: rows.length };
+    }
     if (sql.includes('FROM rewrap_operations WHERE id')) {
       const row = operations.get(String(values[0]));
       return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    }
+    if (sql.includes('FROM rewrap_staged_wraps') || sql.includes('FROM rewrap_verifications')) {
+      return { rows: [], rowCount: 0 };
     }
     throw new Error(`Unexpected test query: ${sql}`);
   },
@@ -390,6 +401,34 @@ test('only the designated owner can initiate a rewrap operation over HTTP', asyn
     method: 'POST', headers: authed(ownerToken),
   });
   assert.equal(commit.status, 409);
+});
+
+test('managers can list pending rewrap operations targeting them, and committed ones drop off', async () => {
+  const created = await fetch(`${baseUrl}/api/readings/rewrap/operations`, {
+    method: 'POST', headers: authed(ownerToken),
+    body: JSON.stringify({
+      kind: 'migration',
+      targetManagerIdentityIds: [ownerIdentityId, secondIdentityId],
+      sessionIds: [SESSION_1],
+    }),
+  });
+  assert.equal(created.status, 201);
+  const operationId = ((await created.json()) as { operation: { id: string } }).operation.id;
+
+  for (const token of [ownerToken, secondToken]) {
+    const list = await fetch(`${baseUrl}/api/readings/rewrap/operations`, { headers: authed(token) });
+    assert.equal(list.status, 200);
+    const body = await list.json() as { operations: Array<{ id: string; state: string; missingWraps: number }> };
+    const listed = body.operations.find(item => item.id === operationId);
+    assert.ok(listed, 'pending operation targeting the caller is listed');
+    assert.equal(listed.state, 'prepared');
+    assert.equal(listed.missingWraps, 2);
+  }
+
+  operations.get(operationId)!.state = 'committed';
+  const afterCommit = await fetch(`${baseUrl}/api/readings/rewrap/operations`, { headers: authed(secondToken) });
+  const afterBody = await afterCommit.json() as { operations: Array<{ id: string }> };
+  assert.equal(afterBody.operations.some(item => item.id === operationId), false);
 });
 
 test('envelope fetches are throttled per account with audit events (issue #74)', async () => {

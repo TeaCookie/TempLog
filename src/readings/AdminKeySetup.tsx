@@ -117,6 +117,8 @@ async function requireSuccess(response: Response, fallback: string): Promise<voi
 export type AdminKeyContext = {
   privateKeyPem: string;
   managerIdentityId?: string;
+  /** Designated-owner flag: gates owner-only actions such as initiating rewraps. */
+  isOwner?: boolean;
   unitTypesConfig: UnitTypesConfig | null;
   onUnitTypesConfigChange: (config: UnitTypesConfig | null) => void;
   onLock: () => void;
@@ -850,6 +852,7 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
     const managerContext: AdminKeyContext = {
       privateKeyPem,
       managerIdentityId: storedKey?.managerIdentityId,
+      isOwner: isOwner || storedKey?.isOwner === true,
       unitTypesConfig,
       onUnitTypesConfigChange: setUnitTypesConfig,
       onLock: lockKey,
