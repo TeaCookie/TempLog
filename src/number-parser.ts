@@ -89,18 +89,15 @@ export function parseReading(spoken: string, negativeOn = true): number | null {
     const whole = parseInteger(words);
     if (whole !== null) {
       value = whole;
-    } else if (words.length === 2) {
-      const leading = parseInteger(words.slice(0, 1));
-      const fraction = parseDigit(words[1]);
-      if (leading === null || fraction === null) return null;
-      value = leading + fraction / 10;
-    } else if (words.length === 3) {
-      const leading = parseInteger(words.slice(0, 2));
-      const fraction = parseDigit(words[2]);
-      if (leading === null || fraction === null) return null;
-      value = leading + fraction / 10;
     } else {
-      return null;
+      // Shorthand without "point": a whole-number prefix (one or two
+      // words, per parseInteger) followed by a single fraction digit,
+      // e.g. "sixteen four" or "twenty one five". Longer prefixes never
+      // parse as integers, so trailing extra words still reject.
+      const leading = parseInteger(words.slice(0, -1));
+      const fraction = parseDigit(words[words.length - 1]);
+      if (leading === null || fraction === null) return null;
+      value = leading + fraction / 10;
     }
   }
 
