@@ -1,0 +1,10 @@
+# Session summaries
+
+Archived summaries of overnight agent sessions, oldest first. Naming:
+the bare date is the day's first session; `-2`, `-3` are later
+same-day sessions.
+
+- [session-2026-12-12-summary.md](session-2026-12-12-summary.md) — (1) Overnight parallel implementation; PRs #78–#89 merged.
+- [session-2026-12-12-2-summary.md](session-2026-12-12-2-summary.md) — (2) Overnight workflow run; PRs #91–#98 merged.
+- [session-2026-12-12-3-summary.md](session-2026-12-12-3-summary.md) — (3) Overnight workflow run; PRs #99–#112 stacked on the #21 branch, landing as #113.
+- [session-2026-12-21-summary.md](session-2026-12-21-summary.md) — 2026-12-21 overnight issues run and sequential merges; PRs #150–#154 merged.

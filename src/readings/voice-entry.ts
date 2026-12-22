@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { parseReading } from '../number-parser.ts';
-import type { CellChange, LocalCells, ReadingField, RecordedCell } from './local-session-store.ts';
+import { applyManualReading } from './reading-cells.ts';
+import type { LocalCells, ReadingField } from './local-session-store.ts';
 
 /**
  * Continuous on-device voice entry for the recorder form (issue #19).
@@ -119,8 +120,6 @@ export type VoiceClassification =
   | { kind: 'reject'; transcript: string }
   | { kind: 'ignore' };
 
-const FIELDS: ReadingField[] = ['temp', 'product'];
-
 /** Grammar used by the Vosk proof: number words only, plus `[unk]`. */
 export const VOICE_GRAMMAR_WORDS = [
   'zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine',
@@ -145,16 +144,6 @@ export function classifyVoiceWords(words: string, negativeOn: boolean): VoiceCla
   return { kind: 'number', value, transcript };
 }
 
-function appendCell(previous: RecordedCell | undefined, change: CellChange): RecordedCell {
-  const history = [...(previous?.history ?? []), change];
-  return change.state === 'value' ? { state: 'value', value: change.value, history } : { state: 'empty', history };
-}
-
-function cellAt(index: number, rowCount: number): VoiceFocusedCell {
-  const bounded = Math.max(0, Math.min(rowCount * FIELDS.length - 1, index));
-  return { row: Math.floor(bounded / FIELDS.length), field: FIELDS[bounded % FIELDS.length] };
-}
-
 export interface VoiceSaveResult {
   cells: LocalCells;
   nextFocus: VoiceFocusedCell;
@@ -162,9 +151,12 @@ export interface VoiceSaveResult {
 }
 
 /**
- * Pure voice save + advance, mirroring the manual Save & next rules:
- * temp -> product -> next row, and with skip-product on, a temp value also
- * marks that row's product empty and moves straight to the next row temp.
+ * Pure voice save + advance. Delegates to the manual Save & next rules in
+ * reading-cells.ts (`applyManualReading`), which this used to copy
+ * line-for-line: temp -> product -> next row, and with skip-product on, a
+ * temp value also marks that row's product empty and moves straight to
+ * the next row temp. The `value` name and `VoiceSaveResult` stay so
+ * existing voice callers and tests keep their seam.
  */
 export function applyVoiceNumber(args: {
   cells: LocalCells;
@@ -174,36 +166,14 @@ export function applyVoiceNumber(args: {
   recordedAt: string;
   rowCount?: number;
 }): VoiceSaveResult {
-  const rowCount = args.rowCount ?? args.cells.length;
-  const { focused, value, skipProduct, recordedAt } = args;
-  let cells = args.cells.map((row, rowIndex) => rowIndex === focused.row
-    ? { ...row, [focused.field]: appendCell(row[focused.field], { state: 'value', value, recordedAt }) }
-    : row);
-  const lastIndex = rowCount * FIELDS.length - 1;
-  const index = focused.row * FIELDS.length + FIELDS.indexOf(focused.field);
-
-  if (skipProduct && focused.field === 'temp') {
-    cells = cells.map((row, rowIndex) => rowIndex === focused.row
-      ? { ...row, product: appendCell(row.product, { state: 'empty', recordedAt }) }
-      : row);
-    if (focused.row < rowCount - 1) {
-      return {
-        cells,
-        nextFocus: { row: focused.row + 1, field: 'temp' },
-        status: 'Temperature saved on this phone, product marked empty. Next row selected.',
-      };
-    }
-    return {
-      cells,
-      nextFocus: { row: focused.row, field: 'product' },
-      status: 'Temperature saved on this phone, product marked empty. All 50 rows are complete.',
-    };
-  }
-
-  if (index < lastIndex) {
-    return { cells, nextFocus: cellAt(index + 1, rowCount), status: 'Reading saved on this phone. Next cell selected.' };
-  }
-  return { cells, nextFocus: focused, status: 'Reading saved on this phone. All 50 rows are complete.' };
+  return applyManualReading({
+    cells: args.cells,
+    focused: args.focused,
+    reading: args.value,
+    skipProduct: args.skipProduct,
+    recordedAt: args.recordedAt,
+    rowCount: args.rowCount,
+  });
 }
 
 export interface RejectOscillatorLike {

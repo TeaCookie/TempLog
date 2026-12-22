@@ -8,6 +8,8 @@ import { applyEmailVerificationLink, cancelPrimaryEnrollmentSession, completePas
 import { SmsEnrollmentForm, type SmsEnrollmentKind } from './SmsEnrollmentForm';
 import { PASSWORD_RESET_LINK_GUIDANCE_MESSAGE, parsePasswordResetLink, PasswordResetLinkError } from './password-reset';
 import { ReadingForm } from './readings/ReadingForm';
+import { GraphPrototypes } from './prototypes/GraphPrototypes';
+import { isPrototypePath } from './prototypes/routing';
 
 function App() {
   const [status, setStatus] = React.useState('Checking local services…');
@@ -409,8 +411,10 @@ function App() {
   );
 }
 
+// /prototypes (issue #147) is a standalone fake-data surface: no auth
+// observer, no session wiring, and no link from production navigation.
 createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <App />
+    {isPrototypePath(window.location.pathname) ? <GraphPrototypes /> : <App />}
   </React.StrictMode>,
 );

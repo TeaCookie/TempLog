@@ -24,7 +24,7 @@ export type RewrapApi = {
   request<T>(path: string, init?: RequestInit): Promise<T>;
 };
 
-export type RewrapKind = 'onboarding' | 'removal' | 'recovery' | 'migration';
+export type RewrapKind = 'onboarding' | 'removal' | 'recovery' | 'migration' | 'reset-key';
 
 export type RetainedSessionRecord = { id: string; envelope: EncryptedSession };
 

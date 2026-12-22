@@ -10,9 +10,12 @@ import {
   computeKeyId,
   createManagerIdentity,
   getCurrentIdentityForUser,
+  getLatestKeyResetForUser,
   getRewrapOperation,
   isValidKeyEnvelope,
+  listAwaitingRewrapResets,
   listCurrentManagerIdentities,
+  listRewrapOperationsForIdentity,
   listStagedWrapsForManager,
   prepareRewrapOperation,
   recordRewrapVerification,
@@ -377,6 +380,67 @@ export function createReadingsRouter(
   };
   router.put('/manager-identity/recovery-rotation', requireManager, ensureSchema, rotateAfterRecovery);
   router.put('/admin-key/recovery-rotation', requireManager, ensureSchema, rotateAfterRecovery);
+
+  // Manager key-reset status (issue #144): the recovered manager reads
+  // their own latest reset at unlock (pending-rewrap notice); the reset
+  // itself is requested from POST /api/accounts/:uid/reset-key.
+  router.get('/manager-identity/reset-status', requireManager, ensureSchema, async (request, response) => {
+    try {
+      const reset = await getLatestKeyResetForUser(pool, request.authUser!.uid);
+      response.set('Cache-Control', 'no-store').json({
+        reset: reset ? {
+          id: reset.id, firebaseUid: reset.firebaseUid,
+          displacedManagerIdentityId: reset.displacedManagerIdentityId,
+          status: reset.status, requestedBy: reset.requestedBy,
+          rewrapOperationId: reset.rewrapOperationId,
+          createdAt: reset.createdAt, completedAt: reset.completedAt,
+        } : null,
+      });
+    } catch { response.status(503).json({ error: 'Could not load the key reset status' }); }
+  });
+
+  // Resets awaiting the owner's recovery rewrap (issue #144): owner-only
+  // discovery for the automatic background rewrap at owner unlock.
+  router.get('/rewrap/reset-rewraps', requireManager, ensureSchema, async (request, response) => {
+    if (!request.authUser?.isOwner) {
+      response.status(403).json({ error: 'Only the designated owner can run a recovery rewrap' });
+      return;
+    }
+    try {
+      const resets = await listAwaitingRewrapResets(pool);
+      response.set('Cache-Control', 'no-store').json({
+        resets: resets.map(reset => ({
+          id: reset.id, firebaseUid: reset.firebaseUid,
+          newManagerIdentityId: reset.newManagerIdentityId,
+          displacedManagerIdentityId: reset.displacedManagerIdentityId,
+          status: reset.status,
+        })),
+      });
+    } catch { response.status(503).json({ error: 'Could not load pending key resets' }); }
+  });
+
+  // Pending-rewrap discovery (issue #144): operations targeting one
+  // identity, for the target manager's unlock-time verification and the
+  // owner's automatic resume. A manager lists only their own identity;
+  // the designated owner may list any (to resume what they initiated).
+  router.get('/rewrap/operations', requireManager, ensureSchema, async (request, response) => {
+    try {
+      const managerIdentityId = request.query.managerIdentityId;
+      if (typeof managerIdentityId !== 'string' || !managerIdentityId) {
+        response.status(400).json({ error: 'A managerIdentityId query parameter is required' });
+        return;
+      }
+      if (!request.authUser?.isOwner) {
+        const ownIdentity = await getCurrentIdentityForUser(pool, request.authUser!.uid);
+        if (!ownIdentity || ownIdentity.managerIdentityId !== managerIdentityId) {
+          response.status(403).json({ error: 'A manager may list only their own pending rewraps' });
+          return;
+        }
+      }
+      const operations = await listRewrapOperationsForIdentity(pool, managerIdentityId);
+      response.set('Cache-Control', 'no-store').json({ operations });
+    } catch (error) { handleServiceError(error, response, 'Could not list rewrap operations'); }
+  });
 
   router.post('/rewrap/operations', requireManager, ensureSchema, async (request, response) => {
     try {

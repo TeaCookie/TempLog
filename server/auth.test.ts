@@ -20,6 +20,37 @@ const database = {
       const user = roles.get(String(values[0]));
       return { rows: user?.active ? [{ role: user.role, is_owner: user.isOwner ?? false, active_recorder_auth_time: recorderStamps.get(String(values[0])) ?? null }] : [], rowCount: user?.active ? 1 : 0 };
     }
+    // Issue #144 account endpoints.
+    if (sql.includes('FROM app_users ORDER BY email')) {
+      const rows = [...roles.entries()]
+        .map(([firebase_uid, user]) => ({ firebase_uid, email: user.email, role: user.role, is_owner: user.isOwner ?? false, active: user.active, created_at: new Date() }))
+        .sort((a, b) => a.email.localeCompare(b.email));
+      return { rows, rowCount: rows.length };
+    }
+    if (sql.includes('SELECT firebase_uid, email, role, is_owner, active, created_at FROM app_users')) {
+      const user = roles.get(String(values[0]));
+      return user
+        ? { rows: [{ firebase_uid: values[0], email: user.email, role: user.role, is_owner: user.isOwner ?? false, active: user.active, created_at: new Date() }], rowCount: 1 }
+        : { rows: [], rowCount: 0 };
+    }
+    if (sql.includes('/* account-disable */')) {
+      const user = roles.get(String(values[0]));
+      recorderStamps.delete(String(values[0]));
+      if (user?.active) { user.active = false; return { rows: [{ firebase_uid: values[0] }], rowCount: 1 }; }
+      return { rows: [], rowCount: 0 };
+    }
+    if (sql.includes('/* account-enable */')) {
+      const user = roles.get(String(values[0]));
+      if (user && !user.active) { user.active = true; return { rows: [{ firebase_uid: values[0] }], rowCount: 1 }; }
+      return { rows: [], rowCount: 0 };
+    }
+    if (sql.includes('DELETE FROM app_users')) {
+      const existed = roles.delete(String(values[0]));
+      return { rows: existed ? [{ firebase_uid: values[0] }] : [], rowCount: existed ? 1 : 0 };
+    }
+    if (sql.includes('manager_identities') || sql.includes('manager_key_resets')) {
+      return { rows: [], rowCount: 1 };
+    }
     if (sql.includes('/* disable-recorder */')) {
       const user = roles.get(String(values[0]));
       recorderStamps.delete(String(values[0]));
@@ -178,11 +209,11 @@ test('recorders cannot create or disable recorder accounts', async () => {
   assert.equal(response.status, 403);
   assert.equal((await fetch(`${baseUrl}/api/recorders/other/disable`, { method: 'POST', headers: { Authorization: `Bearer ${recorder}` } })).status, 403);
 });
-test('manager can disable a recorder but cannot disable a manager', async () => {
+test('manager can disable a recorder but cannot disable a manager; disable is reversible (#144)', async () => {
   const manager = await login('manager@example.test', 'manager-password');
   const recorder = await login('recorder@example.test', 'recorder-password');
   assert.equal((await get('/api/auth/me', recorder)).status, 200);
-  assert.equal((await fetch(`${baseUrl}/api/recorders/recorder@example.test/disable`, { method: 'POST', headers: { Authorization: `Bearer ${manager}` } })).status, 204);
+  assert.equal((await fetch(`${baseUrl}/api/accounts/recorder@example.test/disable`, { method: 'POST', headers: { Authorization: `Bearer ${manager}` } })).status, 204);
   // Disabling ends every session, including the active recorder device
   // session: the old token verifies as signed out (401), not just blocked.
   assert.equal((await get('/api/auth/me', recorder)).status, 401);
@@ -193,16 +224,24 @@ test('manager can disable a recorder but cannot disable a manager', async () => 
     body: JSON.stringify({ deviceId: '123e4567-e89b-42d3-a456-426614174000', snapshotVersion: 3, envelope }),
   });
   assert.equal(pendingUpload.status, 401);
-  // The password was reset: the old password can no longer sign in.
-  const oldPassword = await fetch(`${baseUrl}/api/auth/login`, {
+  // While disabled the preserved password cannot sign in...
+  const whileDisabled = await fetch(`${baseUrl}/api/auth/login`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ email: 'recorder@example.test', password: 'recorder-password' }),
   });
-  assert.equal(oldPassword.status, 401);
-  // Disabling again finds no active recorder, and managers cannot be disabled here.
-  assert.equal((await fetch(`${baseUrl}/api/recorders/recorder@example.test/disable`, { method: 'POST', headers: { Authorization: `Bearer ${manager}` } })).status, 404);
-  assert.equal((await fetch(`${baseUrl}/api/recorders/manager@example.test/disable`, { method: 'POST', headers: { Authorization: `Bearer ${manager}` } })).status, 404);
+  assert.equal(whileDisabled.status, 401);
+  // ...and re-enabling fully restores it (credentials were preserved).
+  assert.equal((await fetch(`${baseUrl}/api/accounts/recorder@example.test/enable`, { method: 'POST', headers: { Authorization: `Bearer ${manager}` } })).status, 204);
+  const restored = await login('recorder@example.test', 'recorder-password');
+  assert.equal((await get('/api/auth/me', restored)).status, 200);
+  // Disabling again works; a second disable finds no active account.
+  assert.equal((await fetch(`${baseUrl}/api/accounts/recorder@example.test/disable`, { method: 'POST', headers: { Authorization: `Bearer ${manager}` } })).status, 204);
+  assert.equal((await fetch(`${baseUrl}/api/accounts/recorder@example.test/disable`, { method: 'POST', headers: { Authorization: `Bearer ${manager}` } })).status, 404);
+  // The legacy recorder-disable path shares the matrix: managers are refused.
+  assert.equal((await fetch(`${baseUrl}/api/recorders/manager@example.test/disable`, { method: 'POST', headers: { Authorization: `Bearer ${manager}` } })).status, 403);
   assert.equal((await get('/api/auth/me', manager)).status, 200);
+  // Leave the fixture recorder enabled for later tests that sign in as it.
+  assert.equal((await fetch(`${baseUrl}/api/accounts/recorder@example.test/enable`, { method: 'POST', headers: { Authorization: `Bearer ${manager}` } })).status, 204);
 });
 test('fake sign-in retains the 16-hour and UTC-day session limits', async () => {
   let now = 0;
@@ -248,8 +287,8 @@ test('only the designated owner can create managers from the UI (#134 follow-up)
 
   // A non-owner manager cannot appoint managers — only the owner can.
   const managerToken = await login('manager@example.test', 'manager-password');
-  // A recorder (freshly created: the fixture recorder's password was reset
-  // by the disable tests above) is rejected by the manager gate too.
+  // A recorder (freshly created, independent of the fixture recorder in
+  // the disable tests above) is rejected by the manager gate too.
   const gateRecorder = await fetch(`${baseUrl}/api/recorders`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${managerToken}`, 'Content-Type': 'application/json' },

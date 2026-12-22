@@ -28,6 +28,8 @@ import {
 } from './data-export';
 import { isSessionPayload } from './history-graph';
 import { fetchDecryptedLayouts } from './layout-store';
+import { formatBackfillProvenance } from './backfill';
+import { ManagerBackfillForm } from './ManagerBackfillForm';
 import { resolveRowDoor, type LayoutVersion } from './layouts';
 import {
   type DoorIdResolver,
@@ -39,6 +41,20 @@ import {
   type HourlyPoint,
   type HourlySessionInput,
 } from './hourly-view';
+import {
+  buildDayGrids,
+  clampPrintDayRange,
+  type DayGridDay,
+} from './day-grid';
+import { PrintDayGrids } from './DayGridPrint';
+import {
+  clampHistoryRange,
+  dateRangeToMs,
+  decryptInChunks,
+  formatUtcDateInput,
+  historySessionsPath,
+  parseUtcDateInput,
+} from './history-graph';
 
 type EncryptedSessionRecord = {
   id: string; accountId: string; deviceId: string; hourSlot: string;
@@ -68,6 +84,12 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const [view, setView] = React.useState<'exact' | 'hourly'>('exact');
   const [tableField, setTableField] = React.useState<ReadingField>('temp');
   const [hourlyRow, setHourlyRow] = React.useState(1);
+  const [printFrom, setPrintFrom] = React.useState(() => new Date().toISOString().slice(0, 10));
+  const [printTo, setPrintTo] = React.useState(() => new Date().toISOString().slice(0, 10));
+  const [printGrids, setPrintGrids] = React.useState<DayGridDay[]>([]);
+  const [printRangeKey, setPrintRangeKey] = React.useState('');
+  const [printLoading, setPrintLoading] = React.useState(false);
+  const [printStatus, setPrintStatus] = React.useState('');
   // #29 highlighting resolves doors through the #28 layouts loaded below
   // unless the caller supplied its own resolver.
   const effectiveResolveDoorId: DoorIdResolver = resolveDoorId
@@ -97,7 +119,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
         .filter((day): day is string => day !== null)
         .sort()
         .pop();
-      if (latestDay) { setGraphDay(latestDay); setTableDay(latestDay); }
+      if (latestDay) { setGraphDay(latestDay); setTableDay(latestDay); setPrintFrom(latestDay); setPrintTo(latestDay); }
       // Join current void annotations at presentation time. The list payload
       // carries them; fall back to the per-session endpoint for older servers.
       const initialVoids: Record<string, VoidAnnotation[]> = {};
@@ -179,8 +201,11 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
           headers: { Authorization: 'Bearer ' + token, ...(init?.headers ?? {}) },
           cache: 'no-store',
         });
-        const result = await response.json() as { error?: string };
+        const result = await response.json() as { error?: string; operation?: unknown };
         if (!response.ok) throw new Error(result.error ?? 'Request failed.');
+        // The readings router wraps operations as { operation }; the
+        // rewrap client expects the bare summary (issue #144 adapter fix).
+        if (result.operation !== undefined && !(result as { state?: unknown }).state) return result.operation as T;
         return result as T;
       },
     };
@@ -213,6 +238,107 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
     }
   }
 
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  function handlePrintFromChange(value: string) {
+    setPrintFrom(value);
+    const fromMs = parseUtcDateInput(value);
+    const toMs = parseUtcDateInput(printTo);
+    if (fromMs !== null && toMs !== null && toMs - fromMs > 6 * DAY_MS) {
+      setPrintTo(formatUtcDateInput(fromMs + 6 * DAY_MS));
+    }
+  }
+  function handlePrintToChange(value: string) {
+    setPrintTo(value);
+    const fromMs = parseUtcDateInput(printFrom);
+    const toMs = parseUtcDateInput(value);
+    if (fromMs !== null && toMs !== null && toMs - fromMs > 6 * DAY_MS) {
+      setPrintTo(formatUtcDateInput(fromMs + 6 * DAY_MS));
+    }
+  }
+
+  async function loadPrintRange() {
+    const requested = dateRangeToMs(printFrom, printTo);
+    if (!requested) {
+      setPrintStatus('Choose a valid date range with the from date on or before the to date.');
+      return;
+    }
+    const range = clampHistoryRange(requested.fromMs, requested.toMs, Date.now());
+    const clamped = clampPrintDayRange(printFrom, printTo);
+    if (range.fromMs >= range.toMs || clamped.days.length === 0) {
+      setPrintStatus('That range is outside the retained history, so there is nothing to print.');
+      return;
+    }
+    setPrintLoading(true);
+    setPrintStatus('');
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Your sign-in has expired.');
+      const response = await fetch(historySessionsPath(range, managerIdentityId), {
+        headers: { Authorization: 'Bearer ' + token },
+        cache: 'no-store',
+      });
+      const result = await response.json() as { sessions?: EncryptedSessionRecord[]; error?: string };
+      if (!response.ok || !Array.isArray(result.sessions)) throw new Error(result.error ?? 'Could not load encrypted sessions for the range.');
+      const decrypted = await decryptInChunks(result.sessions, async record => {
+        const payload = await decryptSession(record.envelope, privateKeyPem, managerIdentityId ? { managerIdentityId } : undefined);
+        return isSessionPayload(payload) && payload.hourSlot === record.hourSlot ? { record, payload } : null;
+      });
+      const valid = decrypted.filter((item): item is { record: EncryptedSessionRecord; payload: SessionPayload } => item !== null);
+      const inputs = await Promise.all(valid.map(async ({ record, payload }) => {
+        let voids: VoidAnnotation[] | undefined = record.voids;
+        if (!Array.isArray(voids)) {
+          try {
+            const voidsResponse = await fetch(`/api/sessions/${record.id}/cells/voids`, { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' });
+            const voidsResult = await voidsResponse.json() as { voids?: VoidAnnotation[] };
+            voids = voidsResponse.ok && Array.isArray(voidsResult.voids) ? voidsResult.voids : [];
+          } catch { voids = []; }
+        }
+        return { sessionId: record.id, hourSlot: record.hourSlot, payload, voids: voidKeySet(voids) };
+      }));
+      let effectiveLayouts = layouts;
+      let layoutNote = '';
+      if (effectiveLayouts.length === 0) {
+        try {
+          const loadedLayouts = await fetchDecryptedLayouts(makeApi(token), { privateKeyPem, managerIdentityId });
+          effectiveLayouts = loadedLayouts.layouts;
+          setLayouts(loadedLayouts.layouts);
+          if (loadedLayouts.failed > 0) layoutNote = ' ' + loadedLayouts.failed + ' layout version(s) could not be decrypted.';
+        } catch {
+          layoutNote = ' Layouts could not be loaded, so rows are shown by number only.';
+        }
+      }
+      const grids = buildDayGrids(inputs, effectiveLayouts, { fromDay: printFrom, toDay: printTo });
+      setPrintGrids(grids);
+      setPrintRangeKey(`${printFrom}/${printTo}`);
+      const failed = result.sessions.length - valid.length;
+      setPrintStatus(
+        (valid.length + ' of ' + result.sessions.length + ' sessions decrypted in range. ' +
+          grids.length + ' day' + (grids.length === 1 ? '' : 's') + ' ready to print or export.' +
+          (failed > 0 ? ' ' + failed + ' could not be decrypted; those cells show as not recorded.' : '')) +
+        layoutNote +
+        (clamped.clamped ? ' Range limited to 7 days inside the retained history.' : ''),
+      );
+    } catch (error) {
+      setPrintStatus(error instanceof Error ? error.message : 'Could not load the print range.');
+    } finally { setPrintLoading(false); }
+  }
+
+  const activePrintGrids = printRangeKey === `${printFrom}/${printTo}` ? printGrids : [];
+
+  async function downloadExcel() {
+    if (activePrintGrids.length === 0) {
+      setPrintStatus('Load the print range first.');
+      return;
+    }
+    try {
+      const { downloadDayGridExcel } = await import('./day-grid-excel');
+      await downloadDayGridExcel(activePrintGrids);
+      setPrintStatus(`Exported ${activePrintGrids.length} day${activePrintGrids.length === 1 ? '' : 's'} as Excel on this device. Nothing was sent to the server.`);
+    } catch (error) {
+      setPrintStatus(error instanceof Error ? error.message : 'Could not export the Excel workbook.');
+    }
+  }
+
   async function rewrapForAllManagers() {
     if (!managerIdentityId || rewrapping) return;
     setRewrapping(true);
@@ -227,8 +353,9 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
             headers: { Authorization: 'Bearer ' + token, ...(init?.headers ?? {}) },
             cache: 'no-store',
           });
-          const result = await response.json() as { error?: string };
+          const result = await response.json() as { error?: string; operation?: unknown };
           if (!response.ok) throw new Error(result.error ?? 'Rewrap request failed.');
+          if (result.operation !== undefined && !(result as { state?: unknown }).state) return result.operation as T;
           return result as T;
         },
       };
@@ -314,6 +441,39 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
         <button type="button" disabled={loading || sessions.length === 0} title={sessions.length === 0 ? 'Load and decrypt sessions first' : 'Download the decrypted sessions loaded on this device'} onClick={() => exportDecrypted('csv')}>Export CSV</button>
         <button type="button" disabled={loading || sessions.length === 0} title={sessions.length === 0 ? 'Load and decrypt sessions first' : 'Download the decrypted sessions loaded on this device'} onClick={() => exportDecrypted('json')}>Export JSON</button>
       </div>
+      <section className="print-controls" aria-label="Print and Excel by day">
+        <h3>Print / Excel by day</h3>
+        <p>Pick up to 7 days (one landscape page or sheet per day). The range is fetched and decrypted on this device only; print uses your browser dialog (Save as PDF), Excel downloads a formatted workbook. The bottom initials row is left blank for pen initials.</p>
+        <div className="day-graph-controls">
+          <label htmlFor="print-from">From</label>
+          <input
+            id="print-from"
+            type="date"
+            value={printFrom}
+            min={formatUtcDateInput(Date.now() - 90 * DAY_MS)}
+            max={new Date().toISOString().slice(0, 10)}
+            onChange={event => handlePrintFromChange(event.target.value)}
+          />
+          <label htmlFor="print-to">To</label>
+          <input
+            id="print-to"
+            type="date"
+            value={printTo}
+            min={formatUtcDateInput(Date.now() - 90 * DAY_MS)}
+            max={new Date().toISOString().slice(0, 10)}
+            onChange={event => handlePrintToChange(event.target.value)}
+          />
+        </div>
+        <div className="toolbar-row">
+          <button type="button" disabled={printLoading} onClick={() => void loadPrintRange()}>{printLoading ? 'Loading range...' : 'Load print range'}</button>
+          <button type="button" disabled={printLoading || activePrintGrids.length === 0} title={activePrintGrids.length === 0 ? 'Load the print range first' : 'Open the browser print dialog (one landscape page per day)'} onClick={() => window.print()}>Print readings</button>
+          <button type="button" disabled={printLoading || activePrintGrids.length === 0} title={activePrintGrids.length === 0 ? 'Load the print range first' : 'Download a formatted Excel workbook, one sheet per day'} onClick={() => void downloadExcel()}>Export Excel</button>
+        </div>
+        {printGrids.length > 0 && activePrintGrids.length === 0 && (
+          <p>Range changed — load the print range again to update the print and Excel grids.</p>
+        )}
+        <p role="status">{printStatus}</p>
+      </section>
       {managerIdentityId && (
         <button type="button" disabled={rewrapping} onClick={() => void rewrapForAllManagers()}>
           {rewrapping ? 'Rewrapping…' : 'Rewrap retained sessions for all current managers (owner)'}
@@ -330,6 +490,10 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
         </select>
       </p>
       <p role="status">{status}</p>
+      <ManagerBackfillForm
+        existingHourSlots={sessions.map(({ record }) => record.hourSlot)}
+        onSubmitted={() => void loadSessions()}
+      />
       <section className="day-graph" aria-label="Day graph for chosen row">
         <h3>Day graph for chosen row (exact view)</h3>
         <p>Temp and product lines for one row over one UTC day. Exact view shows every reading, including readings from two recorders in the same hour. Voided readings stay visible but faded and excluded; empty product is distinct from missed.</p>
@@ -425,22 +589,26 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       {view === 'hourly' && (
         <section aria-label="Hourly view">
           <h3>Hourly view — row {hourlyRow}</h3>
-          <p>Latest reading per hour. Empty means the cooler was marked empty; Gap (missed) means no reading was recorded for that hour.</p>
+          <p>Latest reading per hour. Empty means the cooler was marked empty; Gap (missed) means no reading was recorded for that hour. Highlighted hours were backfilled from paper by a manager.</p>
           {hourlySeries.length === 0 ? (
             <p>No sessions loaded yet. Load sessions to see the hourly view.</p>
           ) : (
             <ol>
               {hourlySeries.map(row => (
-                <li key={row.hourSlot} data-hour-slot={row.hourSlot}>
+                <li key={row.hourSlot} data-hour-slot={row.hourSlot} className={row.backfilled ? 'hourly-backfilled' : undefined}>
                   {new Date(row.hourSlot).toLocaleString()}
                   {' · '}Temp: <span data-kind={row.temp.kind} className={row.temp.kind === 'gap' ? 'hourly-gap' : undefined} style={hourlyPointStyle(row.temp)}>{formatHourlyPoint(row.temp)}</span>
                   {' · '}Product: <span data-kind={row.product.kind} className={row.product.kind === 'gap' ? 'hourly-gap' : undefined} style={hourlyPointStyle(row.product)}>{formatHourlyPoint(row.product)}</span>
+                  {row.backfilled && (
+                    <span data-backfill="true"> · {row.backfill ? formatBackfillProvenance(row.backfill) : 'Backfilled from paper'}</span>
+                  )}
                 </li>
               ))}
             </ol>
           )}
         </section>
       )}
+      <PrintDayGrids grids={activePrintGrids} />
     </section>
   );
 }

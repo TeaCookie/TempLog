@@ -10,8 +10,9 @@ import type {
  * validation, cell updates, focus movement, and manual save/advance rules.
  * No React, storage, or network access lives here, so every rule is unit
  * testable. The status strings are the recorder-facing messages the form
- * has always shown; the voice path keeps its own frozen implementation in
- * voice-entry.ts (`applyVoiceNumber`, issue #19) and mirrors these rules.
+ * has always shown; the voice path (`applyVoiceNumber` in voice-entry.ts,
+ * issue #19) delegates to `applyManualReading` here so both entry modes
+ * share one save/advance implementation.
  */
 
 export const ROW_COUNT = 50;

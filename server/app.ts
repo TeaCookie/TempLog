@@ -10,6 +10,13 @@ import { createSecurityRouter } from './security/router.js';
 import { createAuthService, type AuthService, type AuthUser, type UserRole } from './auth.js';
 import { createMailProviderFromEnv, type MailProvider } from './mail.js';
 import { ensureSecurityEventSchema, recordSecurityEvent, type SecurityEventInput } from './security-events.js';
+import {
+  IdentityServiceError,
+  getLatestKeyResetForUser,
+  requestManagerKeyReset,
+  retireManagerIdentityForUser,
+  type ManagerKeyResetRecord,
+} from './manager-identities.js';
 
 const { Pool } = pg;
 export const pool = new Pool({ connectionString: process.env.DATABASE_URL });
@@ -153,6 +160,7 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
   }));
   const sessionsRouter = createSessionsRouter(database, requireManagerUser, requireRole(auth, database, 'recorder'), () => clock.now(), {
     onSessionArrival: async (sessionId) => { await notifyManagerNewUpload(database, sessionId, pushDeps); },
+    recordAuditEvent: recordEventBestEffort,
   });
   app.use('/api/sessions', sessionsRouter);
   // Encrypted layout versions (#28): manager-only at both mounts; recorder
@@ -321,21 +329,186 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
       response.status(500).json({ error: 'Could not create manager account' });
     }
   });
-  app.post('/api/recorders/:uid/disable', requireManagerUser, async (request, response) => {
-    const uid = Array.isArray(request.params.uid) ? request.params.uid[0] : request.params.uid;
+  // Account management (issue #144): one account list for managers and
+  // above, with reversible disable/re-enable, permanent delete, and the
+  // owner-only manager key reset. The permission matrix is enforced
+  // server-side on every action: managers act on recorders only, the
+  // owner also acts on managers, nobody acts on their own account, and
+  // non-owner managers never act on the owner account. Disabling only
+  // blocks sign-in (credentials, phone enrollment, crypto identity, and
+  // signed-directory presence are preserved); deleting removes the auth
+  // user and app_users row (retiring a manager identity) while retained
+  // sessions stay attributed to the old UID.
+  type AccountRow = { firebase_uid: string; email: string; role: UserRole; is_owner: boolean; active: boolean; created_at?: string | Date | null };
+  const accountJson = (row: AccountRow) => ({
+    uid: row.firebase_uid,
+    email: row.email,
+    role: row.role,
+    isOwner: row.is_owner === true,
+    active: row.active === true,
+    // Extensible status (issue #144): pending-enrollment states attach
+    // here later without reshaping the response.
+    status: row.active === true ? 'active' : 'disabled',
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
+  });
+  const ACCOUNT_COLUMNS = 'firebase_uid, email, role, is_owner, active, created_at';
+  const loadAccount = async (uid: string): Promise<AccountRow | null> => {
+    const result = await database.query<AccountRow>(
+      `SELECT ${ACCOUNT_COLUMNS} FROM app_users WHERE firebase_uid = $1`, [uid],
+    );
+    return result.rows[0] ?? null;
+  };
+  const accountParam = (request: Request): string =>
+    Array.isArray(request.params.uid) ? request.params.uid[0] : request.params.uid;
+  const authorizeAccountAction = (request: Request, target: AccountRow): { status: number; error: string } | null => {
+    const actor = request.authUser!;
+    if (actor.uid === target.firebase_uid) {
+      return { status: 403, error: 'You cannot act on your own account' };
+    }
+    if (target.is_owner === true) {
+      return { status: 403, error: 'The designated owner account cannot be modified' };
+    }
+    if (target.role === 'manager' && !actor.isOwner) {
+      return { status: 403, error: 'Only the designated owner can manage manager accounts' };
+    }
+    return null;
+  };
+  const resetKeyJson = (reset: ManagerKeyResetRecord) => ({
+    id: reset.id,
+    firebaseUid: reset.firebaseUid,
+    displacedManagerIdentityId: reset.displacedManagerIdentityId,
+    status: reset.status,
+    requestedBy: reset.requestedBy,
+    rewrapOperationId: reset.rewrapOperationId,
+    createdAt: reset.createdAt,
+    completedAt: reset.completedAt,
+  });
+  app.get('/api/accounts', requireManagerUser, async (_request, response) => {
     try {
-      // Disable and reset (issue #31): deactivating the row rejects every
-      // later request (including pending uploads) at requireUser, clearing
-      // active_recorder_auth_time ends the active recorder device session
-      // stamp, and the auth provider reset ends its sign-in sessions and
-      // replaces the password and phone credentials.
-      const result = await database.query(`UPDATE app_users /* disable-recorder */
+      const result = await database.query<AccountRow>(
+        `SELECT ${ACCOUNT_COLUMNS} FROM app_users ORDER BY email ASC`,
+      );
+      response.set('Cache-Control', 'no-store').json({ accounts: result.rows.map(accountJson) });
+    } catch { response.status(503).json({ error: 'Could not load accounts' }); }
+  });
+  const handleDisableAccount: RequestHandler = async (request, response) => {
+    const uid = accountParam(request);
+    try {
+      const target = await loadAccount(uid);
+      if (!target) { response.status(404).json({ error: 'Account not found' }); return; }
+      const denied = authorizeAccountAction(request, target);
+      if (denied) { response.status(denied.status).json({ error: denied.error }); return; }
+      // Reversible disable (issue #144): deactivating the row rejects
+      // every later request (including pending uploads) at requireUser,
+      // clearing active_recorder_auth_time ends the active recorder
+      // device session stamp, and the auth provider blocks sign-in and
+      // revokes sessions while preserving credentials and phone.
+      const result = await database.query(`UPDATE app_users /* account-disable */
         SET active=FALSE, active_recorder_auth_time=NULL, updated_at=NOW()
-        WHERE firebase_uid=$1 AND role='recorder' AND active=TRUE RETURNING firebase_uid`, [uid]);
-      if (!result.rowCount) { response.status(404).json({ error: 'Active recorder account not found' }); return; }
-      await auth.disableRecorder?.(uid);
+        WHERE firebase_uid=$1 AND active=TRUE RETURNING firebase_uid`, [uid]);
+      if (!result.rowCount) { response.status(404).json({ error: 'Active account not found' }); return; }
+      await (auth.disableAccount ?? auth.disableRecorder)?.(uid);
+      await recordEventBestEffort({
+        actorUid: request.authUser!.uid, actorEmail: request.authUser!.email,
+        targetUid: uid, action: 'account.disabled', outcome: 'success',
+      });
       response.status(204).end();
-    } catch { response.status(503).json({ error: 'Could not disable recorder account' }); }
+    } catch { response.status(503).json({ error: 'Could not disable account' }); }
+  };
+  app.post('/api/accounts/:uid/disable', requireManagerUser, handleDisableAccount);
+  // Legacy recorder-disable path (:uid/disable on /api/recorders) keeps
+  // working with the new reversible semantics and permission matrix.
+  app.post('/api/recorders/:uid/disable', requireManagerUser, handleDisableAccount);
+  app.post('/api/accounts/:uid/enable', requireManagerUser, async (request, response) => {
+    const uid = accountParam(request);
+    try {
+      const target = await loadAccount(uid);
+      if (!target) { response.status(404).json({ error: 'Account not found' }); return; }
+      const denied = authorizeAccountAction(request, target);
+      if (denied) { response.status(denied.status).json({ error: denied.error }); return; }
+      const result = await database.query(`UPDATE app_users /* account-enable */
+        SET active=TRUE, updated_at=NOW()
+        WHERE firebase_uid=$1 AND active=FALSE RETURNING firebase_uid`, [uid]);
+      if (!result.rowCount) { response.status(404).json({ error: 'Disabled account not found' }); return; }
+      await auth.enableAccount?.(uid);
+      await recordEventBestEffort({
+        actorUid: request.authUser!.uid, actorEmail: request.authUser!.email,
+        targetUid: uid, action: 'account.enabled', outcome: 'success',
+      });
+      response.status(204).end();
+    } catch { response.status(503).json({ error: 'Could not enable account' }); }
+  });
+  app.delete('/api/accounts/:uid', requireManagerUser, async (request, response) => {
+    const uid = accountParam(request);
+    try {
+      const target = await loadAccount(uid);
+      if (!target) { response.status(404).json({ error: 'Account not found' }); return; }
+      const denied = authorizeAccountAction(request, target);
+      if (denied) { response.status(denied.status).json({ error: denied.error }); return; }
+      // Typed confirmation (issue #144): when the client supplies the
+      // confirmation email it must match the target account exactly.
+      const body = request.body as { confirmEmail?: unknown } | undefined;
+      if (body?.confirmEmail !== undefined && body.confirmEmail !== target.email) {
+        response.status(400).json({ error: 'Type the account email exactly to confirm deletion' });
+        return;
+      }
+      const result = await database.query(
+        'DELETE FROM app_users WHERE firebase_uid = $1 RETURNING firebase_uid', [uid],
+      );
+      if (!result.rowCount) { response.status(404).json({ error: 'Account not found' }); return; }
+      // Deleting a manager retires the crypto identity so the signed
+      // directory no longer offers its key. Uploaded sessions are
+      // retained untouched, still attributed to the old UID.
+      if (target.role === 'manager') {
+        await retireManagerIdentityForUser(database, uid).catch((error) => {
+          console.error('Failed to retire manager identity on account delete', error);
+        });
+      }
+      try {
+        await (auth.deleteAccount ?? auth.deleteRecorder)?.(uid);
+      } catch (error) {
+        // The app account is already gone (sign-in now fails the active
+        // role check server-side); an orphaned provider user whose
+        // deletion failed is logged, not silently swallowed.
+        console.error(`Failed to delete auth user ${uid} on account delete`, error);
+      }
+      await recordEventBestEffort({
+        actorUid: request.authUser!.uid, actorEmail: request.authUser!.email,
+        targetUid: uid, action: 'account.deleted', outcome: 'success',
+      });
+      response.status(204).end();
+    } catch { response.status(503).json({ error: 'Could not delete account' }); }
+  });
+  app.post('/api/accounts/:uid/reset-key', requireManagerUser, async (request, response) => {
+    const uid = accountParam(request);
+    if (!request.authUser?.isOwner) {
+      response.status(403).json({ error: 'Only the designated owner can reset a manager key' });
+      return;
+    }
+    try {
+      const { reset, created } = await requestManagerKeyReset(database, request.authUser.uid, uid);
+      response.status(created ? 201 : 200).set('Cache-Control', 'no-store').json({ reset: resetKeyJson(reset) });
+    } catch (error) {
+      if (error instanceof IdentityServiceError) {
+        response.status(error.status).json({ error: error.message });
+        return;
+      }
+      response.status(503).json({ error: 'Could not reset the manager key' });
+    }
+  });
+  app.get('/api/accounts/:uid/reset-key', requireManagerUser, async (request, response) => {
+    const uid = accountParam(request);
+    const actor = request.authUser!;
+    // The recovered manager reads their own reset state at unlock; the
+    // owner reads any manager's. Other managers are refused.
+    if (actor.uid !== uid && !actor.isOwner) {
+      response.status(403).json({ error: 'Only the account owner or the designated owner can view this key reset' });
+      return;
+    }
+    try {
+      const reset = await getLatestKeyResetForUser(database, uid);
+      response.set('Cache-Control', 'no-store').json({ reset: reset ? resetKeyJson(reset) : null });
+    } catch { response.status(503).json({ error: 'Could not load the key reset status' }); }
   });
   app.get('/api/health', async (_request, response) => {
     try { await database.query('SELECT 1'); response.json({ status: 'ok', database: 'Postgres', currentTime: clock.now().toISOString() }); }
