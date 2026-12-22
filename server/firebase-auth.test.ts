@@ -26,7 +26,7 @@ test('Firebase recorder creation propagates account-creation errors', async () =
   await assert.rejects(auth.createRecorder!('recorder@example.test', 'password', '+14155550123'), /Firebase account creation failed/);
 });
 
-test('Firebase disable resets the password and phone and revokes refresh tokens (#31)', async () => {
+test('Firebase disable is reversible: only sets disabled and revokes tokens, preserving credentials (#144)', async () => {
   const calls: Array<{ uid: string; update?: Record<string, unknown> }> = [];
   let revokedUid: string | undefined;
   const adminAuth = {
@@ -37,17 +37,20 @@ test('Firebase disable resets the password and phone and revokes refresh tokens 
     async verifyIdToken() { throw new Error('Not used'); },
   } as unknown as FirebaseAdminAuth;
   const auth = createFirebaseAuthService({ adminAuth });
-  await auth.disableRecorder!('recorder-uid');
+  await auth.disableAccount!('recorder-uid');
   assert.equal(calls.length, 1);
   assert.equal(calls[0].uid, 'recorder-uid');
-  assert.equal(calls[0].update!.disabled, true);
-  assert.equal(typeof calls[0].update!.password, 'string');
-  assert.ok((calls[0].update!.password as string).length >= 32);
-  assert.equal(calls[0].update!.phoneNumber, null);
+  // Exactly { disabled: true }: no password replacement, no phone removal.
+  assert.deepEqual(calls[0].update, { disabled: true });
   assert.equal(revokedUid, 'recorder-uid');
+  // The legacy alias keeps the same reversible semantics.
+  await auth.disableRecorder!('recorder-uid');
+  assert.deepEqual(calls[1].update, { disabled: true });
+  await auth.enableAccount!('recorder-uid');
+  assert.deepEqual(calls[2].update, { disabled: false });
 });
 
-test('fake disable ends every session and clears the phone credential (#31)', async () => {
+test('fake disable ends every session but preserves password and phone; enable restores sign-in (#144)', async () => {
   const local = createFakeAuthService({ accounts: [
     { email: 'manager@example.test', password: 'manager-password', role: 'manager' },
     { email: 'recorder@example.test', password: 'recorder-password', phoneNumber: '+14155550123', role: 'recorder' },
@@ -55,12 +58,26 @@ test('fake disable ends every session and clears the phone credential (#31)', as
   const manager = await local.signIn!('manager@example.test', 'manager-password');
   const recorder = await local.signIn!('recorder@example.test', 'recorder-password');
   assert.ok(await local.verify(recorder.token));
-  await local.disableRecorder!('recorder@example.test');
+  await local.disableAccount!('recorder@example.test');
   // The recorder session ended; the manager session is untouched.
   assert.equal(await local.verify(recorder.token), null);
   assert.ok(await local.verify(manager.token));
-  // The old password was reset, so it can no longer sign in either.
+  // While disabled the (preserved) password cannot sign in.
   await assert.rejects(() => local.signIn!('recorder@example.test', 'recorder-password'));
+  // The phone enrollment was preserved, not wiped: the number is still taken.
+  await assert.rejects(
+    () => local.createRecorder!('other@example.test', 'other-password', '+14155550123'),
+    /already-exists/,
+  );
+  // Re-enable fully restores sign-in with the same password.
+  await local.enableAccount!('recorder@example.test');
+  const restored = await local.signIn!('recorder@example.test', 'recorder-password');
+  assert.ok(await local.verify(restored.token));
+  // And the phone is still taken afterwards.
+  await assert.rejects(
+    () => local.createRecorder!('another@example.test', 'other-password', '+14155550123'),
+    /already-exists/,
+  );
 });
 
 test('Firebase verification rejects first-factor-only tokens and accepts an enrolled daily SMS factor', async () => {

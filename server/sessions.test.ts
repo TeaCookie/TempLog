@@ -113,6 +113,39 @@ const database = {
         .sort((a, b) => new Date(a.uploaded_at).getTime() - new Date(b.uploaded_at).getTime() || a.id.localeCompare(b.id));
       return { rows, rowCount: rows.length };
     }
+    // Issue #144 account endpoints (legacy recorder disable routes here too).
+    if (sql.includes('SELECT firebase_uid, email, role, is_owner, active, created_at FROM app_users')) {
+      const uid = String(values[0]);
+      const role = roles.get(uid);
+      return role
+        ? { rows: [{ firebase_uid: uid, email: uid, role, is_owner: false, active: activeUsers.get(uid) !== false, created_at: new Date() }], rowCount: 1 }
+        : { rows: [], rowCount: 0 };
+    }
+    if (sql.includes('FROM app_users ORDER BY email')) {
+      const rows = [...roles.entries()]
+        .map(([firebase_uid, role]) => ({ firebase_uid, email: firebase_uid, role, is_owner: false, active: activeUsers.get(firebase_uid) !== false, created_at: new Date() }))
+        .sort((a, b) => a.email.localeCompare(b.email));
+      return { rows, rowCount: rows.length };
+    }
+    if (sql.includes('/* account-disable */')) {
+      const uid = String(values[0]);
+      recorderStamps.delete(uid);
+      const wasActive = roles.has(uid) && activeUsers.get(uid) !== false;
+      if (wasActive) activeUsers.set(uid, false);
+      return { rows: wasActive ? [{ firebase_uid: uid }] : [], rowCount: wasActive ? 1 : 0 };
+    }
+    if (sql.includes('/* account-enable */')) {
+      const uid = String(values[0]);
+      const wasDisabled = roles.has(uid) && activeUsers.get(uid) === false;
+      if (wasDisabled) activeUsers.set(uid, true);
+      return { rows: wasDisabled ? [{ firebase_uid: uid }] : [], rowCount: wasDisabled ? 1 : 0 };
+    }
+    if (sql.includes('DELETE FROM app_users')) {
+      const uid = String(values[0]);
+      const existed = roles.delete(uid);
+      activeUsers.delete(uid);
+      return { rows: existed ? [{ firebase_uid: uid }] : [], rowCount: existed ? 1 : 0 };
+    }
     if (sql.includes('/* disable-recorder */')) {
       const uid = String(values[0]);
       recorderStamps.delete(uid);
