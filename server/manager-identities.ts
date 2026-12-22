@@ -50,7 +50,11 @@ export type ManagerIdentityRecord = {
   // 'pending' is the exceptional-recovery successor identity (issue #70): created
   // by the offline operator seam, invisible as current until a verified commit
   // promotes it and retires the old owner identity in the same transaction.
-  status: 'current' | 'retired' | 'pending';
+  // 'displaced' is the dead identity of a manager whose key the owner reset
+  // (issue #144): dropped from the current set at request time so directory
+  // republication and recorder encryption stop offering it immediately,
+  // while retained sessions keep their old wraps until the recovery rewrap.
+  status: 'current' | 'retired' | 'pending' | 'displaced';
   passphraseEnvelope: KeyEnvelope;
   recoveryEnvelope: KeyEnvelope | null;
   // Offline master-recovery envelope protecting this private key under the
@@ -61,7 +65,7 @@ export type ManagerIdentityRecord = {
   retiredAt: string | null;
 };
 
-export type RewrapKind = 'onboarding' | 'removal' | 'recovery' | 'migration';
+export type RewrapKind = 'onboarding' | 'removal' | 'recovery' | 'migration' | 'reset-key';
 export type RewrapState = 'prepared' | 'wraps-uploaded' | 'verified' | 'committed';
 
 export type RewrapOperation = {
@@ -105,6 +109,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const KEY_ID_PATTERN = /^[A-F0-9]{64}$/;
 const IDENTITY_COLUMNS = 'id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations,master_recovery_encrypted_private_key,master_recovery_salt,master_recovery_iv,master_recovery_kdf_iterations,created_at,retired_at';
 const OPERATION_COLUMNS = 'id,kind,state,initiated_by,target_manager_identity_ids,session_ids,retire_manager_identity_id,session_key_hashes,created_at,committed_at';
+const RESET_COLUMNS = 'id,firebase_uid,displaced_manager_identity_id,status,requested_by,rewrap_operation_id,created_at,updated_at,completed_at';
 
 /** DDL owned by this module; the readings router runs it during schema setup. */
 export const MANAGER_IDENTITY_SCHEMA_SQL = [
@@ -114,7 +119,7 @@ export const MANAGER_IDENTITY_SCHEMA_SQL = [
     public_key_pem TEXT NOT NULL,
     key_id TEXT NOT NULL,
     is_owner BOOLEAN NOT NULL DEFAULT FALSE,
-    status TEXT NOT NULL DEFAULT 'current' CHECK (status IN ('current', 'retired', 'pending')),
+    status TEXT NOT NULL DEFAULT 'current' CHECK (status IN ('current', 'retired', 'pending', 'displaced')),
     encrypted_private_key TEXT NOT NULL,
     salt TEXT NOT NULL,
     iv TEXT NOT NULL,
@@ -135,7 +140,7 @@ export const MANAGER_IDENTITY_SCHEMA_SQL = [
   'CREATE UNIQUE INDEX IF NOT EXISTS manager_identities_key_id_uidx ON manager_identities (key_id) WHERE status = \'current\'',
   `CREATE TABLE IF NOT EXISTS rewrap_operations (
     id UUID PRIMARY KEY,
-    kind TEXT NOT NULL CHECK (kind IN ('onboarding', 'removal', 'recovery', 'migration')),
+    kind TEXT NOT NULL CHECK (kind IN ('onboarding', 'removal', 'recovery', 'migration', 'reset-key')),
     state TEXT NOT NULL DEFAULT 'prepared' CHECK (state IN ('prepared', 'wraps-uploaded', 'verified', 'committed')),
     initiated_by TEXT NOT NULL,
     target_manager_identity_ids JSONB NOT NULL,
@@ -195,7 +200,22 @@ export const MANAGER_IDENTITY_SCHEMA_SQL = [
   'ALTER TABLE manager_identities ADD COLUMN IF NOT EXISTS master_recovery_iv TEXT',
   'ALTER TABLE manager_identities ADD COLUMN IF NOT EXISTS master_recovery_kdf_iterations INTEGER',
   'ALTER TABLE manager_identities DROP CONSTRAINT IF EXISTS manager_identities_status_check',
-  "ALTER TABLE manager_identities ADD CONSTRAINT manager_identities_status_check CHECK (status IN ('current', 'retired', 'pending'))",
+  "ALTER TABLE manager_identities ADD CONSTRAINT manager_identities_status_check CHECK (status IN ('current', 'retired', 'pending', 'displaced'))",
+  // Issue #144: manager key-reset state machine and the 'reset-key' rewrap kind.
+  `CREATE TABLE IF NOT EXISTS manager_key_resets (
+    id UUID PRIMARY KEY,
+    firebase_uid TEXT NOT NULL,
+    displaced_manager_identity_id TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('awaiting-new-identity', 'awaiting-rewrap', 'completed')),
+    requested_by TEXT NOT NULL,
+    rewrap_operation_id UUID,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at TIMESTAMPTZ
+  )`,
+  "CREATE UNIQUE INDEX IF NOT EXISTS manager_key_resets_active_uidx ON manager_key_resets (firebase_uid) WHERE status IN ('awaiting-new-identity', 'awaiting-rewrap')",
+  'ALTER TABLE rewrap_operations DROP CONSTRAINT IF EXISTS rewrap_operations_kind_check',
+  "ALTER TABLE rewrap_operations ADD CONSTRAINT rewrap_operations_kind_check CHECK (kind IN ('onboarding', 'removal', 'recovery', 'migration', 'reset-key'))",
 ];
 
 export function isValidKeyEnvelope(value: unknown): value is KeyEnvelope {
@@ -244,7 +264,7 @@ function identityRecordFromRow(row: Record<string, unknown>): ManagerIdentityRec
     publicKeyPem: String(row.public_key_pem),
     keyId: String(row.key_id),
     isOwner: row.is_owner === true,
-    status: row.status === 'retired' ? 'retired' : row.status === 'pending' ? 'pending' : 'current',
+    status: row.status === 'retired' ? 'retired' : row.status === 'pending' ? 'pending' : row.status === 'displaced' ? 'displaced' : 'current',
     passphraseEnvelope: {
       encryptedPrivateKey: String(row.encrypted_private_key ?? ''),
       salt: String(row.salt ?? ''),
@@ -280,6 +300,34 @@ function operationFromRow(row: Record<string, unknown>): RewrapOperation {
     sessionKeyHashes: parseJsonField<Record<string, string>>(row.session_key_hashes, {}),
     createdAt: row.created_at ? new Date(String(row.created_at)).toISOString() : '',
     committedAt: row.committed_at ? new Date(String(row.committed_at)).toISOString() : null,
+  };
+}
+
+export type ManagerKeyResetStatus = 'awaiting-new-identity' | 'awaiting-rewrap' | 'completed';
+
+export type ManagerKeyResetRecord = {
+  id: string;
+  firebaseUid: string;
+  displacedManagerIdentityId: string;
+  status: ManagerKeyResetStatus;
+  requestedBy: string;
+  rewrapOperationId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+};
+
+function resetRecordFromRow(row: Record<string, unknown>): ManagerKeyResetRecord {
+  return {
+    id: String(row.id),
+    firebaseUid: String(row.firebase_uid),
+    displacedManagerIdentityId: String(row.displaced_manager_identity_id),
+    status: row.status === 'completed' ? 'completed' : row.status === 'awaiting-rewrap' ? 'awaiting-rewrap' : 'awaiting-new-identity',
+    requestedBy: String(row.requested_by),
+    rewrapOperationId: row.rewrap_operation_id ? String(row.rewrap_operation_id) : null,
+    createdAt: row.created_at ? new Date(String(row.created_at)).toISOString() : '',
+    updatedAt: row.updated_at ? new Date(String(row.updated_at)).toISOString() : '',
+    completedAt: row.completed_at ? new Date(String(row.completed_at)).toISOString() : null,
   };
 }
 
@@ -422,6 +470,13 @@ export async function createManagerIdentity(
     ],
   );
   if (!result.rows[0]) throw new IdentityServiceError('Could not create the manager identity', 503);
+  // Issue #144: a fresh identity created after an owner-requested key reset
+  // moves that reset to awaiting the owner's recovery rewrap. Managers with
+  // no pending reset are unaffected (the UPDATE simply matches no row).
+  await database.query(
+    "UPDATE manager_key_resets SET status = 'awaiting-rewrap', updated_at = NOW() WHERE firebase_uid = $1 AND status = 'awaiting-new-identity'",
+    [uid],
+  );
   return identityRecordFromRow(result.rows[0]);
 }
 
@@ -478,6 +533,125 @@ export async function updateEnvelopesAfterRecovery(
   );
   if (!result.rowCount) throw new IdentityServiceError('This manager has no current cryptographic identity', 404);
   await writeSecurityEvent(database, { actorUid: uid, target: uid, action: 'recovery.key-rotated', outcome: 'rotated' });
+}
+
+export async function getLatestKeyResetForUser(
+  database: IdentityDatabase,
+  uid: string,
+): Promise<ManagerKeyResetRecord | null> {
+  const result = await database.query(
+    `SELECT ${RESET_COLUMNS} FROM manager_key_resets WHERE firebase_uid = $1 ORDER BY created_at DESC LIMIT 1`,
+    [uid],
+  );
+  return result.rows[0] ? resetRecordFromRow(result.rows[0]) : null;
+}
+
+export type AwaitingRewrapReset = ManagerKeyResetRecord & { newManagerIdentityId: string | null };
+
+/** Resets whose manager has published a new identity and now await the owner's recovery rewrap. */
+export async function listAwaitingRewrapResets(
+  database: IdentityDatabase,
+): Promise<AwaitingRewrapReset[]> {
+  const result = await database.query(
+    `SELECT ${RESET_COLUMNS} FROM manager_key_resets WHERE status = 'awaiting-rewrap' ORDER BY created_at ASC`,
+  );
+  const resets: AwaitingRewrapReset[] = [];
+  for (const row of result.rows) {
+    const reset = resetRecordFromRow(row);
+    const current = await getCurrentIdentityForUser(database, reset.firebaseUid);
+    resets.push({ ...reset, newManagerIdentityId: current?.managerIdentityId ?? null });
+  }
+  return resets;
+}
+
+/**
+ * Owner-requested manager key reset (issue #144), for a manager who lost
+ * both the crypto passphrase and the printed recovery key. The dead current
+ * identity is displaced immediately (envelope material cleared, status
+ * 'displaced') so the offerable set and the next signed directory exclude
+ * it; the login account, password, and SMS enrollment are untouched. The
+ * manager's next unlock finds no usable identity and runs the existing
+ * create-passphrase setup for a fresh keypair; the owner's next unlock then
+ * runs a 'reset-key' rewrap to that new identity, whose verified commit
+ * completes the reset. Re-requesting while a reset is still pending is
+ * idempotent and returns the existing record.
+ */
+export async function requestManagerKeyReset(
+  database: IdentityDatabase,
+  actorUid: string,
+  targetUid: string,
+): Promise<{ reset: ManagerKeyResetRecord; created: boolean }> {
+  if (actorUid === targetUid) {
+    throw new IdentityServiceError('You cannot reset your own cryptographic key', 403);
+  }
+  if (!(await isDesignatedOwner(database, actorUid))) {
+    throw new IdentityServiceError('Only the designated owner can reset a manager key', 403);
+  }
+  const targetResult = await database.query(
+    'SELECT firebase_uid, email, role, is_owner, active FROM app_users WHERE firebase_uid = $1',
+    [targetUid],
+  );
+  const target = targetResult.rows[0];
+  if (!target) throw new IdentityServiceError('Manager account not found', 404);
+  if (target.role !== 'manager') {
+    throw new IdentityServiceError('Reset key applies to manager accounts only', 400);
+  }
+  if (target.is_owner === true) {
+    throw new IdentityServiceError('The designated owner account cannot be reset', 403);
+  }
+  const existing = await database.query(
+    `SELECT ${RESET_COLUMNS} FROM manager_key_resets WHERE firebase_uid = $1 AND status IN ('awaiting-new-identity', 'awaiting-rewrap') ORDER BY created_at DESC LIMIT 1`,
+    [targetUid],
+  );
+  if (existing.rows[0]) return { reset: resetRecordFromRow(existing.rows[0]), created: false };
+  const current = await getCurrentIdentityForUser(database, targetUid);
+  if (!current) {
+    throw new IdentityServiceError('This manager has no current cryptographic identity to reset', 409);
+  }
+  const displaced = await database.query(
+    `UPDATE manager_identities SET status = 'displaced', retired_at = NOW(),
+       encrypted_private_key = '', salt = '', iv = '',
+       recovery_encrypted_private_key = '', recovery_salt = '', recovery_iv = '',
+       master_recovery_encrypted_private_key = '', master_recovery_salt = '', master_recovery_iv = '', updated_at = NOW()
+     WHERE id = $1 AND status = 'current' RETURNING id`,
+    [current.managerIdentityId],
+  );
+  if (!displaced.rowCount) {
+    throw new IdentityServiceError('This manager has no current cryptographic identity to reset', 409);
+  }
+  const id = randomUUID();
+  const inserted = await database.query(
+    `INSERT INTO manager_key_resets (id, firebase_uid, displaced_manager_identity_id, status, requested_by)
+     VALUES ($1,$2,$3,'awaiting-new-identity',$4) RETURNING ${RESET_COLUMNS}`,
+    [id, targetUid, current.managerIdentityId, actorUid],
+  );
+  if (!inserted.rows[0]) throw new IdentityServiceError('Could not record the manager key reset', 503);
+  const reset = resetRecordFromRow(inserted.rows[0]);
+  await writeSecurityEvent(database, {
+    actorUid, target: targetUid, action: 'manager.key-reset-requested', outcome: 'requested',
+  });
+  return { reset, created: true };
+}
+
+/**
+ * Retire a manager account's current identity outright (issue #144 account
+ * delete): status 'retired' with envelope material cleared, so the signed
+ * directory and offerable set no longer include the deleted manager.
+ * Retained sessions keep their existing wraps untouched.
+ */
+export async function retireManagerIdentityForUser(
+  database: IdentityDatabase,
+  uid: string,
+): Promise<boolean> {
+  const result = await database.query(
+    `UPDATE manager_identities SET status = 'retired', retired_at = NOW(),
+       encrypted_private_key = '', salt = '', iv = '',
+       recovery_encrypted_private_key = '', recovery_salt = '', recovery_iv = '',
+       master_recovery_encrypted_private_key = '', master_recovery_salt = '', master_recovery_iv = '', updated_at = NOW()
+     WHERE firebase_uid = $1 AND status = 'current' RETURNING id`,
+    [uid],
+  );
+  return (result.rowCount ?? 0) > 0;
 }
 
 /** Routine envelope-fetch audit action (90-day retention class for issue #71). */
@@ -566,6 +740,24 @@ export async function getRewrapOperation(database: IdentityDatabase, operationId
   return { ...operation, ...coverage(operation, staged, verifications) };
 }
 
+/** Every rewrap operation targeting one manager identity, newest first (pending-rewrap discovery at unlock, issue #144). */
+export async function listRewrapOperationsForIdentity(
+  database: IdentityDatabase,
+  managerIdentityId: string,
+): Promise<RewrapOperationSummary[]> {
+  const result = await database.query(
+    `SELECT ${OPERATION_COLUMNS} FROM rewrap_operations ORDER BY created_at DESC`,
+  );
+  const matching = result.rows
+    .map(row => operationFromRow(row))
+    .filter(operation => operation.targetManagerIdentityIds.includes(managerIdentityId));
+  const summaries: RewrapOperationSummary[] = [];
+  for (const operation of matching) {
+    summaries.push(await getRewrapOperation(database, operation.id));
+  }
+  return summaries;
+}
+
 async function requireInitiatingOwner(database: IdentityDatabase, actorUid: string, operation: RewrapOperation): Promise<void> {
   if (operation.initiatedBy !== actorUid) {
     throw new IdentityServiceError('Only the manager who initiated this rewrap operation may continue it', 403);
@@ -615,7 +807,7 @@ export async function prepareRewrapOperation(
   if (!(await isDesignatedOwner(database, actorUid))) {
     throw new IdentityServiceError('Only the designated owner may initiate onboarding or rewrapping', 403);
   }
-  const kinds: RewrapKind[] = ['onboarding', 'removal', 'recovery', 'migration'];
+  const kinds: RewrapKind[] = ['onboarding', 'removal', 'recovery', 'migration', 'reset-key'];
   if (typeof input.kind !== 'string' || !(kinds as string[]).includes(input.kind)) {
     throw new IdentityServiceError('A valid rewrap operation kind is required', 400);
   }
@@ -635,6 +827,21 @@ export async function prepareRewrapOperation(
     ? null : input.retireManagerIdentityId;
   if (retireManagerIdentityId !== null && (typeof retireManagerIdentityId !== 'string' || targetManagerIdentityIds.includes(retireManagerIdentityId))) {
     throw new IdentityServiceError('The retiring identity must not be in the target set', 400);
+  }
+  if (input.kind === 'reset-key') {
+    // Issue #144: the dead identity was already displaced when the reset
+    // was requested, and the target set must include the recovered
+    // manager's new identity (a reset awaiting its recovery rewrap).
+    if (retireManagerIdentityId !== null) {
+      throw new IdentityServiceError('A reset-key rewrap does not retire an identity at commit', 400);
+    }
+    const awaiting = await listAwaitingRewrapResets(database);
+    const awaitingIdentityIds = new Set(
+      awaiting.map(reset => reset.newManagerIdentityId).filter((id): id is string => id !== null),
+    );
+    if (!targetManagerIdentityIds.some(id => awaitingIdentityIds.has(id))) {
+      throw new IdentityServiceError('No manager is awaiting a recovery rewrap for these targets', 400);
+    }
   }
   const expectedKeyHashes = validateExpectedKeyHashes(input.expectedKeyHashes, sessionIds);
   for (const targetId of targetManagerIdentityIds) {
@@ -806,6 +1013,37 @@ export async function recordRewrapVerification(
 }
 
 /**
+ * Complete every awaiting-rewrap key reset whose manager's new identity is
+ * in this operation's target set (issue #144). Runs inside the commit
+ * transaction, so a crash rolls the completion back with the wrap swap;
+ * the status guard keeps the audit event exactly-once per reset.
+ */
+async function completeKeyResetsForRewrap(
+  database: IdentityDatabase,
+  actorUid: string,
+  operation: RewrapOperation,
+): Promise<void> {
+  const pending = await database.query(
+    `SELECT ${RESET_COLUMNS} FROM manager_key_resets WHERE status = 'awaiting-rewrap' ORDER BY created_at ASC`,
+  );
+  const targets = new Set(operation.targetManagerIdentityIds);
+  for (const row of pending.rows) {
+    const reset = resetRecordFromRow(row);
+    const current = await getCurrentIdentityForUser(database, reset.firebaseUid);
+    if (!current || !targets.has(current.managerIdentityId)) continue;
+    const updated = await database.query(
+      "UPDATE manager_key_resets SET status = 'completed', rewrap_operation_id = $2, completed_at = NOW(), updated_at = NOW() WHERE id = $1 AND status = 'awaiting-rewrap' RETURNING id",
+      [reset.id, operation.id],
+    );
+    if (updated.rowCount) {
+      await writeSecurityEvent(database, {
+        actorUid, target: reset.firebaseUid, action: 'manager.key-reset-completed', outcome: 'committed', operationId: operation.id,
+      });
+    }
+  }
+}
+
+/**
  * Commit a verified rewrap in one transaction: swap staged wraps into
  * `sessions.key_wraps` (envelope_version 2, legacy wrap cleared), retire the
  * old identity material when requested, mark the operation committed, and
@@ -884,6 +1122,9 @@ export async function commitRewrapOperation(
           if (!promoted.rowCount) throw new IdentityServiceError('Pending successor owner identity could not be promoted', 409);
         }
       }
+    }
+    if (operation.kind === 'reset-key') {
+      await completeKeyResetsForRewrap(client, actorUid, operation);
     }
     await client.query(
       "UPDATE rewrap_operations SET state = 'committed', committed_at = NOW(), updated_at = NOW() WHERE id = $1",

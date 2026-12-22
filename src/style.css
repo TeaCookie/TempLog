@@ -205,13 +205,42 @@ button[type="submit"]:hover:not(:disabled) {
   background: var(--brand-dark);
 }
 
-[aria-label="Disable recorder account"] button[type="submit"] {
+.danger-button {
   background: var(--danger);
   border-color: var(--danger);
+  color: #fff;
 }
 
-[aria-label="Disable recorder account"] button[type="submit"]:hover:not(:disabled) {
+.danger-button:hover:not(:disabled) {
   background: #8f1d14;
+}
+
+/* Account table action menus (issue #144). */
+.account-actions-cell {
+  position: relative;
+}
+
+.account-menu {
+  position: absolute;
+  right: 0;
+  top: 100%;
+  z-index: 5;
+  display: grid;
+  min-width: 10rem;
+  padding: 0.25rem;
+  background: #fff;
+  border: 1px solid var(--line-strong);
+  border-radius: 0.4rem;
+  box-shadow: 0 0.5rem 1.5rem rgb(21 61 75 / 18%);
+}
+
+.account-menu button {
+  text-align: left;
+  border: 0;
+}
+
+.account-id-button {
+  font-variant-numeric: tabular-nums;
 }
 
 .button-row,

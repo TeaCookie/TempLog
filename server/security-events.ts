@@ -36,6 +36,11 @@ export const ROUTINE_SECURITY_ACTIONS = [
 export const SIGNIFICANT_SECURITY_ACTIONS = [
   'manager.onboarded',
   'manager.removed',
+  'account.disabled',
+  'account.enabled',
+  'account.deleted',
+  'manager.key-reset-requested',
+  'manager.key-reset-completed',
   'compromise.reported',
   'owner.recovery',
   'owner.recovery-agreement',

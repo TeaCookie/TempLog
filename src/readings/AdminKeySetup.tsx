@@ -37,6 +37,13 @@ import {
   generateSigningKeyPair,
   signManagerDirectory,
 } from './owner-directory';
+import {
+  runRewrapOperation,
+  verifyOwnRewrapWraps,
+  type RewrapApi,
+  type RewrapOperationSummary,
+} from './rewrap-client';
+import type { EncryptedSession } from './session-crypto';
 
 function FingerprintQr({ value }: { value: string }) {
   const [src, setSrc] = React.useState('');
@@ -107,6 +114,12 @@ async function requireSuccess(response: Response, fallback: string): Promise<voi
   if (!response.ok) throw new Error(result.error ?? fallback);
 }
 
+/** True when an envelope v2 already carries a wrap for this manager identity (v1 legacy envelopes never do). */
+function envelopeHasWrapFor(envelope: EncryptedSession, managerIdentityId: string): boolean {
+  const wraps = (envelope as { wraps?: Array<{ managerIdentityId?: string }> }).wraps;
+  return Array.isArray(wraps) && wraps.some(wrap => wrap.managerIdentityId === managerIdentityId);
+}
+
 /**
  * Everything the unlocked manager shell needs from the key vault: the
  * decrypted private key for the session/unit-type tools, the shared
@@ -121,6 +134,8 @@ export type AdminKeyContext = {
   onUnitTypesConfigChange: (config: UnitTypesConfig | null) => void;
   onLock: () => void;
   keyPage: React.ReactNode;
+  /** Issue #144: sign and publish the next manager-directory version (owner only; no-op without the signing key). */
+  onManagerDirectoryChanged?: () => Promise<void>;
 };
 
 export function AdminKeySetup({ children }: { children?: (context: AdminKeyContext) => React.ReactNode }) {
@@ -332,7 +347,7 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
       // pass the just-created public key explicitly (see accept below).
       // Await pair verification so the recovery-key print screen only
       // follows a proven unlock.
-      await acceptUnlockedPrivateKey(privatePem, publicKeyPem);
+      await acceptUnlockedPrivateKey(privatePem, publicKeyPem, undefined, created.identity?.managerIdentityId);
       setRecoveryKeyToPrint(recoveryKey);
       setPassphrase('');
       setConfirmation('');
@@ -346,7 +361,7 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
   // private-key PEM into this one function. Pair verification and the
   // unlocked-key lifecycle (lockKey here, timeout under #74) are identical
   // for both proofs, and neither proof bypasses this check.
-  async function acceptUnlockedPrivateKey(unlocked: string, publicKeyPemOverride?: string, unlockPassphrase?: string) {
+  async function acceptUnlockedPrivateKey(unlocked: string, publicKeyPemOverride?: string, unlockPassphrase?: string, managerIdentityIdOverride?: string) {
     const publicKeyPem = publicKeyPemOverride ?? storedKey?.publicKeyPem;
     if (!publicKeyPem) return;
     await verifyAdminKeyPair(publicKeyPem, unlocked);
@@ -354,7 +369,144 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
     setPrivateKeyPem(unlocked);
     setPassphrase('');
     setStatus('Admin key unlocked on this device.');
-    if (isOwner || storedKey?.isOwner) await loadSigningKey(unlocked, unlockPassphrase);
+    const owner = isOwner || storedKey?.isOwner === true;
+    if (owner) await loadSigningKey(unlocked, unlockPassphrase);
+    // Issue #144 background work at unlock (never blocks or fails the
+    // unlock): the owner resumes recovery rewraps for reset manager keys,
+    // and every manager verifies their own pending staged wraps.
+    const ownManagerIdentityId = managerIdentityIdOverride ?? storedKey?.managerIdentityId;
+    void runUnlockBackgroundTasks(unlocked, ownManagerIdentityId, owner).catch(() => undefined);
+  }
+
+  function makeRewrapApi(): RewrapApi {
+    return {
+      async request<T>(path: string, init?: RequestInit): Promise<T> {
+        const response = await apiRequest(path, init);
+        const result = await response.json() as { error?: string; operation?: unknown };
+        if (!response.ok) throw new Error(result.error ?? 'Request failed.');
+        // The readings router wraps operations as { operation }; the
+        // rewrap client expects the bare summary.
+        if (result.operation !== undefined && !(result as { state?: unknown }).state) return result.operation as T;
+        return result as T;
+      },
+    };
+  }
+
+  async function runUnlockBackgroundTasks(privateKeyPemNow: string, ownManagerIdentityId: string | undefined, owner: boolean) {
+    try {
+      if (owner) await autoRecoveryRewrap(privateKeyPemNow);
+      if (ownManagerIdentityId) await verifyPendingRewraps(privateKeyPemNow, ownManagerIdentityId);
+      await noteKeyResetStatus();
+    } catch { /* Best-effort: the unlock already succeeded; pending states resurface at the next unlock. */ }
+  }
+
+  // Issue #144: on owner unlock, rewrap every retained session that is
+  // missing a wrap for a reset manager's new identity (including sessions
+  // recorded during the gap, enumerated fresh here). Resumes the pending
+  // operation when it already covers the missing set; otherwise prepares
+  // a new 'reset-key' operation. The recovered manager's own verification
+  // at their unlock is still required before commit.
+  async function autoRecoveryRewrap(privateKeyPemNow: string) {
+    const ownManagerIdentityId = storedKey?.managerIdentityId;
+    if (!ownManagerIdentityId) return;
+    const resetsResponse = await apiRequest('/api/readings/rewrap/reset-rewraps');
+    if (!resetsResponse.ok) return;
+    const { resets } = await resetsResponse.json() as {
+      resets?: Array<{ firebaseUid: string; newManagerIdentityId: string | null }>;
+    };
+    const pending = (resets ?? []).filter(reset => reset.newManagerIdentityId !== null);
+    if (!pending.length) return;
+    const api = makeRewrapApi();
+    const targetManagers = await fetchOfferableManagersWithKeys();
+    const sessionsResponse = await apiRequest('/api/sessions');
+    if (!sessionsResponse.ok) return;
+    const { sessions } = await sessionsResponse.json() as {
+      sessions?: Array<{ id: string; envelope: EncryptedSession }>;
+    };
+    const retained = sessions ?? [];
+    for (const reset of pending) {
+      const newManagerIdentityId = reset.newManagerIdentityId!;
+      const missing = retained.filter(record => !envelopeHasWrapFor(record.envelope, newManagerIdentityId));
+      const operationsResponse = await apiRequest(
+        `/api/readings/rewrap/operations?managerIdentityId=${encodeURIComponent(newManagerIdentityId)}`,
+      );
+      const operations = operationsResponse.ok
+        ? ((await operationsResponse.json()) as { operations?: RewrapOperationSummary[] }).operations ?? []
+        : [];
+      const pendingOp = operations.find(operation => operation.kind === 'reset-key' && operation.state !== 'committed');
+      const resumeSessions = pendingOp
+        ? retained.filter(record => pendingOp.sessionIds.includes(record.id))
+        : [];
+      const canResume = pendingOp !== undefined
+        && resumeSessions.length === pendingOp.sessionIds.length
+        && missing.every(record => pendingOp.sessionIds.includes(record.id));
+      if (canResume && pendingOp) {
+        const operation = await runRewrapOperation(api, {
+          kind: 'reset-key',
+          privateKeyPem: privateKeyPemNow,
+          ownManagerIdentityId,
+          targetManagers,
+          sessions: resumeSessions,
+          resumeOperationId: pendingOp.id,
+        });
+        if (operation.state !== 'committed') {
+          setStatus(`Recovery rewrap for a reset manager key is ${operation.state}; ${operation.missingVerifications} verification(s) remain. Retained sessions stay accessible with their current wraps.`);
+        }
+      } else if (missing.length) {
+        const operation = await runRewrapOperation(api, {
+          kind: 'reset-key',
+          privateKeyPem: privateKeyPemNow,
+          ownManagerIdentityId,
+          targetManagers,
+          sessions: missing,
+        });
+        if (operation.state !== 'committed') {
+          setStatus(`Recovery rewrap for a reset manager key is ${operation.state}; ${operation.missingVerifications} verification(s) remain. Retained sessions stay accessible with their current wraps.`);
+        }
+      }
+    }
+  }
+
+  async function fetchOfferableManagersWithKeys(): Promise<Array<{ managerIdentityId: string; publicKeyPem: string; keyId?: string }>> {
+    const response = await apiRequest('/api/readings/public-key');
+    if (!response.ok) throw new Error(((await response.json()) as { error?: string }).error ?? 'Could not load the manager keys.');
+    return ((await response.json()) as {
+      managers: Array<{ managerIdentityId: string; publicKeyPem: string; keyId?: string }>;
+    }).managers;
+  }
+
+  // Issue #144: at the recovered manager's unlock, verify their own staged
+  // wraps for every pending operation targeting their new identity. An
+  // incomplete rewrap simply stays pending (never data loss); the owner
+  // commits on a later unlock once verification is complete.
+  async function verifyPendingRewraps(privateKeyPemNow: string, ownManagerIdentityId: string) {
+    const response = await apiRequest(
+      `/api/readings/rewrap/operations?managerIdentityId=${encodeURIComponent(ownManagerIdentityId)}`,
+    );
+    if (!response.ok) return;
+    const { operations } = await response.json() as { operations?: RewrapOperationSummary[] };
+    const api = makeRewrapApi();
+    for (const operation of operations ?? []) {
+      if (operation.state !== 'wraps-uploaded' && operation.state !== 'verified') continue;
+      await verifyOwnRewrapWraps(api, {
+        operationId: operation.id,
+        privateKeyPem: privateKeyPemNow,
+        ownManagerIdentityId,
+        expectedKeyHashes: operation.sessionKeyHashes,
+      });
+      if (operation.kind === 'reset-key') {
+        setStatus('Your pending recovery rewrap is verified for this key. Retained history appears here once the owner commits the rewrap on their next unlock; sessions not yet rewrapped remain stored.');
+      }
+    }
+  }
+
+  async function noteKeyResetStatus() {
+    const response = await apiRequest('/api/readings/manager-identity/reset-status');
+    if (!response.ok) return;
+    const { reset } = await response.json() as { reset?: { status?: string } | null };
+    if (reset?.status === 'awaiting-rewrap') {
+      setStatus('This key was reset by the owner and is awaiting the recovery rewrap of retained history. Sessions you cannot decrypt yet remain stored and appear once the rewrap commits.');
+    }
   }
 
   // Owner only (#138): the signing private key is wrapped with a secret
@@ -412,7 +564,7 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
     setStatus('Unlocking admin key…');
     try {
       const unlocked = await unlockWithPassphrase(storedKey, passphrase);
-      await acceptUnlockedPrivateKey(unlocked, undefined, passphrase);
+      await acceptUnlockedPrivateKey(unlocked, undefined, passphrase, storedKey.managerIdentityId);
       resetUnlockBackoff(backoffStorage, key);
     } catch (error) {
       const state = recordFailedUnlock(backoffStorage, key, Date.now());
@@ -440,7 +592,7 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
     setStatus('Waiting for Face ID or fingerprint…');
     try {
       const unlocked = await biometricUnlock.unlock();
-      await acceptUnlockedPrivateKey(unlocked);
+      await acceptUnlockedPrivateKey(unlocked, undefined, undefined, storedKey.managerIdentityId);
       resetUnlockBackoff(backoffStorage, key);
     } catch (error) {
       // A user cancellation is not a failed guess; every other failure
@@ -571,7 +723,7 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
         recoveryKdfIterations: replacementRecoveryEnvelope.kdfIterations,
       });
       resetUnlockBackoff(backoffStorage, key);
-      await acceptUnlockedPrivateKey(recoveredPrivateKey);
+      await acceptUnlockedPrivateKey(recoveredPrivateKey, undefined, undefined, storedKey.managerIdentityId);
       setRecoveryInput('');
       setNewPassphrase('');
       setNewConfirmation('');
@@ -674,6 +826,23 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
     } catch (error) {
       setSigningStatus(error instanceof Error ? error.message : 'Could not publish the manager directory.');
     } finally { setBusy(false); }
+  }
+
+  // Issue #144: immediately republish the signed directory after an owner
+  // Reset key or manager delete from the accounts table, so recorders stop
+  // being offered the displaced/retired key without waiting for the next
+  // owner unlock (which auto-publishes anyway via maybePublishDirectory).
+  async function republishManagerDirectory() {
+    if (!signingPrivateKeyPem) return;
+    try {
+      const managers = await fetchOfferableManagers();
+      const existing = await apiRequest('/api/readings/manager-directory');
+      const nextVersion = (existing.ok
+        ? ((await existing.json()) as { version: number }).version
+        : 0) + 1;
+      await publishDirectoryVersion(signingPrivateKeyPem, nextVersion, managers);
+      setSigningStatus(`Signed manager directory v${nextVersion} published for ${managers.length} manager(s).`);
+    } catch { /* Best-effort: the next owner unlock republishes automatically. */ }
   }
 
   async function createMasterEnvelopeFile() {
@@ -854,6 +1023,7 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
       onUnitTypesConfigChange: setUnitTypesConfig,
       onLock: lockKey,
       keyPage,
+      onManagerDirectoryChanged: republishManagerDirectory,
     };
     return children ? (
       <>{children(managerContext)}</>

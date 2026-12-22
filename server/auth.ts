@@ -23,12 +23,19 @@ export type AuthService = {
   // Owner-creates-manager (#134 follow-up): like createRecorder but for a
   // manager account (never the designated owner — that stays CLI-only).
   createManager?(email: string, password: string, phoneNumber: string): Promise<{ user: AuthUser; enrollmentRequired?: boolean }>;
+  // Reversible account disable/enable (issue #144): disabling blocks
+  // sign-in and revokes sessions but preserves the password and phone
+  // enrollment, so enabling fully restores the account.
+  disableAccount?(uid: string): Promise<void>;
+  enableAccount?(uid: string): Promise<void>;
+  // Legacy aliases kept for existing callers; disableRecorder now has
+  // the same reversible semantics as disableAccount (no credential wipe).
   disableRecorder?(uid: string): Promise<void>;
   deleteRecorder?(uid: string): Promise<void>;
   deleteAccount?(uid: string): Promise<void>;
   verify(token: string): Promise<AuthUser | null>;
 };
-type FakeAccount = { email: string; password: string; phoneNumber?: string; role: UserRole };
+type FakeAccount = { email: string; password: string; phoneNumber?: string; role: UserRole; disabled?: boolean };
 class RecorderAccountError extends Error {
   constructor(readonly reason: 'already-exists' | 'invalid') { super(reason); }
 }
@@ -40,11 +47,26 @@ export function createFakeAuthService(options: { accounts: FakeAccount[]; now?: 
   const accounts = [...options.accounts];
   const sessions = new Map<string, { user: AuthUser; expiresAt: number }>();
   const now = options.now ?? Date.now;
+  // Reversible disable (issue #144): block sign-in and end every live
+  // session while preserving password and phone enrollment.
+  const disableAccount = async (uid: string): Promise<void> => {
+    const account = accounts.find(a => a.email.toLowerCase() === uid.toLowerCase());
+    if (account) account.disabled = true;
+    for (const [existingToken, existing] of sessions) {
+      if (existing.user.uid.toLowerCase() === uid.toLowerCase()) sessions.delete(existingToken);
+    }
+  };
+  const enableAccount = async (uid: string): Promise<void> => {
+    const account = accounts.find(a => a.email.toLowerCase() === uid.toLowerCase());
+    if (account) account.disabled = false;
+  };
   return {
     provider: 'fake',
     async signIn(email, password) {
-      const account = accounts.find(a => a.email.toLowerCase() === email.trim().toLowerCase() && equalSecret(a.password, password));
-      if (!account) throw new Error('Invalid email or password');
+      const account = accounts.find(a => a.email.toLowerCase() === email.trim().toLowerCase());
+      // Disabled accounts cannot sign in (issue #144); the failure is the
+      // same generic credential error so sign-in never reveals the state.
+      if (!account || account.disabled || !equalSecret(account.password, password)) throw new Error('Invalid email or password');
       const signedInAt = now();
       const expiresAt = Math.min(signedInAt + SESSION_LIFETIME_MS, dailySmsSessionExpiresAt(signedInAt / 1000));
       const user: AuthUser = { uid: account.email.toLowerCase(), email: account.email, role: account.role, sessionExpiresAt: expiresAt, smsAuthTime: Math.floor(signedInAt / 1000) };
@@ -75,28 +97,22 @@ export function createFakeAuthService(options: { accounts: FakeAccount[]; now?: 
       accounts.push(account);
       return { user: { uid: normalizedEmail, email: normalizedEmail, role: 'manager' } };
     },
-    async disableRecorder(uid) {
-      // Disable and reset (issue #31): a fresh unknown password and no phone
-      // number, so the old credentials cannot sign in again, and every live
-      // session for the account ends — including the active recorder device
-      // session — so the next request verifies as signed out, not merely
-      // role-blocked by the database row.
-      const account = accounts.find(a => a.email.toLowerCase() === uid.toLowerCase());
-      if (account) {
-        account.password = randomBytes(32).toString('hex');
-        account.phoneNumber = undefined;
-      }
+    disableAccount,
+    enableAccount,
+    async disableRecorder(uid) { await disableAccount(uid); },
+    async deleteRecorder(uid) {
+      const index = accounts.findIndex(a => a.email.toLowerCase() === uid.toLowerCase());
+      if (index >= 0) accounts.splice(index, 1);
       for (const [existingToken, existing] of sessions) {
         if (existing.user.uid.toLowerCase() === uid.toLowerCase()) sessions.delete(existingToken);
       }
     },
-    async deleteRecorder(uid) {
-      const index = accounts.findIndex(a => a.email.toLowerCase() === uid.toLowerCase());
-      if (index >= 0) accounts.splice(index, 1);
-    },
     async deleteAccount(uid) {
       const index = accounts.findIndex(a => a.email.toLowerCase() === uid.toLowerCase());
       if (index >= 0) accounts.splice(index, 1);
+      for (const [existingToken, existing] of sessions) {
+        if (existing.user.uid.toLowerCase() === uid.toLowerCase()) sessions.delete(existingToken);
+      }
     },
     async verify(token) {
       const session = sessions.get(token);
@@ -139,18 +155,22 @@ export function createFirebaseAuthService(options: { projectId?: string; clientE
         throw error;
       }
     },
+    async disableAccount(uid) {
+      // Reversible disable (issue #144, replacing the destructive #31
+      // reset): set only `disabled` and revoke refresh tokens so every
+      // existing session (including the active recorder device session)
+      // ends. The password and phone enrollment are preserved untouched,
+      // so enabling the account fully restores sign-in. The app_users
+      // row is also deactivated and its recorder stamp cleared by the
+      // caller, so a still-unexpired ID token is rejected server-side.
+      await adminAuth!.updateUser(uid, { disabled: true });
+      await adminAuth!.revokeRefreshTokens?.(uid);
+    },
+    async enableAccount(uid) {
+      await adminAuth!.updateUser(uid, { disabled: false });
+    },
     async disableRecorder(uid) {
-      // Disable and reset (issue #31): disable the account, replace its
-      // password with an unknown random one, remove its phone number, and
-      // revoke refresh tokens so every existing session (including the
-      // active recorder device session) ends. The app_users row is also
-      // deactivated and its recorder stamp cleared by the caller, so a
-      // still-unexpired ID token is rejected server-side as well.
-      await adminAuth!.updateUser(uid, {
-        disabled: true,
-        password: randomBytes(32).toString('hex'),
-        phoneNumber: null,
-      });
+      await adminAuth!.updateUser(uid, { disabled: true });
       await adminAuth!.revokeRefreshTokens?.(uid);
     },
     async createManager(email, password, _phoneNumber) {
