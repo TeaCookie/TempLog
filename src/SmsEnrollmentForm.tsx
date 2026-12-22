@@ -142,6 +142,7 @@ export function SmsEnrollmentForm(props: {
   const busyRef = React.useRef(busy);
   busyRef.current = busy;
   const advanceInFlight = React.useRef(false);
+  const verifyInFlight = React.useRef(false);
 
   const applyStep = React.useCallback((result: SmsMfaStep, forEmail: string, forPhone?: string) => {
     if (result === 'already-enrolled') {
@@ -354,7 +355,13 @@ export function SmsEnrollmentForm(props: {
   }
 
   async function verifySmsCode(value: string) {
-    if (busyRef.current) return;
+    // In-flight ref guard (not just the busy state mirror): auto-submit
+    // on the 6th digit plus an immediate Enter/button press can both
+    // fire before the busy state renders/commits. A second complete()
+    // after the first cancelled the session would throw
+    // session-ended and overwrite the success state.
+    if (verifyInFlight.current) return;
+    verifyInFlight.current = true;
     setStatus('');
     setBusy(true);
     try {
@@ -377,6 +384,7 @@ export function SmsEnrollmentForm(props: {
         setStatus(error instanceof Error ? error.message : 'SMS enrollment could not be completed. You can request a new code and retry without recreating the account.');
       }
     } finally {
+      verifyInFlight.current = false;
       setBusy(false);
     }
   }

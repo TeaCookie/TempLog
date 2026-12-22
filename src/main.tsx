@@ -28,6 +28,11 @@ function App() {
   const [enrollmentPrimary, setEnrollmentPrimary] = React.useState(false);
   const [enrollmentNotice, setEnrollmentNotice] = React.useState('');
   const [enrollmentPrefillEmail, setEnrollmentPrefillEmail] = React.useState('');
+  // Guards the verifyEmail link effect against applying the same
+  // single-use code twice (React StrictMode double-invokes effects in
+  // dev; the second apply always fails and overwrote the success
+  // notice with "invalid or expired").
+  const appliedVerifyCodeRef = React.useRef<string | null>(null);
   const [enrollmentPrefillPassword, setEnrollmentPrefillPassword] = React.useState('');
   const [forgotPasswordOpen, setForgotPasswordOpen] = React.useState(false);
   const [forgotEmail, setForgotEmail] = React.useState('');
@@ -108,20 +113,20 @@ function App() {
     const params = new URLSearchParams(window.location.search);
     if (params.get('mode') !== 'verifyEmail') return;
     const code = params.get('oobCode');
-    if (!code) return;
-    let active = true;
-    const stripLinkFromUrl = () => {
-      const url = new URL(window.location.href);
-      url.searchParams.delete('mode');
-      url.searchParams.delete('oobCode');
-      url.searchParams.delete('apiKey');
-      url.searchParams.delete('lang');
-      window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
-    };
+    if (!code || appliedVerifyCodeRef.current === code) return;
+    appliedVerifyCodeRef.current = code;
+    // Strip first: a remounted effect (StrictMode dev double-invoke)
+    // then sees no code to apply again. No `active` guard on the
+    // state updates below — this is the root component, and the
+    // simulated unmount must not swallow the one real result.
+    const url = new URL(window.location.href);
+    url.searchParams.delete('mode');
+    url.searchParams.delete('oobCode');
+    url.searchParams.delete('apiKey');
+    url.searchParams.delete('lang');
+    window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
     void applyEmailVerificationLink(code)
       .then(({ email }) => {
-        if (!active) return;
-        stripLinkFromUrl();
         try {
           localStorage.setItem(EMAIL_VERIFIED_SIGNAL_KEY, JSON.stringify({ email, at: Date.now() }));
         } catch { /* cross-tab signal only; this tab still proceeds */ }
@@ -132,14 +137,11 @@ function App() {
         setEnrollmentNotice('Your email is verified. Enter your password below — setup resumes at the phone-number step, with no email step again. You can also leave and sign in later; setup resumes from this state.');
       })
       .catch(() => {
-        if (!active) return;
-        stripLinkFromUrl();
         setEnrollmentOpen(true);
         setEnrollmentPrimary(false);
         setEnrollmentChoiceNeeded(true);
         setEnrollmentNotice('That email verification link is invalid or has expired. Sign in below — or start SMS enrollment — and use “Resend verification email” to get a fresh link.');
       });
-    return () => { active = false; };
   }, []);
 
   React.useEffect(() => {

@@ -1,5 +1,5 @@
 import { deleteApp, getApp, getApps, initializeApp } from 'firebase/app';
-import { authTimeFromIdToken, decideMeFailure, enrollmentCompletionAction, enrollmentRouteForRole, type EnrollmentRoute } from './auth-session.js';
+import { authTimeFromIdToken, decideMeFailure, enrollmentCompletionAction, enrollmentRouteForRole, shouldHoldForPrimaryEnrollment, type EnrollmentRoute } from './auth-session.js';
 import { createSmsMfaEnrollment, SmsEnrollmentError, type RecorderMfaStep, type SmsMfaStep } from './recorder-mfa.js';
 
 export { enrollmentRouteForRole, type EnrollmentRoute } from './auth-session.js';
@@ -121,6 +121,46 @@ let pendingPrimaryEnrollment: {
   password: string;
 } | undefined;
 
+/**
+ * Cross-tab enrollment flag (#149): primary auth persistence is shared
+ * across tabs, but pendingPrimaryEnrollment above is per-tab memory.
+ * Without this flag a second tab (e.g. the verification-link tab)
+ * would run observeUser's /me retry sequence and sign the shared
+ * session out mid-enrollment in the first tab, surfacing as a
+ * spurious "session has ended" on completion. The enrolling tab
+ * stamps it at sign-in routing; every clear of the pending flag also
+ * clears it; other tabs hold only while the stamp is fresh (see
+ * shouldHoldForPrimaryEnrollment).
+ */
+const PRIMARY_ENROLLMENT_FLAG_KEY = 'templog.primary-enrollment-active';
+
+function markPrimaryEnrollmentActive(): void {
+  try { localStorage.setItem(PRIMARY_ENROLLMENT_FLAG_KEY, String(Date.now())); } catch { /* storage unavailable: own-tab hold still applies */ }
+}
+
+function clearPrimaryEnrollmentActive(): void {
+  try { localStorage.removeItem(PRIMARY_ENROLLMENT_FLAG_KEY); } catch { /* storage unavailable */ }
+}
+
+function primaryEnrollmentFlagTimestamp(): number | null {
+  try {
+    const raw = localStorage.getItem(PRIMARY_ENROLLMENT_FLAG_KEY);
+    if (!raw) return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function holdForPrimaryEnrollment(): boolean {
+  return shouldHoldForPrimaryEnrollment(
+    pendingPrimaryEnrollment !== undefined,
+    primaryEnrollmentFlagTimestamp(),
+    Date.now(),
+  );
+}
+
 
 const useFakeProvider = import.meta.env.VITE_AUTH_PROVIDER !== 'firebase';
 const fakeTokenKey = 'templog.fake-auth-token';
@@ -214,7 +254,7 @@ export async function signIn(email: string, password: string, smsCode?: string):
     await pendingSmsSignIn.resolver.resolveSignIn(assertion);
     pendingSmsSignIn = undefined;
     const resolvedUser = await verifyFirebaseSignIn();
-    pendingPrimaryEnrollment = undefined;
+    pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
     return resolvedUser;
   }
   pendingSmsSignIn = undefined;
@@ -223,7 +263,7 @@ export async function signIn(email: string, password: string, smsCode?: string):
     await signInWithEmailAndPassword(auth, email, password);
     try {
       const signedInUser = await verifyFirebaseSignIn();
-      pendingPrimaryEnrollment = undefined;
+      pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
       return signedInUser;
     } catch (verifyError) {
       // First factor succeeded but the server rejected the session because no
@@ -235,7 +275,7 @@ export async function signIn(email: string, password: string, smsCode?: string):
         if (verifyError.status === 403) {
           // No active role (disabled/unprovisioned): unauthenticated,
           // never an enrollment route.
-          pendingPrimaryEnrollment = undefined;
+          pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
           await signOut(auth).catch(() => undefined);
           throw new Error('This account has no active TempLog role. If you expected access, ask your manager to check your account.');
         }
@@ -248,6 +288,7 @@ export async function signIn(email: string, password: string, smsCode?: string):
           role,
           password,
         };
+        markPrimaryEnrollmentActive();
         throw new SmsEnrollmentRequired(role, email.trim().toLowerCase(), true);
       }
       throw verifyError;
@@ -262,7 +303,7 @@ export async function signIn(email: string, password: string, smsCode?: string):
     const phoneHint = resolver.hints.find((hint) => hint.factorId === PhoneMultiFactorGenerator.FACTOR_ID);
     if (!phoneHint || !('phoneNumber' in phoneHint) || typeof phoneHint.phoneNumber !== 'string') {
       const role = await roleFromIdTokenClaims();
-      pendingPrimaryEnrollment = undefined;
+      pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
       await signOut(auth).catch(() => undefined);
       throw new SmsEnrollmentRequired(role, email.trim().toLowerCase());
     }
@@ -523,15 +564,15 @@ export async function establishSessionAfterPrimaryEnrollment(): Promise<SignedIn
   }
   try {
     const establishedUser = await verifyFirebaseSignIn(true);
-    pendingPrimaryEnrollment = undefined;
+    pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
     return establishedUser;
   } catch (error) {
     if (error instanceof SecondFactorRejectedError && enrollmentCompletionAction(error.status) === 'daily-fallback') {
-      pendingPrimaryEnrollment = undefined;
+      pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
       return signIn(pending.email, pending.password);
     }
     if (error instanceof SecondFactorRejectedError && error.status === 403) {
-      pendingPrimaryEnrollment = undefined;
+      pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
       await signOut(firebaseAuth()).catch(() => undefined);
       throw new Error('This account has no active TempLog role. If you expected access, ask your manager to check your account.');
     }
@@ -543,7 +584,7 @@ export async function establishSessionAfterPrimaryEnrollment(): Promise<SignedIn
 
 /** Abandon in-place enrollment (#139): drop the held first-factor session. */
 export async function cancelPrimaryEnrollmentSession(): Promise<void> {
-  pendingPrimaryEnrollment = undefined;
+  pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
   await primaryManagerEnrollment.cancel().catch(() => undefined);
   await primaryRecorderEnrollment.cancel().catch(() => undefined);
   if (!useFakeProvider) {
@@ -595,7 +636,7 @@ function notifyServerSignOut(token: string | null | undefined): void {
 
 export async function signOutUser(): Promise<void> {
   pendingSmsSignIn = undefined;
-  pendingPrimaryEnrollment = undefined;
+  pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
   await recorderMfaEnrollment.cancel();
   await managerMfaEnrollment.cancel().catch(() => undefined);
   await primaryRecorderEnrollment.cancel().catch(() => undefined);
@@ -629,10 +670,12 @@ export function observeUser(callback: (user: SignedInUser | null) => void): () =
       callback(null);
       return;
     }
-    if (pendingPrimaryEnrollment) {
+    if (holdForPrimaryEnrollment()) {
       // #139: the first-factor session is held for in-place enrollment.
       // /me would 401 until enrollment completes, and the retry/sign-out
       // path below must not bounce the session out from under the form.
+      // The cross-tab flag (#149) extends the hold to tabs that never
+      // set the pending flag in their own memory.
       callback(null);
       return;
     }
@@ -655,7 +698,7 @@ export function observeUser(callback: (user: SignedInUser | null) => void): () =
         // Re-checked per attempt (#139): this handler may have entered
         // just before signIn() set the pending flag, and the retry
         // sequence must not sign the held session out mid-enrollment.
-        if (pendingPrimaryEnrollment) {
+        if (holdForPrimaryEnrollment()) {
           callback(null);
           return;
         }
