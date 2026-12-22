@@ -4,7 +4,7 @@ import './style.css';
 import { PushProof } from './push/PushProof';
 import { AdminKeySetup } from './readings/AdminKeySetup';
 import { ManagerDashboard } from './readings/ManagerDashboard';
-import { completePasswordReset, observeUser, sendPasswordResetEmail, signIn, signOutUser, SmsEnrollmentRequired, SmsSecondFactorRequired, verifyPasswordResetLink, type SignedInUser } from './auth';
+import { applyEmailVerificationLink, cancelPrimaryEnrollmentSession, completePasswordReset, EMAIL_VERIFIED_SIGNAL_KEY, establishSessionAfterPrimaryEnrollment, observeUser, sendPasswordResetEmail, signIn, signOutUser, SmsEnrollmentRequired, SmsSecondFactorRequired, verifyPasswordResetLink, type SignedInUser } from './auth';
 import { SmsEnrollmentForm, type SmsEnrollmentKind } from './SmsEnrollmentForm';
 import { PASSWORD_RESET_LINK_GUIDANCE_MESSAGE, parsePasswordResetLink, PasswordResetLinkError } from './password-reset';
 import { ReadingForm } from './readings/ReadingForm';
@@ -25,8 +25,16 @@ function App() {
   const [enrollmentOpen, setEnrollmentOpen] = React.useState(false);
   const [enrollmentKind, setEnrollmentKind] = React.useState<SmsEnrollmentKind>('manager');
   const [enrollmentChoiceNeeded, setEnrollmentChoiceNeeded] = React.useState(false);
+  // #139: true only when sign-in retained the primary session for
+  // in-place self-enrollment (completes straight into a session).
+  const [enrollmentPrimary, setEnrollmentPrimary] = React.useState(false);
   const [enrollmentNotice, setEnrollmentNotice] = React.useState('');
   const [enrollmentPrefillEmail, setEnrollmentPrefillEmail] = React.useState('');
+  // Guards the verifyEmail link effect against applying the same
+  // single-use code twice (React StrictMode double-invokes effects in
+  // dev; the second apply always fails and overwrote the success
+  // notice with "invalid or expired").
+  const appliedVerifyCodeRef = React.useRef<string | null>(null);
   const [enrollmentPrefillPassword, setEnrollmentPrefillPassword] = React.useState('');
   const [forgotPasswordOpen, setForgotPasswordOpen] = React.useState(false);
   const [forgotEmail, setForgotEmail] = React.useState('');
@@ -95,6 +103,49 @@ function App() {
     return () => { active = false; };
   }, []);
 
+  // An email-verification link lands back in the app
+  // (mode=verifyEmail&oobCode=..., handleCodeInApp). Apply the code
+  // here — this is the callback from the link press — then open
+  // enrollment already at the phone-number seam for that account
+  // (secondary mode: this fresh tab has no retained sign-in session,
+  // so it asks for the password once, then resumes by state), and
+  // signal other open tabs so a tab still showing the email step
+  // advances itself. Strip the code from the URL either way.
+  React.useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('mode') !== 'verifyEmail') return;
+    const code = params.get('oobCode');
+    if (!code || appliedVerifyCodeRef.current === code) return;
+    appliedVerifyCodeRef.current = code;
+    // Strip first: a remounted effect (StrictMode dev double-invoke)
+    // then sees no code to apply again. No `active` guard on the
+    // state updates below — this is the root component, and the
+    // simulated unmount must not swallow the one real result.
+    const url = new URL(window.location.href);
+    url.searchParams.delete('mode');
+    url.searchParams.delete('oobCode');
+    url.searchParams.delete('apiKey');
+    url.searchParams.delete('lang');
+    window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    void applyEmailVerificationLink(code)
+      .then(({ email }) => {
+        try {
+          localStorage.setItem(EMAIL_VERIFIED_SIGNAL_KEY, JSON.stringify({ email, at: Date.now() }));
+        } catch { /* cross-tab signal only; this tab still proceeds */ }
+        setEnrollmentOpen(true);
+        setEnrollmentPrimary(false);
+        setEnrollmentChoiceNeeded(true);
+        setEnrollmentPrefillEmail(email);
+        setEnrollmentNotice('Your email is verified. Enter your password below — setup resumes at the phone-number step, with no email step again. You can also leave and sign in later; setup resumes from this state.');
+      })
+      .catch(() => {
+        setEnrollmentOpen(true);
+        setEnrollmentPrimary(false);
+        setEnrollmentChoiceNeeded(true);
+        setEnrollmentNotice('That email verification link is invalid or has expired. Sign in below — or start SMS enrollment — and use “Resend verification email” to get a fresh link.');
+      });
+  }, []);
+
   React.useEffect(() => {
     if (!user) return;
     const remaining = user.sessionExpiresAt - Date.now();
@@ -126,13 +177,20 @@ function App() {
         setEnrollmentKind(route === 'recorder' ? 'recorder' : 'manager');
         setEnrollmentChoiceNeeded(route === 'choice');
         setEnrollmentOpen(true);
+        setEnrollmentPrimary(error.primarySession);
         setEnrollmentPrefillEmail(error.email ?? email);
         setEnrollmentPrefillPassword(password);
         setEnrollmentNotice(route === 'recorder'
-          ? 'This recorder account has no SMS second factor yet. Enroll SMS verification below, then sign in again. If setup was started by a manager and not finished, enrolling here finishes the same account — no new account is created.'
+          ? error.primarySession
+            ? 'This recorder account has no SMS second factor yet. Enroll SMS verification below — you\'ll stay signed in, with no second SMS code afterwards (#139).'
+            : 'This recorder account has no SMS second factor yet. Enroll SMS verification below, then sign in again. Setup resumes from the account’s current state — an already-verified email goes straight to the phone-number step, and no new account is created.'
           : route === 'manager'
-            ? 'This manager account has no SMS second factor yet. Enroll SMS verification below, then sign in again. If enrollment fails, you can retry here without recreating the account.'
-            : 'This account has no SMS second factor yet. Choose whether it is a manager or recorder account below, enroll SMS verification, then sign in again.');
+            ? error.primarySession
+              ? 'This manager account has no SMS second factor yet. Enroll SMS verification below — you\'ll stay signed in, with no second SMS code afterwards (#139).'
+              : 'This manager account has no SMS second factor yet. Enroll SMS verification below, then sign in again. If enrollment fails, you can retry here without recreating the account.'
+            : error.primarySession
+              ? 'This account has no SMS second factor yet. Choose whether it is a manager or recorder account below, then enroll SMS verification — you\'ll stay signed in afterwards (#139).'
+              : 'This account has no SMS second factor yet. Choose whether it is a manager or recorder account below, enroll SMS verification, then sign in again.');
       } else {
         setAuthError(error instanceof Error ? error.message : 'Sign-in failed');
       }
@@ -182,6 +240,20 @@ function App() {
   async function submitSignOut() {
     await signOutUser();
     setUser(null);
+  }
+
+  function handleEnrollmentToggle() {
+    // Hiding a primary enrollment abandons the held first-factor
+    // session (#139); hiding secondary enrollment just collapses the form.
+    if (enrollmentOpen && enrollmentPrimary) {
+      void cancelPrimaryEnrollmentSession();
+    }
+    setEnrollmentOpen(!enrollmentOpen);
+    setEnrollmentPrimary(false);
+    setEnrollmentNotice('');
+    setEnrollmentChoiceNeeded(false);
+    setEnrollmentKind('manager');
+    setEnrollmentPrefillEmail(email);
   }
 
   return (
@@ -278,7 +350,7 @@ function App() {
               <button type="submit" disabled={forgotBusy}>{forgotBusy ? 'Working…' : 'Send password reset email'}</button>
             </form>
           )}
-          <button type="button" className="enroll-toggle" onClick={() => { setEnrollmentOpen(!enrollmentOpen); setEnrollmentNotice(''); setEnrollmentChoiceNeeded(false); setEnrollmentKind('manager'); setEnrollmentPrefillEmail(email); }}>
+          <button type="button" className="enroll-toggle" onClick={handleEnrollmentToggle}>
             {enrollmentOpen ? 'Hide SMS enrollment' : 'New here? Set up SMS verification'}
           </button>
           {enrollmentOpen && (
@@ -291,12 +363,46 @@ function App() {
                 </div>
               )}
               <SmsEnrollmentForm
-                key={`${enrollmentKind}:${enrollmentPrefillEmail}`}
+                key={`${enrollmentKind}:${enrollmentPrefillEmail}:${enrollmentPrimary ? 'primary' : 'secondary'}`}
                 kind={enrollmentKind}
+                sessionMode={enrollmentPrimary ? 'primary' : 'secondary'}
+                primaryEmail={enrollmentPrefillEmail}
                 initialEmail={enrollmentPrefillEmail}
                 initialPassword={enrollmentPrefillPassword}
                 heading={enrollmentKind === 'manager' ? 'Manager SMS enrollment' : 'Recorder SMS enrollment'}
-                onDone={() => setEnrollmentNotice('')}
+                onDone={async () => {
+                  if (!enrollmentPrimary) {
+                    setEnrollmentNotice('');
+                    return;
+                  }
+                  // #139: enrollment just completed on the primary
+                  // session — establish it directly. If the provider's
+                  // token still needs the daily SMS, establishment has
+                  // already sent that code; land on the daily prompt
+                  // with zero manual re-entry.
+                  try {
+                    const establishedUser = await establishSessionAfterPrimaryEnrollment();
+                    setEnrollmentOpen(false);
+                    setEnrollmentPrimary(false);
+                    setEnrollmentNotice('');
+                    setAuthError('');
+                    setPassword('');
+                    setSmsRequired(false);
+                    setSmsCode('');
+                    setUser(establishedUser);
+                  } catch (error) {
+                    if (error instanceof SmsSecondFactorRequired) {
+                      setEnrollmentOpen(false);
+                      setEnrollmentPrimary(false);
+                      setSmsRequired(true);
+                      setSmsPhone(error.phoneNumber);
+                      setSmsCode('');
+                      setEnrollmentNotice('SMS enrollment complete. Enter the daily SMS code we just sent to finish signing in.');
+                    } else {
+                      setEnrollmentNotice(error instanceof Error ? error.message : 'Enrollment finished, but signing in could not be completed.');
+                    }
+                  }
+                }}
               />
             </>
           )}        </main>

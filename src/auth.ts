@@ -1,16 +1,20 @@
 import { deleteApp, getApp, getApps, initializeApp } from 'firebase/app';
-import { authTimeFromIdToken, decideMeFailure, enrollmentRouteForRole, type EnrollmentRoute } from './auth-session.js';
-import { createSmsMfaEnrollment, type RecorderMfaStep, type SmsMfaStep } from './recorder-mfa.js';
+import { authTimeFromIdToken, decideMeFailure, enrollmentCompletionAction, enrollmentRouteForRole, shouldHoldForPrimaryEnrollment, type EnrollmentRoute } from './auth-session.js';
+import { createSmsMfaEnrollment, SmsEnrollmentError, type RecorderMfaStep, type SmsMfaStep } from './recorder-mfa.js';
 
 export { enrollmentRouteForRole, type EnrollmentRoute } from './auth-session.js';
 export {
+  EMAIL_VERIFIED_SIGNAL_KEY,
   EmailVerificationRequiredError,
   SmsEnrollmentError,
   clearSmsEnrollmentIntent,
+  isEnrollmentSessionEnded,
   loadSmsEnrollmentIntent,
   saveSmsEnrollmentIntent,
 } from './recorder-mfa.js';
 import {
+  applyActionCode,
+  checkActionCode,
   confirmPasswordReset as firebaseConfirmPasswordReset,
   connectAuthEmulator,
   getAuth,
@@ -52,7 +56,18 @@ export class SmsEnrollmentRequired extends Error {
    * existed) means the UI must let the user choose. The server exposes no
    * role lookup before SMS verification.
    */
-  constructor(readonly role: 'manager' | 'recorder' | 'unknown' = 'unknown', readonly email?: string) {
+  constructor(
+    readonly role: 'manager' | 'recorder' | 'unknown' = 'unknown',
+    readonly email?: string,
+    /**
+     * True when the primary first-factor session was retained for in-place
+     * enrollment (#139): the form enrolls on that session and completion
+     * establishes it directly, with no second SMS or manual re-sign-in.
+     * False keeps the legacy throwaway-session enrollment (sign in again
+     * afterwards).
+     */
+    readonly primarySession: boolean = false,
+  ) {
     super('SMS enrollment is required before this account can sign in.');
   }
   get route(): EnrollmentRoute {
@@ -90,6 +105,61 @@ let pendingSmsSignIn: {
   resolver: ReturnType<typeof getMultiFactorResolver>;
   verificationId: string;
 } | undefined;
+
+/**
+ * First-factor session retained for in-place primary enrollment (#139):
+ * set when /me rejects a first-factor sign-in for lack of a phone factor
+ * (401) instead of signing out, cleared when enrollment completes into a
+ * session, when the fallback daily sign-in is driven, or on cancel.
+ * The password is kept in memory only for that fallback re-drive; it is
+ * never persisted. While set, observeUser must not bounce the held
+ * session over the expected 401s.
+ */
+let pendingPrimaryEnrollment: {
+  email: string;
+  role: 'manager' | 'recorder' | 'unknown';
+  password: string;
+} | undefined;
+
+/**
+ * Cross-tab enrollment flag (#149): primary auth persistence is shared
+ * across tabs, but pendingPrimaryEnrollment above is per-tab memory.
+ * Without this flag a second tab (e.g. the verification-link tab)
+ * would run observeUser's /me retry sequence and sign the shared
+ * session out mid-enrollment in the first tab, surfacing as a
+ * spurious "session has ended" on completion. The enrolling tab
+ * stamps it at sign-in routing; every clear of the pending flag also
+ * clears it; other tabs hold only while the stamp is fresh (see
+ * shouldHoldForPrimaryEnrollment).
+ */
+const PRIMARY_ENROLLMENT_FLAG_KEY = 'templog.primary-enrollment-active';
+
+function markPrimaryEnrollmentActive(): void {
+  try { localStorage.setItem(PRIMARY_ENROLLMENT_FLAG_KEY, String(Date.now())); } catch { /* storage unavailable: own-tab hold still applies */ }
+}
+
+function clearPrimaryEnrollmentActive(): void {
+  try { localStorage.removeItem(PRIMARY_ENROLLMENT_FLAG_KEY); } catch { /* storage unavailable */ }
+}
+
+function primaryEnrollmentFlagTimestamp(): number | null {
+  try {
+    const raw = localStorage.getItem(PRIMARY_ENROLLMENT_FLAG_KEY);
+    if (!raw) return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function holdForPrimaryEnrollment(): boolean {
+  return shouldHoldForPrimaryEnrollment(
+    pendingPrimaryEnrollment !== undefined,
+    primaryEnrollmentFlagTimestamp(),
+    Date.now(),
+  );
+}
 
 
 const useFakeProvider = import.meta.env.VITE_AUTH_PROVIDER !== 'firebase';
@@ -136,8 +206,11 @@ async function currentFakeUser(): Promise<SignedInUser | null> {
   return (await response.json() as { user: SignedInUser }).user;
 }
 
-async function verifyFirebaseSignIn(): Promise<SignedInUser> {
-  const token = await firebaseAuth().currentUser?.getIdToken();
+async function verifyFirebaseSignIn(forceRefresh = false): Promise<SignedInUser> {
+  // forceRefresh (#139): post-enrollment establishment must mint the token
+  // issued after the factor enrolled, not serve the cached pre-enrollment
+  // token that lacks the phone second-factor claim.
+  const token = await firebaseAuth().currentUser?.getIdToken(forceRefresh);
   if (!token) throw new Error('The API could not verify your sign-in');
   // Report the sign-in BEFORE /api/auth/me: for recorders the login-event
   // records this sign-in's SMS auth_time as the single active device
@@ -180,28 +253,43 @@ export async function signIn(email: string, password: string, smsCode?: string):
     const assertion = PhoneMultiFactorGenerator.assertion(credential);
     await pendingSmsSignIn.resolver.resolveSignIn(assertion);
     pendingSmsSignIn = undefined;
-    return verifyFirebaseSignIn();
+    const resolvedUser = await verifyFirebaseSignIn();
+    pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
+    return resolvedUser;
   }
   pendingSmsSignIn = undefined;
 
   try {
     await signInWithEmailAndPassword(auth, email, password);
     try {
-      return await verifyFirebaseSignIn();
+      const signedInUser = await verifyFirebaseSignIn();
+      pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
+      return signedInUser;
     } catch (verifyError) {
       // First factor succeeded but the server rejected the session because no
       // phone second factor is enrolled yet: route to enrollment, not a dead
       // end — role-aware (#134), so recorders never open the manager form.
       if (verifyError instanceof SecondFactorRejectedError) {
-        // Read the claim before sign-out clears the current user.
+        // Read the claim before any sign-out clears the current user.
         const role = verifyError.status === 403 ? 'unknown' : await roleFromIdTokenClaims();
-        await signOut(auth).catch(() => undefined);
         if (verifyError.status === 403) {
           // No active role (disabled/unprovisioned): unauthenticated,
           // never an enrollment route.
+          pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
+          await signOut(auth).catch(() => undefined);
           throw new Error('This account has no active TempLog role. If you expected access, ask your manager to check your account.');
         }
-        throw new SmsEnrollmentRequired(role, email.trim().toLowerCase());
+        // #139: retain the first-factor session for in-place enrollment
+        // instead of signing out. observeUser holds the session while
+        // pendingPrimaryEnrollment is set; completion establishes it
+        // directly (see establishSessionAfterPrimaryEnrollment).
+        pendingPrimaryEnrollment = {
+          email: email.trim().toLowerCase(),
+          role,
+          password,
+        };
+        markPrimaryEnrollmentActive();
+        throw new SmsEnrollmentRequired(role, email.trim().toLowerCase(), true);
       }
       throw verifyError;
     }
@@ -215,6 +303,7 @@ export async function signIn(email: string, password: string, smsCode?: string):
     const phoneHint = resolver.hints.find((hint) => hint.factorId === PhoneMultiFactorGenerator.FACTOR_ID);
     if (!phoneHint || !('phoneNumber' in phoneHint) || typeof phoneHint.phoneNumber !== 'string') {
       const role = await roleFromIdTokenClaims();
+      pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
       await signOut(auth).catch(() => undefined);
       throw new SmsEnrollmentRequired(role, email.trim().toLowerCase());
     }
@@ -231,6 +320,20 @@ export async function signIn(email: string, password: string, smsCode?: string):
       recaptcha.clear();
     }
   }
+}
+
+/**
+ * Send the verification email with the link landing back in this app
+ * (?mode=verifyEmail&oobCode=...) instead of the Firebase-hosted
+ * action page: the app applies the code (applyEmailVerificationLink),
+ * then renders from the account's verified state and prompts straight
+ * into the phone/SMS seam. Shared by both enrollment adapters.
+ */
+function sendEnrollmentVerificationEmail(user: Parameters<typeof sendEmailVerification>[0]): Promise<void> {
+  return sendEmailVerification(user, {
+    url: `${window.location.origin}${window.location.pathname}`,
+    handleCodeInApp: true,
+  });
 }
 
 function createFirebaseSmsEnrollment(kind: 'recorder' | 'manager') {
@@ -251,7 +354,7 @@ function createFirebaseSmsEnrollment(kind: 'recorder' | 'manager') {
           await reload(user);
           return user.emailVerified;
         },
-        sendEmailVerification: () => sendEmailVerification(user),
+        sendEmailVerification: () => sendEnrollmentVerificationEmail(user),
         async sendSmsCode(phoneNumber: string) {
           const session = await multiFactor(user).getSession();
           const recaptcha = new RecaptchaVerifier(auth, recaptchaId, { size: 'invisible' });
@@ -289,11 +392,69 @@ function createFirebaseSmsEnrollment(kind: 'recorder' | 'manager') {
   });
 }
 
+/**
+ * In-place self-enrollment on the primary session (#139). The adapter's
+ * "sign-in" step requires the retained first-factor session to belong to
+ * the enrolling email and otherwise does nothing (the password is never
+ * re-asked); close() is a no-op so the shared state machine's routine
+ * cancels cannot sign the primary session out from under the form. The
+ * secondary-app factory above remains for enrollment started without a
+ * retained sign-in session (the sign-in page's manual enrollment and
+ * resuming from an email-verification link in a fresh tab).
+ */
+function createFirebasePrimarySmsEnrollment(kind: 'recorder' | 'manager') {
+  const displayName = kind === 'manager' ? 'Manager phone' : 'Recorder phone';
+  const recaptchaId = kind === 'manager' ? 'manager-mfa-recaptcha' : 'recorder-mfa-recaptcha';
+  return createSmsMfaEnrollment({
+    async signInWithEmailAndPassword(email) {
+      const auth = firebaseAuth();
+      const user = auth.currentUser;
+      if (!user || user.email?.toLowerCase() !== email.trim().toLowerCase()) {
+        throw new SmsEnrollmentError(
+          'Your sign-in session has ended (for example after a page refresh). Sign in again to finish SMS enrollment; any progress already saved with Firebase, such as a verified email or an enrolled phone, will resume where it left off.',
+        );
+      }
+      return {
+        async isEmailVerified() {
+          await reload(user);
+          return user.emailVerified;
+        },
+        sendEmailVerification: () => sendEnrollmentVerificationEmail(user),
+        async sendSmsCode(phoneNumber: string) {
+          const session = await multiFactor(user).getSession();
+          const recaptcha = new RecaptchaVerifier(auth, recaptchaId, { size: 'invisible' });
+          try {
+            return await new PhoneAuthProvider(auth).verifyPhoneNumber({ phoneNumber, session }, recaptcha);
+          } finally {
+            recaptcha.clear();
+          }
+        },
+        async enrollSmsCode(verificationId: string, code: string) {
+          const phoneCredential = PhoneAuthProvider.credential(verificationId, code);
+          const assertion = PhoneMultiFactorGenerator.assertion(phoneCredential);
+          await multiFactor(user).enroll(assertion, displayName);
+        },
+        async enrolledPhoneNumbers() {
+          const factors = multiFactor(user).enrolledFactors;
+          return factors
+            .filter((factor) => factor.factorId === PhoneMultiFactorGenerator.FACTOR_ID && 'phoneNumber' in factor)
+            .map((factor) => String((factor as unknown as { phoneNumber: unknown }).phoneNumber));
+        },
+        // The primary session must survive enrollment steps and
+        // completion (#139): it becomes the established signed-in session.
+        async close() { /* deliberately a no-op on the primary session */ },
+      };
+    },
+  });
+}
+
 const recorderMfaEnrollment = createFirebaseSmsEnrollment('recorder');
 const managerMfaEnrollment = createFirebaseSmsEnrollment('manager');
+const primaryRecorderEnrollment = createFirebasePrimarySmsEnrollment('recorder');
+const primaryManagerEnrollment = createFirebasePrimarySmsEnrollment('manager');
 
-export async function beginRecorderSmsEnrollment(email: string, password: string, phoneNumber: string): Promise<RecorderMfaStep> {
-  return recorderMfaEnrollment.begin(email, password, phoneNumber);
+export async function beginRecorderSmsEnrollment(email: string, password: string): Promise<RecorderMfaStep> {
+  return recorderMfaEnrollment.begin(email, password);
 }
 
 export async function sendRecorderSmsEnrollment(phoneNumber: string): Promise<RecorderMfaStep> {
@@ -316,8 +477,8 @@ export async function cancelRecorderSmsEnrollment(): Promise<void> {
   await recorderMfaEnrollment.cancel();
 }
 
-export async function beginManagerSmsEnrollment(email: string, password: string, phoneNumber: string): Promise<SmsMfaStep> {
-  return managerMfaEnrollment.begin(email, password, phoneNumber);
+export async function beginManagerSmsEnrollment(email: string, password: string): Promise<SmsMfaStep> {
+  return managerMfaEnrollment.begin(email, password);
 }
 
 export async function sendManagerSmsEnrollment(phoneNumber: string): Promise<SmsMfaStep> {
@@ -340,15 +501,123 @@ export async function cancelManagerSmsEnrollment(): Promise<void> {
   await managerMfaEnrollment.cancel();
 }
 
+// Primary-session self-enrollment (#139): same steps as the secondary
+// flow, but on the retained first-factor session — no password re-entry.
+export async function beginPrimaryRecorderSmsEnrollment(email: string): Promise<SmsMfaStep> {
+  return primaryRecorderEnrollment.begin(email, '');
+}
+
+export async function sendPrimaryRecorderSmsEnrollment(phoneNumber: string): Promise<SmsMfaStep> {
+  return primaryRecorderEnrollment.sendSms(phoneNumber);
+}
+
+export async function completePrimaryRecorderSmsEnrollment(code: string): Promise<void> {
+  await primaryRecorderEnrollment.complete(code);
+}
+
+export async function resendPrimaryRecorderEmailVerification(): Promise<boolean> {
+  return primaryRecorderEnrollment.resendEmailVerification();
+}
+
+export async function checkPrimaryRecorderEmailVerified(): Promise<boolean> {
+  return primaryRecorderEnrollment.checkEmailVerified();
+}
+
+export async function beginPrimaryManagerSmsEnrollment(email: string): Promise<SmsMfaStep> {
+  return primaryManagerEnrollment.begin(email, '');
+}
+
+export async function sendPrimaryManagerSmsEnrollment(phoneNumber: string): Promise<SmsMfaStep> {
+  return primaryManagerEnrollment.sendSms(phoneNumber);
+}
+
+export async function completePrimaryManagerSmsEnrollment(code: string): Promise<void> {
+  await primaryManagerEnrollment.complete(code);
+}
+
+export async function resendPrimaryManagerEmailVerification(): Promise<boolean> {
+  return primaryManagerEnrollment.resendEmailVerification();
+}
+
+export async function checkPrimaryManagerEmailVerified(): Promise<boolean> {
+  return primaryManagerEnrollment.checkEmailVerified();
+}
+
+/**
+ * Complete #139 primary enrollment into an authenticated session.
+ * Enrolling issues a fresh token carrying the phone second factor while
+ * keeping the first-factor sign-in's auth_time (verified against the
+ * emulator), so forcing a refresh and reporting the login-event before
+ * /me establishes the session with no second SMS and no re-sign-in.
+ * If a provider's post-enrollment token still lacks an accepted second
+ * factor (401), fall back to auto-driving the daily SMS sign-in with
+ * the retained in-memory credentials — one extra code, thrown as
+ * SmsSecondFactorRequired with the code already sent, and zero manual
+ * re-entry.
+ */
+export async function establishSessionAfterPrimaryEnrollment(): Promise<SignedInUser> {
+  const pending = pendingPrimaryEnrollment;
+  if (!pending || !firebaseAuth().currentUser) {
+    throw new SmsEnrollmentError(
+      'Your sign-in session has ended (for example after a page refresh). Sign in again to finish SMS enrollment.',
+    );
+  }
+  try {
+    const establishedUser = await verifyFirebaseSignIn(true);
+    pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
+    return establishedUser;
+  } catch (error) {
+    if (error instanceof SecondFactorRejectedError && enrollmentCompletionAction(error.status) === 'daily-fallback') {
+      pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
+      return signIn(pending.email, pending.password);
+    }
+    if (error instanceof SecondFactorRejectedError && error.status === 403) {
+      pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
+      await signOut(firebaseAuth()).catch(() => undefined);
+      throw new Error('This account has no active TempLog role. If you expected access, ask your manager to check your account.');
+    }
+    // Transient/other failures keep the pending context so the held
+    // session is not bounced; the form can be reopened to retry.
+    throw error;
+  }
+}
+
+/** Abandon in-place enrollment (#139): drop the held first-factor session. */
+export async function cancelPrimaryEnrollmentSession(): Promise<void> {
+  pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
+  await primaryManagerEnrollment.cancel().catch(() => undefined);
+  await primaryRecorderEnrollment.cancel().catch(() => undefined);
+  if (!useFakeProvider) {
+    await signOut(firebaseAuth()).catch(() => undefined);
+  }
+}
+
+/**
+ * Apply an email-verification link that landed back in the app
+ * (?mode=verifyEmail&oobCode=..., see sendEnrollmentVerificationEmail).
+ * Returns the verified account's email so the UI can open enrollment
+ * already at the phone/SMS seam for that account. checkActionCode runs
+ * first so an invalid/expired code fails before anything is applied.
+ */
+export async function applyEmailVerificationLink(code: string): Promise<{ email: string }> {
+  if (useFakeProvider) {
+    throw new Error('Email verification links are not available with the local test sign-in.');
+  }
+  const auth = firebaseAuth();
+  const info = await checkActionCode(auth, code);
+  const email = info.data.email ?? '';
+  await applyActionCode(auth, code);
+  return { email };
+}
+
 export async function beginSmsEnrollment(
   kind: 'manager' | 'recorder',
   email: string,
   password: string,
-  phoneNumber: string,
 ): Promise<SmsMfaStep> {
   return kind === 'manager'
-    ? beginManagerSmsEnrollment(email, password, phoneNumber)
-    : beginRecorderSmsEnrollment(email, password, phoneNumber);
+    ? beginManagerSmsEnrollment(email, password)
+    : beginRecorderSmsEnrollment(email, password);
 }
 
 function notifyServerSignOut(token: string | null | undefined): void {
@@ -367,8 +636,11 @@ function notifyServerSignOut(token: string | null | undefined): void {
 
 export async function signOutUser(): Promise<void> {
   pendingSmsSignIn = undefined;
+  pendingPrimaryEnrollment = undefined; clearPrimaryEnrollmentActive();
   await recorderMfaEnrollment.cancel();
   await managerMfaEnrollment.cancel().catch(() => undefined);
+  await primaryRecorderEnrollment.cancel().catch(() => undefined);
+  await primaryManagerEnrollment.cancel().catch(() => undefined);
   if (useFakeProvider) {
     notifyServerSignOut(localStorage.getItem(fakeTokenKey));
     localStorage.removeItem(fakeTokenKey);
@@ -398,6 +670,15 @@ export function observeUser(callback: (user: SignedInUser | null) => void): () =
       callback(null);
       return;
     }
+    if (holdForPrimaryEnrollment()) {
+      // #139: the first-factor session is held for in-place enrollment.
+      // /me would 401 until enrollment completes, and the retry/sign-out
+      // path below must not bounce the session out from under the form.
+      // The cross-tab flag (#149) extends the hold to tabs that never
+      // set the pending flag in their own memory.
+      callback(null);
+      return;
+    }
     // Record the login-event before /me whenever the SMS auth_time changed
     // (#135): onAuthStateChanged fires as soon as MFA resolves, possibly
     // before signIn()'s own login-event lands, and /me would then reject
@@ -414,6 +695,13 @@ export function observeUser(callback: (user: SignedInUser | null) => void): () =
       let token = await firebaseUser.getIdToken();
       await postLoginEvent(token);
       for (let attempt = 0; ; attempt += 1) {
+        // Re-checked per attempt (#139): this handler may have entered
+        // just before signIn() set the pending flag, and the retry
+        // sequence must not sign the held session out mid-enrollment.
+        if (holdForPrimaryEnrollment()) {
+          callback(null);
+          return;
+        }
         let response: Response;
         try {
           response = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });

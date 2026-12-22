@@ -268,13 +268,21 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
   app.post('/api/recorders', requireManagerUser, async (request, response) => {
     if (!auth.createRecorder) { response.status(501).json({ error: 'Recorder account creation is not available' }); return; }
     const body = request.body as { email?: unknown; password?: unknown; phoneNumber?: unknown } | undefined;
+    // Phone is optional (#137-style): the recorder supplies and proves
+    // their own number at SMS enrollment on their own device — a phone
+    // entered here was never stored (the Firebase provider ignores it)
+    // and inline onboarding on the manager's device cannot finish,
+    // because the recorder's session key lives on the recorder's device.
+    // A phone sent by older clients is still format-checked.
+    const phoneNumber = typeof body?.phoneNumber === 'string' ? body.phoneNumber.trim() : '';
     if (typeof body?.email !== 'string' || !/^\S+@\S+\.\S+$/.test(body.email.trim()) ||
       typeof body.password !== 'string' || body.password.length < 6 ||
-      typeof body.phoneNumber !== 'string' || !/^\+[1-9]\d{7,14}$/.test(body.phoneNumber.trim())) {
-      response.status(400).json({ error: 'Enter a valid email, a password of at least 6 characters, and a phone number in E.164 format' }); return;
+      (body?.phoneNumber !== undefined && body?.phoneNumber !== null &&
+        (typeof body.phoneNumber !== 'string' || !/^\+[1-9]\d{7,14}$/.test(phoneNumber)))) {
+      response.status(400).json({ error: 'Enter a valid email and a password of at least 6 characters' }); return;
     }
     try {
-      const result = await auth.createRecorder(body.email, body.password, body.phoneNumber.trim());
+      const result = await auth.createRecorder(body.email, body.password, phoneNumber);
       try {
         await database.query(`INSERT INTO app_users (firebase_uid,email,role,active) VALUES ($1,$2,'recorder',TRUE)`,
           [result.user.uid, result.user.email]);

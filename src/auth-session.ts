@@ -40,6 +40,41 @@ export function decideMeFailure(
 }
 
 /**
+ * Cross-tab primary-enrollment hold (#149): Firebase primary auth
+ * persistence is shared across tabs, so a second tab whose own JS
+ * memory never set the pending flag would otherwise run the /me
+ * retry sequence and sign the shared session out from under the
+ * enrolling tab (#135 retry exhaustion). The enrolling tab publishes
+ * a timestamped localStorage flag; other tabs hold while it is fresh.
+ * The freshness bound keeps a stale flag (enrolling tab closed
+ * mid-flow) from holding forever.
+ */
+export const PRIMARY_ENROLLMENT_HOLD_MS = 15 * 60_000;
+
+export function shouldHoldForPrimaryEnrollment(
+  hasPendingEnrollment: boolean,
+  flagTimestamp: number | null,
+  now: number,
+): boolean {
+  if (hasPendingEnrollment) return true;
+  if (flagTimestamp === null) return false;
+  return flagTimestamp <= now && now - flagTimestamp < PRIMARY_ENROLLMENT_HOLD_MS;
+}
+
+export type EnrollmentCompletionAction = 'daily-fallback' | 'failed';
+
+/**
+ * After in-place primary enrollment (#139), the refreshed token's /me
+ * verdict decides how completion proceeds: a 401 means the provider's
+ * post-enrollment token still lacks an accepted second factor, so the
+ * client auto-drives the daily SMS sign-in (zero manual re-entry);
+ * anything else is a hard failure the caller surfaces.
+ */
+export function enrollmentCompletionAction(rejectedStatus: number): EnrollmentCompletionAction {
+  return rejectedStatus === 401 ? 'daily-fallback' : 'failed';
+}
+
+/**
  * Unverified `auth_time` claim from a Firebase ID token, used only to dedupe
  * login-event posts (the stamp is stable across token refreshes). Never
  * trusted for authorization — the server verifies every token itself.
