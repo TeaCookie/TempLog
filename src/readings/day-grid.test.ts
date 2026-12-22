@@ -367,10 +367,19 @@ test('print markup uses the first and last session hours with aligned compact co
 
   // Every data row has the same two label columns plus two cells per
   // visible hour, keeping hour headers directly above their readings.
-  const doorRows = [...html.matchAll(/<tr[^>]*class="[^"]*print-section-end[^"]*"[^>]*>(.*?)<\/tr>/g)];
-  assert.ok(doorRows.length > 0);
+  const doorRows = [...html.matchAll(/<tr[^>]*>(.*?)<\/tr>/g)]
+    .filter(([, row]) => row.includes('print-door-label'));
+  assert.equal(doorRows.length, 3);
   for (const [, row] of doorRows) {
     assert.equal((row.match(/<td/g) ?? []).length, 1 + 13 * 2);
   }
+
+  const doorARow = doorRows.find(([, row]) => row.includes('>Door A<'))?.[1];
+  assert.ok(doorARow);
+  const doorACells = [...doorARow.matchAll(/<td[^>]*>(.*?)<\/td>/g)].map(([, value]) => value);
+  // Cell zero is the housing spacer; each hour then contributes unit|prod.
+  assert.equal(doorACells[1], '-16.4'); // 07:00 unit
+  assert.equal(doorACells[11], '-15.2'); // 12:00 unit
+  assert.equal(doorACells[25], '-14.8'); // 19:00 unit
 });
 
