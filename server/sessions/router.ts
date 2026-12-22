@@ -3,6 +3,7 @@ import { Router } from 'express';
 import type { Pool } from 'pg';
 import type { RequestHandler } from 'express';
 import { isSessionExpired, purgeExpiredSessions, SESSION_RETENTION_DAYS, SESSION_RETENTION_MS, sessionRetentionCutoff, sessionRetentionWindow } from '../retention.js';
+import type { SecurityEventInput } from '../security-events.js';
 
 // The single retention window (#35, spec Section 9.1) lives in
 // server/retention.ts; late uploads (#23) import the same value (re-exported
@@ -189,6 +190,9 @@ export type SessionsRouterOptions = {
   // push layer can send the #33 new-upload alert. Best effort: failures are
   // logged and never fail the upload.
   onSessionArrival?: (sessionId: string) => void | Promise<void>;
+  // Security audit sink (#145 backfill submissions); app.ts wires the
+  // best-effort security-event writer. Absent means no audit record.
+  recordAuditEvent?: (event: SecurityEventInput) => Promise<void>;
 };
 
 export function createSessionsRouter(pool: Pool, requireManager: RequestHandler, requireRecorder: RequestHandler, now: () => Date = () => new Date(), options: SessionsRouterOptions = {}): Router {
@@ -549,6 +553,121 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
   };
   router.post('/create', requireRecorder, enforceRetention, handleCreate);
   router.post('/', requireRecorder, enforceRetention, handleCreate);
+
+  // Manager backfill (#145): enter one wholly missed past hour from paper.
+  // Manager-only (owner included, recorders refused by requireManager).
+  // The manager browser builds the payload (every cell at the exact
+  // hour-slot start, plus backfill provenance) and encrypts it to the
+  // manager directory keys via session-crypto; the server stores the
+  // opaque envelope as a normal session under the entering manager's
+  // account, finalized and sync-complete. Eligibility is server-owned:
+  // whole hour, in the past (the current hour does not count), inside
+  // the 90-day retention window, and no session for that slot for ANY
+  // account. Race-safe: an advisory transaction lock on the hour slot
+  // serializes competing backfills, the existence re-check inside the
+  // transaction then refuses every loser, and the unique
+  // (account_uid, hour_slot) index backstops same-account races.
+  // Backfill never modifies an existing session; there is no patch path.
+  const handleBackfill: RequestHandler = async (request, response) => {
+    const body = (request.body ?? {}) as {
+      hourSlot?: unknown; snapshotVersion?: unknown; ciphertext?: unknown; iv?: unknown;
+      wrappedKey?: unknown; envelope?: SessionEnvelope; enteredForRecorderUid?: unknown;
+    };
+    const managerUid = request.authUser!.uid;
+    const managerEmail = request.authUser!.email;
+    const audit = async (outcome: 'success' | 'failure', targetId: string | null) => {
+      if (!options.recordAuditEvent) return;
+      try {
+        await options.recordAuditEvent({
+          actorUid: managerUid, actorEmail: managerEmail,
+          targetUid: managerUid, targetId,
+          action: 'session.backfilled', outcome,
+        });
+      } catch { console.error('Failed to record backfill audit event'); }
+    };
+    const refuse = async (status: number, error: string, code: string) => {
+      await audit('failure', typeof body.hourSlot === 'string' ? body.hourSlot : null);
+      response.status(status).json({ error, code });
+    };
+    const parsedSlot = typeof body.hourSlot === 'string' ? new Date(body.hourSlot) : new Date(Number.NaN);
+    if (Number.isNaN(parsedSlot.getTime()) || parsedSlot.getUTCMinutes() !== 0 ||
+      parsedSlot.getUTCSeconds() !== 0 || parsedSlot.getUTCMilliseconds() !== 0) {
+      await refuse(400, 'Backfill hour slot must be a whole hour in UTC', 'invalid-hour-slot');
+      return;
+    }
+    if (body.enteredForRecorderUid !== undefined &&
+      (typeof body.enteredForRecorderUid !== 'string' || !body.enteredForRecorderUid || body.enteredForRecorderUid.length > 128)) {
+      await refuse(400, 'enteredForRecorderUid must be a recorder account ID when supplied', 'invalid-backfill');
+      return;
+    }
+    const snapshot = parseSnapshot(body as { snapshotVersion?: unknown; ciphertext?: unknown; iv?: unknown; wrappedKey?: unknown; envelope?: SessionEnvelope });
+    if (!snapshot || snapshot.snapshotVersion !== 1 || (!snapshot.wrappedKey && !snapshot.wraps)) {
+      await refuse(400, 'A snapshot version 1 with a fixed-size encrypted session is required', 'invalid-backfill-snapshot');
+      return;
+    }
+    const nowDate = now();
+    const hourSlot = parsedSlot.toISOString();
+    if (parsedSlot.getTime() >= hourSlotStart(nowDate).getTime()) {
+      await refuse(400, 'Only a past hour can be backfilled', 'hour-slot-in-future');
+      return;
+    }
+    let expired = true;
+    try { expired = isSessionExpired(parsedSlot, nowDate); } catch { expired = true; }
+    if (expired) {
+      await refuse(400, 'That hour is outside the 90-day retention window', 'hour-slot-out-of-retention');
+      return;
+    }
+    const sessionId = randomUUID();
+    try {
+      const outcome = await withSessionTransaction(async query => {
+        await query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0)) /* backfill-lock */', [hourSlot]);
+        const existing = await query(
+          'SELECT id, account_uid FROM sessions /* backfill-existing */ WHERE hour_slot = $1 LIMIT 1',
+          [hourSlot],
+        ) as unknown as { rows: Array<{ id: string }>; rowCount: number | null };
+        if (existing.rows[0]) return { occupied: true as const };
+        const inserted = await query(`
+          INSERT INTO sessions /* backfill-insert */
+            (id, account_uid, device_id, hour_slot, recording_status, sync_status, snapshot_version,
+             finalized_at, finalization_reason, sync_completed_at, wrapped_key, iv, ciphertext,
+             envelope_version, key_wraps, uploaded_at, updated_at)
+          VALUES ($1, $2, NULL, $3, 'finalized', 'complete', 1, $4, 'finish', $4, $5, $6, $7, $8, $9::jsonb, $4, $4)
+          ON CONFLICT (account_uid, hour_slot) DO NOTHING
+          RETURNING ${SESSION_COLUMNS}
+        `, [sessionId, managerUid, hourSlot, nowDate.toISOString(), snapshot.wrappedKey, snapshot.iv,
+          snapshot.ciphertext, snapshot.envelopeVersion, snapshot.wraps ? JSON.stringify(snapshot.wraps) : null]) as unknown as { rows: SessionRow[]; rowCount: number | null };
+        if (!inserted.rows[0]) return { occupied: true as const };
+        return { stored: inserted.rows[0] };
+      });
+      if ('occupied' in outcome) {
+        await refuse(409, 'That hour already has a session and cannot be backfilled', 'hour-slot-occupied');
+        return;
+      }
+      await audit('success', sessionId);
+      await notifySessionArrival(sessionId);
+      const stored = outcome.stored;
+      response.status(201).set('Cache-Control', 'no-store').json({
+        ack: 'backfill' as const,
+        backfilled: true,
+        session: sessionJson(stored),
+        sessionId: stored.id,
+        id: stored.id,
+        hourSlot,
+        hourSlotUtc: hourSlot,
+        snapshotVersion: stored.snapshot_version,
+        recordingStatus: stored.recording_status,
+        syncStatus: stored.sync_status,
+        finalizedAt: isoOrNull(stored.finalized_at),
+      });
+    } catch (error) {
+      if ((error as { code?: string })?.code === '23505') {
+        await refuse(409, 'That hour already has a session and cannot be backfilled', 'hour-slot-occupied');
+        return;
+      }
+      response.status(503).json({ error: 'Could not store the backfilled session' });
+    }
+  };
+  router.post('/backfill', requireManager, enforceRetention, handleBackfill);
 
   const handleState: RequestHandler = async (request, response) => {
     const id = request.params.id;

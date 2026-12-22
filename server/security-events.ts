@@ -51,6 +51,7 @@ export const SIGNIFICANT_SECURITY_ACTIONS = [
   'recovery.key-rotated',
   'device.revoked',
   'company.deleted',
+  'session.backfilled',
 ] as const;
 
 export type RoutineSecurityAction = (typeof ROUTINE_SECURITY_ACTIONS)[number];

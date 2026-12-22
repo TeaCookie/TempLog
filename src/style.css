@@ -1017,6 +1017,59 @@ button[type="submit"]:hover:not(:disabled) {
   font-weight: 700;
 }
 
+.hourly-backfilled {
+  background: var(--accent-soft);
+  border-radius: 0.3rem;
+  padding: 0.1rem 0.3rem;
+}
+
+.backfill-form {
+  display: grid;
+  gap: 0.65rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--line);
+}
+
+.backfill-form h3 {
+  margin: 0;
+}
+
+.backfill-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.5rem;
+}
+
+.backfill-table-wrap {
+  max-height: 24rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+}
+
+.backfill-table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.backfill-table th,
+.backfill-table td {
+  padding: 0.25rem 0.4rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+}
+
+.backfill-table input[type="text"],
+.backfill-table input:not([type]) {
+  width: 6rem;
+}
+
+.backfill-blocked {
+  color: var(--danger);
+  font-weight: 700;
+}
+
 .limit-out-of-range {
   color: var(--danger);
   font-weight: 700;

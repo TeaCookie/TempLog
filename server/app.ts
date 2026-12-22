@@ -160,6 +160,7 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
   }));
   const sessionsRouter = createSessionsRouter(database, requireManagerUser, requireRole(auth, database, 'recorder'), () => clock.now(), {
     onSessionArrival: async (sessionId) => { await notifyManagerNewUpload(database, sessionId, pushDeps); },
+    recordAuditEvent: recordEventBestEffort,
   });
   app.use('/api/sessions', sessionsRouter);
   // Encrypted layout versions (#28): manager-only at both mounts; recorder
