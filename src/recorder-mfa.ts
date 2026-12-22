@@ -102,11 +102,33 @@ export function isEnrollmentSessionEnded(error: unknown): boolean {
  */
 export const EMAIL_VERIFIED_SIGNAL_KEY = 'templog.email-verified';
 
-/** Wrap a provider error without masking it: same message, code preserved. */
+/**
+ * Provider codes whose raw messages (e.g. a bare Identity Toolkit 400
+ * from the verification-email send) tell the user nothing actionable.
+ * Mapped messages still carry the code in the suffix and on `.code`, so
+ * the real cause stays visible while the guidance says what to do next.
+ * The token messages deliberately say "session has ended" so the UI's
+ * ended-session recovery (back to the credentials step) applies.
+ */
+const PROVIDER_GUIDANCE_MESSAGES: Record<string, string> = {
+  'auth/too-many-requests':
+    'Too many attempts right now. Wait a few minutes, then try again.',
+  'auth/invalid-user-token':
+    'Your enrollment session has ended. Sign in again and retry enrollment.',
+  'auth/user-token-expired':
+    'Your enrollment session has ended. Sign in again and retry enrollment.',
+  'auth/id-token-expired':
+    'Your enrollment session has ended. Sign in again and retry enrollment.',
+  'auth/invalid-id-token':
+    'Your enrollment session has ended. Sign in again and retry enrollment.',
+};
+
+/** Wrap a provider error without masking it: guidance (or same message), code preserved. */
 export function toSmsEnrollmentError(error: unknown): SmsEnrollmentError {
   if (error instanceof SmsEnrollmentError) return error;
   const code = firebaseErrorCode(error);
-  const message = error instanceof Error ? error.message : 'SMS enrollment failed.';
+  const guidance = code ? PROVIDER_GUIDANCE_MESSAGES[code] : undefined;
+  const message = guidance ?? (error instanceof Error ? error.message : 'SMS enrollment failed.');
   return new SmsEnrollmentError(code ? `${message} (${code})` : message, { code, cause: error });
 }
 
