@@ -179,6 +179,51 @@ test('isEnrollmentSessionEnded only matches the ended-session error (UI recovery
   assert.equal(isEnrollmentSessionEnded(new Error('session has ended')), false);
 });
 
+test('resend verification surfaces wait guidance when the provider rate-limits the send', async () => {
+  const quotaError = Object.assign(new Error('Too many attempts'), { code: 'auth/too-many-requests' });
+  let sends = 0;
+  const session: RecorderMfaSession = {
+    async isEmailVerified() { return false; },
+    async sendEmailVerification() { sends += 1; if (sends > 1) throw quotaError; },
+    async sendSmsCode() { return 'verification-id'; },
+    async enrollSmsCode() {},
+    async close() {},
+  };
+  const enrollment = createSmsMfaEnrollment({
+    async signInWithEmailAndPassword() { return session; },
+  });
+  assert.equal(await enrollment.begin('recorder@example.test', 'password'), 'email-verification-required');
+  await assert.rejects(
+    enrollment.resendEmailVerification(),
+    (error: unknown) => error instanceof SmsEnrollmentError
+      && error.code === 'auth/too-many-requests'
+      && /wait/i.test(error.message),
+  );
+});
+
+test('resend verification surfaces session-expired guidance when the provider rejects the token', async () => {
+  const tokenError = Object.assign(new Error('The user token has expired'), { code: 'auth/invalid-user-token' });
+  let sends = 0;
+  const session: RecorderMfaSession = {
+    async isEmailVerified() { return false; },
+    async sendEmailVerification() { sends += 1; if (sends > 1) throw tokenError; },
+    async sendSmsCode() { return 'verification-id'; },
+    async enrollSmsCode() {},
+    async close() {},
+  };
+  const enrollment = createSmsMfaEnrollment({
+    async signInWithEmailAndPassword() { return session; },
+  });
+  assert.equal(await enrollment.begin('recorder@example.test', 'password'), 'email-verification-required');
+  await assert.rejects(
+    enrollment.resendEmailVerification(),
+    (error: unknown) => error instanceof SmsEnrollmentError
+      && error.code === 'auth/invalid-user-token'
+      && /session/i.test(error.message)
+      && /again/i.test(error.message),
+  );
+});
+
 test('a refreshed page (new enrollment instance) reports the ended session cleanly (#134)', async () => {
   const fake = createSession();
   fake.verifyEmail();

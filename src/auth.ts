@@ -329,7 +329,12 @@ export async function signIn(email: string, password: string, smsCode?: string):
  * then renders from the account's verified state and prompts straight
  * into the phone/SMS seam. Shared by both enrollment adapters.
  */
-function sendEnrollmentVerificationEmail(user: Parameters<typeof sendEmailVerification>[0]): Promise<void> {
+async function sendEnrollmentVerificationEmail(user: Parameters<typeof sendEmailVerification>[0]): Promise<void> {
+  // Force a fresh ID token first: the enrollment session can sit on the
+  // verify-email step past the cached token's lifetime, and a revoked or
+  // ended entry session should fail here with its real code instead of as
+  // an opaque sendOobCode 400 from the send itself.
+  await user.getIdToken(true);
   return sendEmailVerification(user, {
     url: `${window.location.origin}${window.location.pathname}`,
     handleCodeInApp: true,
