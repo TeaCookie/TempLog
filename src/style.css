@@ -1622,66 +1622,94 @@ button[type="submit"]:hover:not(:disabled) {
     break-after: auto;
   }
 
+  .print-day-header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 1rem;
+    margin-bottom: 0.45rem;
+  }
+
   .print-day h3 {
-    margin: 0 0 0.25rem;
-    font-size: 14pt;
+    margin: 0;
+    color: #153d4b;
+    font-size: 15pt;
+    font-weight: 700;
   }
 
   .print-legend {
-    margin: 0 0 0.5rem;
-    color: #444;
+    margin: 0;
+    color: #4d5f76;
     font-size: 8pt;
+    text-align: right;
   }
 
   .print-day-grid {
     width: 100%;
     border-collapse: collapse;
     table-layout: fixed;
-    font-size: 8pt;
+    font-size: 9pt;
     font-variant-numeric: tabular-nums;
+    color: #172033;
+  }
+
+  .print-day-grid .print-housing-col {
+    width: 0.8in;
+  }
+
+  .print-day-grid .print-door-col {
+    width: 1.05in;
   }
 
   .print-day-grid th,
   .print-day-grid td {
-    border: 1px solid #b3c1d0;
-    padding: 1px 2px;
+    border: 1px solid #aebdc9;
+    padding: 0.12in 0.06in;
     text-align: center;
-    overflow: hidden;
+    vertical-align: middle;
+    overflow-wrap: anywhere;
   }
 
-  .print-day-grid .print-hour-head,
+  .print-day-grid thead th {
+    background: #e8f0f3;
+    color: #153d4b;
+    font-weight: 700;
+  }
+
+  .print-day-grid .print-hour-head {
+    font-size: 9pt;
+    letter-spacing: 0.01em;
+  }
+
   .print-day-grid .print-sub-head {
-    background: #e4f1f4;
-    font-weight: 700;
+    color: #4d5f76;
+    font-size: 7.5pt;
+    font-weight: 600;
+    text-transform: uppercase;
   }
 
-  .print-day-grid .print-housing-head,
-  .print-day-grid .print-door-head {
-    background: #e4f1f4;
-    font-weight: 700;
+  .print-day-grid .print-housing-row th {
+    padding: 0.09in 0.1in;
+    background: #dce9ed;
+    color: #153d4b;
+    font-size: 8.5pt;
+    text-align: left;
+    letter-spacing: 0.025em;
+  }
+
+  .print-day-grid .print-housing-spacer {
+    background: #f4f7f9;
   }
 
   .print-day-grid .print-door-label {
+    background: #f8fafb;
     text-align: left;
     font-weight: 600;
   }
 
-  .print-day-grid .print-housing-label {
-    background: #e4f1f4;
-    font-weight: 700;
-    vertical-align: middle;
-  }
-
-  .print-day-grid .print-housing-label span {
-    display: inline-block;
-    writing-mode: vertical-rl;
-    transform: rotate(180deg);
-    white-space: nowrap;
-  }
-
   .print-day-grid .print-section-end th,
   .print-day-grid .print-section-end td {
-    border-bottom: 3px double #153d4b;
+    border-bottom: 2px solid #8297a5;
   }
 
   .print-day-grid .is-voided {
@@ -1693,13 +1721,15 @@ button[type="submit"]:hover:not(:disabled) {
     color: #8a9ba8;
   }
 
+  .print-day-grid .print-initials-row th,
+  .print-day-grid .print-initials-row td {
+    height: 0.42in;
+    background: #f4f7f9;
+  }
+
   .print-day-grid .print-initials-row th {
     text-align: left;
     font-weight: 700;
-  }
-
-  .print-day-grid .print-initials-row td {
-    height: 1.6rem;
   }
 }
 
