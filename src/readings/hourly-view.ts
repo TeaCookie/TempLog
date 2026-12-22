@@ -22,8 +22,10 @@ import {
   isVoided,
   type CellChange,
   type ReadingField,
+  type SessionBackfillProvenance,
   type SessionPayload,
 } from './voiding.js';
+import { backfillProvenanceOf } from './backfill.js';
 
 export type HourlySessionInput = {
   sessionId: string;
@@ -43,6 +45,10 @@ export type HourlyRow = {
   hourSlot: string;
   temp: HourlyPoint;
   product: HourlyPoint;
+  /** True when a backfilled-from-paper session covers this hour (#145). */
+  backfilled: boolean;
+  /** Backfill provenance for this hour, when `backfilled` (#145). */
+  backfill?: SessionBackfillProvenance;
 };
 
 const HOUR_MS = 60 * 60 * 1000;
@@ -151,11 +157,25 @@ export function buildHourlySeries(
   const axis = (hourSlots ?? hourlyAxis(sessions))
     .map(slot => hourStartIso(slot))
     .filter((slot): slot is string => slot !== null);
-  return axis.map(hourSlot => ({
-    hourSlot,
-    temp: toPoint(latestCandidate(sessions, rowNumber, 'temp', hourSlot), hourSlot),
-    product: toPoint(latestCandidate(sessions, rowNumber, 'product', hourSlot), hourSlot),
-  }));
+  // Backfill provenance is a property of the hour column (#145): any
+  // backfilled session in the slot highlights the column, whichever row
+  // is being viewed. Provenance stays in this hourly view only.
+  const backfillBySlot = new Map<string, SessionBackfillProvenance>();
+  for (const session of sessions) {
+    const slot = hourStartIso(session.hourSlot);
+    const provenance = backfillProvenanceOf(session.payload);
+    if (slot && provenance) backfillBySlot.set(slot, provenance);
+  }
+  return axis.map(hourSlot => {
+    const backfill = backfillBySlot.get(hourSlot);
+    return {
+      hourSlot,
+      temp: toPoint(latestCandidate(sessions, rowNumber, 'temp', hourSlot), hourSlot),
+      product: toPoint(latestCandidate(sessions, rowNumber, 'product', hourSlot), hourSlot),
+      backfilled: backfill !== undefined,
+      ...(backfill ? { backfill } : {}),
+    };
+  });
 }
 
 /** True when the point is a recorded value that counts numerically (not voided). */

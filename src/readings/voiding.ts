@@ -33,10 +33,29 @@ export type SessionPayloadRow = {
   product: SessionCell;
 };
 
+/**
+ * Backfill provenance (#145): present only on sessions a manager entered
+ * later for a wholly missed hour, from paper. Optional and backwards
+ * compatible: payloads without it remain valid everywhere. Shown in the
+ * manager hourly view only, never in print/export/graphs.
+ */
+export type SessionBackfillProvenance = {
+  backfilledFromPaper: true;
+  /** Exact hour-slot start; every cell in the session is recorded at this instant. */
+  readingTime: string;
+  /** When the manager entered the backfill (audit trail). */
+  entryTime: string;
+  enteredByManagerUid: string;
+  /** Optional recorder who was on shift for the missed hour. */
+  enteredForRecorderUid?: string;
+  note?: string;
+};
+
 export type SessionPayload = {
   version: 1;
   hourSlot: string;
   rows: SessionPayloadRow[];
+  backfill?: SessionBackfillProvenance;
 };
 
 /** One currently-voided cell annotation as returned by the server. */

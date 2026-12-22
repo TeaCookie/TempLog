@@ -15,14 +15,29 @@ import { toE164PhoneNumber, usPhoneValidationError } from '../phone-number';
 
 /**
  * Manager "Recorders" page: create or resume a recorder account (with SMS
- * MFA enrollment), disable and reset a recorder account, and set the
+ * MFA enrollment), manage every account from the #144 account table
+ * (reversible disable/re-enable, permanent delete with typed
+ * confirmation, and the owner-only manager Reset key), and set the
  * weekly per-hour recorder assignments that drive hourly push reminders
  * (#120). None of this needs the decrypted admin key, but it now lives on
  * its own page instead of the shared dashboard stack.
  */
 
+type AccountSummary = {
+  uid: string;
+  email: string;
+  role: 'manager' | 'recorder';
+  isOwner: boolean;
+  active: boolean;
+  status: string;
+};
+
+function displayRole(account: AccountSummary): string {
+  return account.isOwner ? 'owner' : account.role;
+}
+
 type WeekDayAssignment = { hours: Record<string, string | null>; version: number };
-export function ManagerRecorders() {
+export function ManagerRecorders(props: { onManagerDirectoryChanged?: () => Promise<void> | void } = {}) {
   const [recorderEmail, setRecorderEmail] = React.useState('');
   const [recorderPassword, setRecorderPassword] = React.useState('');
   const [recorderPhone, setRecorderPhone] = React.useState('');
@@ -48,9 +63,19 @@ export function ManagerRecorders() {
     [recorderOptions],
   );
   const days = React.useMemo(() => weekDates(weekStart), [weekStart]);
-  const [disableAccountId, setDisableAccountId] = React.useState('');
-  const [disableStatus, setDisableStatus] = React.useState('');
-  const [disableBusy, setDisableBusy] = React.useState(false);
+  // Account table (issue #144): every account for managers and above,
+  // filterable by display role and Active/Disabled status. The server
+  // enforces the action matrix; the menus here only mirror it.
+  const [accounts, setAccounts] = React.useState<AccountSummary[]>([]);
+  const [accountsLoading, setAccountsLoading] = React.useState(true);
+  const [accountsStatus, setAccountsStatus] = React.useState('');
+  const [roleFilter, setRoleFilter] = React.useState<'all' | 'owner' | 'manager' | 'recorder'>('all');
+  const [statusFilter, setStatusFilter] = React.useState<'all' | 'active' | 'disabled'>('all');
+  const [openMenuUid, setOpenMenuUid] = React.useState<string | null>(null);
+  const [busyAccountUid, setBusyAccountUid] = React.useState<string | null>(null);
+  const [currentUid, setCurrentUid] = React.useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = React.useState<AccountSummary | null>(null);
+  const [deleteConfirmText, setDeleteConfirmText] = React.useState('');
   // Owner-only manager appointment (#134 follow-up): the designated owner
   // creates manager accounts here; managers never see this form. Detected
   // from /api/auth/me like AdminKeySetup does.
@@ -60,16 +85,44 @@ export function ManagerRecorders() {
   const [managerStatus, setManagerStatus] = React.useState('');
   const [managerBusy, setManagerBusy] = React.useState(false);
 
+  async function loadRecorderOptions(): Promise<void> {
+    const token = await getApiToken();
+    if (!token) return;
+    const response = await fetch('/api/recorders', { headers: { Authorization: `Bearer ${token}` } });
+    if (!response.ok) return;
+    const result = await response.json() as { recorders?: Array<{ uid: string; email: string }> };
+    setRecorderOptions(result.recorders ?? []);
+  }
+
+  async function loadAccounts(): Promise<void> {
+    const token = await getApiToken();
+    if (!token) { setAccountsLoading(false); return; }
+    try {
+      const response = await fetch('/api/accounts', { headers: { Authorization: `Bearer ${token}` } });
+      const result = await response.json().catch(() => ({})) as { accounts?: AccountSummary[]; error?: string };
+      if (!response.ok) throw new Error(result.error ?? 'Could not load accounts');
+      setAccounts(result.accounts ?? []);
+    } catch (error) {
+      setAccountsStatus(error instanceof Error ? error.message : 'Could not load accounts');
+    } finally {
+      setAccountsLoading(false);
+    }
+  }
+
+  // Account actions and account creation change both lists (the table and
+  // the active-recorder assignment dropdown), so refresh them together.
+  async function loadAccountLists(): Promise<void> {
+    await Promise.all([
+      loadAccounts(),
+      loadRecorderOptions().catch(() => undefined),
+    ]);
+  }
+
   React.useEffect(() => {
-    let active = true;
-    void getApiToken().then(async (token) => {
-      if (!token || !active) return;
-      const response = await fetch('/api/recorders', { headers: { Authorization: `Bearer ${token}` } });
-      if (!response.ok || !active) return;
-      const result = await response.json() as { recorders?: Array<{ uid: string; email: string }> };
-      if (active) setRecorderOptions(result.recorders ?? []);
-    }).catch(() => { /* The assignment select stays empty until a reload succeeds. */ });
-    return () => { active = false; };
+    void loadRecorderOptions().catch(() => { /* The assignment select stays empty until a reload succeeds. */ });
+    void loadAccounts();
+    // Loaders read only the current token; mount-only by design.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   React.useEffect(() => {
@@ -78,8 +131,11 @@ export function ManagerRecorders() {
       if (!token || !active) return;
       const response = await fetch('/api/auth/me', { headers: { Authorization: `Bearer ${token}` } });
       if (!response.ok || !active) return;
-      const result = await response.json() as { user?: { isOwner?: boolean } };
-      if (active) setIsOwner(result.user?.isOwner === true);
+      const result = await response.json() as { user?: { uid?: string; isOwner?: boolean } };
+      if (active) {
+        setIsOwner(result.user?.isOwner === true);
+        setCurrentUid(result.user?.uid ?? null);
+      }
     }).catch(() => { /* Owner form stays hidden until a reload succeeds. */ });
     return () => { active = false; };
   }, []);
@@ -112,11 +168,13 @@ export function ManagerRecorders() {
         setRecorderEmail('');
         setRecorderPassword('');
         setRecorderPhone('');
+        void loadAccountLists();
         return;
       }
       setEnrollmentRestartKey((key) => key + 1);
       setEnrollmentAutoStart({ email: recorderEmail, password: recorderPassword, phone: e164Phone });
       setRecorderStatus('Recorder account created. Finish SMS setup below; the account cannot sign in until SMS enrollment completes.');
+      void loadAccountLists();
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Could not create recorder account';
       setRecorderStatus(recorderCreated
@@ -146,6 +204,7 @@ export function ManagerRecorders() {
       setManagerStatus(`Manager account created for ${result.user?.email ?? managerEmail}. They finish setup (email verification + SMS) when they sign in.`);
       setManagerEmail('');
       setManagerPassword('');
+      void loadAccountLists();
     } catch (error) {
       setManagerStatus(error instanceof Error ? error.message : 'Could not create manager account');
     } finally {
@@ -153,30 +212,101 @@ export function ManagerRecorders() {
     }
   }
 
-  async function submitDisableRecorder(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setDisableStatus('');
-    setDisableBusy(true);
+  // Client mirror of the server matrix (issue #144); the server refuses
+  // anything the menus hide here.
+  function canActOnAccount(account: AccountSummary): boolean {
+    if (currentUid !== null && account.uid === currentUid) return false;
+    if (account.isOwner) return false;
+    if (account.role === 'manager' && !isOwner) return false;
+    return true;
+  }
+
+  function canResetKey(account: AccountSummary): boolean {
+    return isOwner && account.role === 'manager' && !account.isOwner
+      && (currentUid === null || account.uid !== currentUid);
+  }
+
+  async function copyAccountUid(uid: string) {
+    try {
+      await navigator.clipboard.writeText(uid);
+      setAccountsStatus('Account ID copied.');
+    } catch {
+      setAccountsStatus(`Account ID: ${uid}`);
+    }
+  }
+
+  async function actOnAccount(account: AccountSummary, action: 'disable' | 'enable' | 'reset-key') {
+    const label = displayRole(account);
+    if (action === 'disable' && !window.confirm(`Disable the ${label} account ${account.email}? Sign-in is blocked and sessions end, but the password and phone enrollment are preserved, so you can re-enable it later. A manager's encryption key is not affected.`)) return;
+    if (action === 'enable' && !window.confirm(`Re-enable the ${label} account ${account.email}? The preserved password and phone enrollment work again immediately.`)) return;
+    if (action === 'reset-key' && !window.confirm(`Reset the encryption key for manager ${account.email}? Their current key stops being offered to recorders right away. Their login is untouched: at their next unlock they create a fresh key, and retained history rewraps to it automatically on your next unlock. Only do this if they have lost both their passphrase and their printed recovery key.`)) return;
+    setAccountsStatus('');
+    setOpenMenuUid(null);
+    setBusyAccountUid(account.uid);
     try {
       const token = await getApiToken();
       if (!token) throw new Error('Your sign-in has expired');
-      const accountId = disableAccountId.trim();
-      const response = await fetch(`/api/recorders/${encodeURIComponent(accountId)}/disable`, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!response.ok) {
-        const result = await response.json().catch(() => ({})) as { error?: string };
-        throw new Error(result.error ?? 'Could not disable recorder account');
+      const path = action === 'reset-key'
+        ? `/api/accounts/${encodeURIComponent(account.uid)}/reset-key`
+        : `/api/accounts/${encodeURIComponent(account.uid)}/${action}`;
+      const response = await fetch(path, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+      const result = await response.json().catch(() => ({})) as { error?: string };
+      if (!response.ok) throw new Error(result.error ?? `Could not ${action} the account`);
+      if (action === 'reset-key') {
+        // Republish the signed directory without the displaced key if
+        // this session holds the owner signing key; otherwise the next
+        // owner unlock republishes automatically.
+        await props.onManagerDirectoryChanged?.();
+        setAccountsStatus(`Encryption key reset requested for ${account.email}. They create a fresh key at their next unlock; retained history rewraps automatically on your next unlock.`);
+      } else {
+        setAccountsStatus(action === 'disable'
+          ? `${account.email} disabled. Sign-in is blocked; credentials and phone enrollment are preserved.`
+          : `${account.email} re-enabled.`);
       }
-      setDisableStatus(`Recorder account ${accountId} disabled: its sessions ended and its password and phone were reset. Its stored uploads can still be bulk-reverted from Admin sessions.`);
-      setDisableAccountId('');
+      await loadAccountLists();
     } catch (error) {
-      setDisableStatus(error instanceof Error ? error.message : 'Could not disable recorder account');
+      setAccountsStatus(error instanceof Error ? error.message : 'Could not update the account');
     } finally {
-      setDisableBusy(false);
+      setBusyAccountUid(null);
     }
   }
+
+  async function confirmDeleteAccount() {
+    const account = deleteTarget;
+    if (!account || deleteConfirmText !== account.email) return;
+    setAccountsStatus('');
+    setBusyAccountUid(account.uid);
+    try {
+      const token = await getApiToken();
+      if (!token) throw new Error('Your sign-in has expired');
+      const response = await fetch(`/api/accounts/${encodeURIComponent(account.uid)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmEmail: deleteConfirmText }),
+      });
+      const result = await response.json().catch(() => ({})) as { error?: string };
+      if (!response.ok) throw new Error(result.error ?? 'Could not delete the account');
+      setDeleteTarget(null);
+      setDeleteConfirmText('');
+      setOpenMenuUid(null);
+      if (account.role === 'manager') await props.onManagerDirectoryChanged?.();
+      setAccountsStatus(`${account.email} deleted permanently. Uploaded sessions are retained for history.`);
+      await loadAccountLists();
+    } catch (error) {
+      setAccountsStatus(error instanceof Error ? error.message : 'Could not delete the account');
+    } finally {
+      setBusyAccountUid(null);
+    }
+  }
+
+  const filteredAccounts = accounts.filter((account) => {
+    if (roleFilter === 'owner' && !account.isOwner) return false;
+    if (roleFilter === 'manager' && (account.role !== 'manager' || account.isOwner)) return false;
+    if (roleFilter === 'recorder' && account.role !== 'recorder') return false;
+    if (statusFilter === 'active' && !account.active) return false;
+    if (statusFilter === 'disabled' && account.active) return false;
+    return true;
+  });
 
   async function loadAssignments(start: string) {
     const token = await getApiToken();
@@ -407,17 +537,142 @@ export function ManagerRecorders() {
           <button type="submit" disabled={managerBusy}>{managerBusy ? 'Working…' : 'Create manager'}</button>
         </form>
       )}
-      <form className="panel stack-form" aria-label="Disable recorder account" onSubmit={(event) => void submitDisableRecorder(event)}>
-        <h3>Disable and reset recorder account</h3>
-        <label>
-          Recorder account ID or email
-          <input autoComplete="off" value={disableAccountId} onChange={(event) => setDisableAccountId(event.target.value)} required />
-        </label>
-        {disableStatus && <p role="status">{disableStatus}</p>}
-        <button type="submit" disabled={disableBusy}>
-          {disableBusy ? 'Disabling…' : 'Disable account, end its sessions, and reset password and phone'}
-        </button>
-      </form>
+      <section className="panel stack-form" aria-label="Accounts">
+        <h3>Accounts</h3>
+        <p>
+          All TempLog accounts. Managers can manage recorders; only the owner can manage
+          managers. Disabling is reversible and preserves credentials; deleting is permanent
+          but keeps uploaded sessions for history.
+        </p>
+        <div className="toolbar-row">
+          <label>
+            Role
+            <select value={roleFilter} onChange={(event) => setRoleFilter(event.target.value as typeof roleFilter)}>
+              <option value="all">All roles</option>
+              <option value="owner">Owner</option>
+              <option value="manager">Managers</option>
+              <option value="recorder">Recorders</option>
+            </select>
+          </label>
+          <label>
+            Status
+            <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as typeof statusFilter)}>
+              <option value="all">Any status</option>
+              <option value="active">Active</option>
+              <option value="disabled">Disabled</option>
+            </select>
+          </label>
+          <button type="button" disabled={accountsLoading} onClick={() => void loadAccountLists()}>Refresh</button>
+        </div>
+        {accountsStatus && <p role="status">{accountsStatus}</p>}
+        {accountsLoading ? <p>Loading accounts…</p> : (
+          <div className="manager-grid-scroll">
+            <table className="manager-grid-table accounts-table">
+              <thead>
+                <tr>
+                  <th scope="col">ID</th>
+                  <th scope="col">Email</th>
+                  <th scope="col">Role</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredAccounts.length === 0 ? (
+                  <tr><td colSpan={5}>No accounts match these filters.</td></tr>
+                ) : filteredAccounts.map((account) => {
+                  const busy = busyAccountUid === account.uid;
+                  const menuOpen = openMenuUid === account.uid;
+                  const truncatedUid = account.uid.length > 8 ? `${account.uid.slice(0, 8)}…` : account.uid;
+                  return (
+                    <tr key={account.uid}>
+                      <td>
+                        <button
+                          type="button"
+                          className="account-id-button"
+                          title={account.uid}
+                          aria-label={`Copy account ID ${account.uid}`}
+                          onClick={() => void copyAccountUid(account.uid)}
+                        >
+                          {truncatedUid}
+                        </button>
+                      </td>
+                      <td>{account.email}</td>
+                      <td>{displayRole(account)}</td>
+                      <td>{account.active ? 'Active' : 'Disabled'}</td>
+                      <td className="account-actions-cell">
+                        {canActOnAccount(account) || canResetKey(account) ? (
+                          <>
+                            <button
+                              type="button"
+                              aria-haspopup="menu"
+                              aria-expanded={menuOpen}
+                              aria-label={`Actions for ${account.email}`}
+                              disabled={busy}
+                              onClick={() => setOpenMenuUid(menuOpen ? null : account.uid)}
+                            >
+                              ⋯
+                            </button>
+                            {menuOpen && (
+                              <div className="account-menu" role="menu" aria-label={`Actions for ${account.email}`}>
+                                {account.active ? (
+                                  <button type="button" role="menuitem" disabled={busy} onClick={() => void actOnAccount(account, 'disable')}>Disable</button>
+                                ) : (
+                                  <button type="button" role="menuitem" disabled={busy} onClick={() => void actOnAccount(account, 'enable')}>Re-enable</button>
+                                )}
+                                {canResetKey(account) && (
+                                  <button type="button" role="menuitem" disabled={busy} onClick={() => void actOnAccount(account, 'reset-key')}>Reset key</button>
+                                )}
+                                <button
+                                  type="button"
+                                  role="menuitem"
+                                  className="danger-button"
+                                  disabled={busy}
+                                  onClick={() => { setOpenMenuUid(null); setDeleteTarget(account); setDeleteConfirmText(''); }}
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            )}
+                          </>
+                        ) : '—'}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {deleteTarget && (
+          <div className="stack-form" aria-label={`Confirm deletion of ${deleteTarget.email}`}>
+            <p>
+              <strong>Delete {deleteTarget.email} permanently?</strong> The account and its
+              sign-in are removed for good. Uploaded sessions are kept for history, and a
+              deleted manager&apos;s encryption key is retired. This cannot be undone.
+            </p>
+            <label>
+              Type {deleteTarget.email} to confirm deletion
+              <input
+                autoComplete="off"
+                value={deleteConfirmText}
+                onChange={(event) => setDeleteConfirmText(event.target.value)}
+              />
+            </label>
+            <div className="toolbar-row">
+              <button
+                type="button"
+                className="danger-button"
+                disabled={deleteConfirmText !== deleteTarget.email || busyAccountUid === deleteTarget.uid}
+                onClick={() => void confirmDeleteAccount()}
+              >
+                {busyAccountUid === deleteTarget.uid ? 'Deleting…' : 'Delete account permanently'}
+              </button>
+              <button type="button" onClick={() => { setDeleteTarget(null); setDeleteConfirmText(''); }}>Cancel</button>
+            </div>
+          </div>
+        )}
+      </section>
       <section
         className="panel stack-form"
         aria-label="Weekly recorder assignment"

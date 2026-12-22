@@ -28,6 +28,8 @@ import {
 } from './data-export';
 import { isSessionPayload } from './history-graph';
 import { fetchDecryptedLayouts } from './layout-store';
+import { formatBackfillProvenance } from './backfill';
+import { ManagerBackfillForm } from './ManagerBackfillForm';
 import { resolveRowDoor, type LayoutVersion } from './layouts';
 import {
   type DoorIdResolver,
@@ -179,8 +181,11 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
           headers: { Authorization: 'Bearer ' + token, ...(init?.headers ?? {}) },
           cache: 'no-store',
         });
-        const result = await response.json() as { error?: string };
+        const result = await response.json() as { error?: string; operation?: unknown };
         if (!response.ok) throw new Error(result.error ?? 'Request failed.');
+        // The readings router wraps operations as { operation }; the
+        // rewrap client expects the bare summary (issue #144 adapter fix).
+        if (result.operation !== undefined && !(result as { state?: unknown }).state) return result.operation as T;
         return result as T;
       },
     };
@@ -227,8 +232,9 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
             headers: { Authorization: 'Bearer ' + token, ...(init?.headers ?? {}) },
             cache: 'no-store',
           });
-          const result = await response.json() as { error?: string };
+          const result = await response.json() as { error?: string; operation?: unknown };
           if (!response.ok) throw new Error(result.error ?? 'Rewrap request failed.');
+          if (result.operation !== undefined && !(result as { state?: unknown }).state) return result.operation as T;
           return result as T;
         },
       };
@@ -330,6 +336,10 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
         </select>
       </p>
       <p role="status">{status}</p>
+      <ManagerBackfillForm
+        existingHourSlots={sessions.map(({ record }) => record.hourSlot)}
+        onSubmitted={() => void loadSessions()}
+      />
       <section className="day-graph" aria-label="Day graph for chosen row">
         <h3>Day graph for chosen row (exact view)</h3>
         <p>Temp and product lines for one row over one UTC day. Exact view shows every reading, including readings from two recorders in the same hour. Voided readings stay visible but faded and excluded; empty product is distinct from missed.</p>
@@ -425,16 +435,19 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       {view === 'hourly' && (
         <section aria-label="Hourly view">
           <h3>Hourly view — row {hourlyRow}</h3>
-          <p>Latest reading per hour. Empty means the cooler was marked empty; Gap (missed) means no reading was recorded for that hour.</p>
+          <p>Latest reading per hour. Empty means the cooler was marked empty; Gap (missed) means no reading was recorded for that hour. Highlighted hours were backfilled from paper by a manager.</p>
           {hourlySeries.length === 0 ? (
             <p>No sessions loaded yet. Load sessions to see the hourly view.</p>
           ) : (
             <ol>
               {hourlySeries.map(row => (
-                <li key={row.hourSlot} data-hour-slot={row.hourSlot}>
+                <li key={row.hourSlot} data-hour-slot={row.hourSlot} className={row.backfilled ? 'hourly-backfilled' : undefined}>
                   {new Date(row.hourSlot).toLocaleString()}
                   {' · '}Temp: <span data-kind={row.temp.kind} className={row.temp.kind === 'gap' ? 'hourly-gap' : undefined} style={hourlyPointStyle(row.temp)}>{formatHourlyPoint(row.temp)}</span>
                   {' · '}Product: <span data-kind={row.product.kind} className={row.product.kind === 'gap' ? 'hourly-gap' : undefined} style={hourlyPointStyle(row.product)}>{formatHourlyPoint(row.product)}</span>
+                  {row.backfilled && (
+                    <span data-backfill="true"> · {row.backfill ? formatBackfillProvenance(row.backfill) : 'Backfilled from paper'}</span>
+                  )}
                 </li>
               ))}
             </ol>

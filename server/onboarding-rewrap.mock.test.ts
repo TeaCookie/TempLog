@@ -185,6 +185,8 @@ function fakeStore() {
       row.wrapped_key = null;
       return { rows: [], rowCount: 1 };
     }
+    // Issue #144: identity creation advances any pending key reset; none exists here.
+    if (sql.includes('manager_key_resets')) return { rows: [], rowCount: 0 };
     throw new Error(`Unexpected fake query: ${sql}`);
   }
 
