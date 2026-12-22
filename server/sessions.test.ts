@@ -142,6 +142,32 @@ const database = {
       const active = activeUsers.get(String(values[0])) !== false;
       return { rows: role && active ? [{ role, is_owner: false, active_recorder_auth_time: recorderStamps.get(String(values[0])) ?? null }] : [], rowCount: role && active ? 1 : 0 };
     }
+    if (sql.includes('/* backfill-lock */')) {
+      return { rows: [{ pg_advisory_xact_lock: null }], rowCount: 1 };
+    }
+    if (sql.includes('/* backfill-existing */')) {
+      const row = [...sessions.values()].find(item => item.hour_slot === values[0]);
+      return { rows: row ? [{ id: row.id, account_uid: row.account_uid }] : [], rowCount: row ? 1 : 0 };
+    }
+    if (sql.includes('/* backfill-insert */')) {
+      const [id, accountUid, hourSlot, nowIso, wrappedKey, iv, ciphertext, envelopeVersion, keyWraps] =
+        values as [string, string, string, string, string | null, string, string, number | null, string | null];
+      // Atomic any-account guard mirrors the real advisory-lock race rule:
+      // exactly one backfill per hour slot wins, whoever submits first.
+      if ([...sessions.values()].some(row => row.hour_slot === hourSlot)) {
+        return { rows: [], rowCount: 0 };
+      }
+      const row: FakeRow = {
+        id, account_uid: accountUid, device_id: null, hour_slot: hourSlot,
+        recording_status: 'finalized', sync_status: 'complete', snapshot_version: 1,
+        finalized_at: new Date(nowIso), finalization_reason: 'finish', sync_completed_at: new Date(nowIso),
+        wrapped_key: envelopeVersion === 2 ? null : wrappedKey, iv, ciphertext,
+        envelope_version: envelopeVersion ?? 1, key_wraps: keyWraps ? JSON.parse(keyWraps) as unknown : null,
+        uploaded_at: new Date(nowIso), updated_at: new Date(nowIso),
+      };
+      sessions.set(id, row);
+      return { rows: [row], rowCount: 1 };
+    }
     if (sql.includes('INSERT INTO sessions')) {
       const [id, accountUid, deviceId, hourSlot] = values as [string, string, string | null, string];
       if ([...sessions.values()].some(row => row.account_uid === accountUid && row.hour_slot === hourSlot)) {
@@ -259,6 +285,7 @@ const database = {
 
 const auth = createFakeAuthService({ accounts: [
   { email: 'manager@example.test', password: 'manager-password', role: 'manager' },
+  { email: 'manager2@example.test', password: 'manager2-password', role: 'manager' },
   { email: 'recorder@example.test', password: 'recorder-password', role: 'recorder' },
   { email: 'recorder2@example.test', password: 'recorder2-password', role: 'recorder' },
   { email: 'recorder3@example.test', password: 'recorder3-password', role: 'recorder' },
@@ -1686,4 +1713,105 @@ test('delayed sync requires a fresh daily SMS sign-in; expired or non-phone sign
     sessions.delete(sessionId);
     await new Promise<void>((resolve, reject) => fbServer.close(error => error ? reject(error) : resolve()));
   }
+});
+
+// Manager backfill of wholly missed hours (#145). The fake clock is set
+// per test; envelope() supplies a structurally valid encrypted snapshot.
+function backfill(token: string, hourSlot: string, character = 'Z') {
+  return fetch(`${baseUrl}/api/sessions/backfill`, {
+    method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hourSlot, snapshotVersion: 1, envelope: envelope(character) }),
+  });
+}
+
+test('manager backfill stores a finalized session under the manager account and audits it', async () => {
+  await setClock('2026-12-07T15:00:00.000Z');
+  const token = await login('manager@example.test', 'manager-password');
+  const auditBefore = securityInsertCount;
+  const created = await backfill(token, '2026-12-07T09:00:00.000Z');
+  assert.equal(created.status, 201);
+  const body = await created.json() as {
+    ack: string; backfilled: boolean; sessionId: string; hourSlot: string;
+    recordingStatus: string; syncStatus: string; snapshotVersion: number;
+    session: { accountId?: string };
+  };
+  assert.equal(body.ack, 'backfill');
+  assert.equal(body.backfilled, true);
+  assert.equal(body.hourSlot, '2026-12-07T09:00:00.000Z');
+  assert.equal(body.recordingStatus, 'finalized');
+  assert.equal(body.syncStatus, 'complete');
+  assert.equal(body.snapshotVersion, 1);
+  const row = sessions.get(body.sessionId)!;
+  assert.equal(row.account_uid, 'manager@example.test');
+  assert.equal(row.hour_slot, '2026-12-07T09:00:00.000Z');
+  assert.equal(row.ciphertext, 'Z'.repeat(87_403));
+  assert.ok(securityInsertCount > auditBefore);
+  // Stored as a normal session: it lists with the manager sessions.
+  const list = await fetch(`${baseUrl}/api/sessions`, { headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(list.status, 200);
+  const listed = (await list.json() as { sessions: Array<{ id: string; hourSlot: string }> }).sessions;
+  assert.ok(listed.some(session => session.id === body.sessionId && session.hourSlot === '2026-12-07T09:00:00.000Z'));
+});
+
+test('backfill refuses recorders, occupied hours, duplicates, and bad slots', async () => {
+  await setClock('2026-12-07T15:00:00.000Z');
+  const manager = await login('manager@example.test', 'manager-password');
+  const recorder = await login('recorder@example.test', 'recorder-password');
+
+  // Recorders cannot backfill.
+  assert.equal((await backfill(recorder, '2026-12-07T08:00:00.000Z')).status, 403);
+
+  // An hour with an existing session (here one created at 09:00 above is a
+  // separate test; use a fresh recorder session for 08:00) is not eligible.
+  await setClock('2026-12-07T08:30:00.000Z');
+  const created = await createSession(recorder, deviceA);
+  assert.equal(created.status, 201);
+  await setClock('2026-12-07T15:00:00.000Z');
+  const occupied = await backfill(manager, '2026-12-07T08:00:00.000Z');
+  assert.equal(occupied.status, 409);
+  assert.equal((await occupied.json() as { code: string }).code, 'hour-slot-occupied');
+
+  // Duplicate backfill of the same hour by the same manager is refused.
+  assert.equal((await backfill(manager, '2026-12-07T07:00:00.000Z')).status, 201);
+  const duplicate = await backfill(manager, '2026-12-07T07:00:00.000Z', 'Y');
+  assert.equal(duplicate.status, 409);
+  assert.equal((await duplicate.json() as { code: string }).code, 'hour-slot-occupied');
+
+  // Non-whole, current, future, and out-of-retention slots are refused.
+  const partial = await backfill(manager, '2026-12-07T06:30:00.000Z');
+  assert.equal(partial.status, 400);
+  assert.equal((await partial.json() as { code: string }).code, 'invalid-hour-slot');
+  const current = await backfill(manager, '2026-12-07T15:00:00.000Z');
+  assert.equal(current.status, 400);
+  assert.equal((await current.json() as { code: string }).code, 'hour-slot-in-future');
+  const future = await backfill(manager, '2026-12-07T16:00:00.000Z');
+  assert.equal(future.status, 400);
+  assert.equal((await future.json() as { code: string }).code, 'hour-slot-in-future');
+  const old = await backfill(manager, '2026-09-07T06:00:00.000Z');
+  assert.equal(old.status, 400);
+  assert.equal((await old.json() as { code: string }).code, 'hour-slot-out-of-retention');
+
+  // A malformed snapshot is refused without touching the hour.
+  const malformed = await fetch(`${baseUrl}/api/sessions/backfill`, {
+    method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ hourSlot: '2026-12-07T05:00:00.000Z', snapshotVersion: 1, envelope: { version: 2 } }),
+  });
+  assert.equal(malformed.status, 400);
+  assert.equal((await malformed.json() as { code: string }).code, 'invalid-backfill-snapshot');
+  assert.equal([...sessions.values()].some(row => row.hour_slot === '2026-12-07T05:00:00.000Z'), false);
+  assert.equal((await backfill(manager, '2026-12-07T05:00:00.000Z')).status, 201);
+});
+
+test('concurrent backfills of one hour by two managers produce exactly one session', async () => {
+  await setClock('2026-12-07T15:00:00.000Z');
+  const first = await login('manager@example.test', 'manager-password');
+  const second = await login('manager2@example.test', 'manager2-password');
+  const [a, b] = await Promise.all([
+    backfill(first, '2026-12-07T04:00:00.000Z', 'A'),
+    backfill(second, '2026-12-07T04:00:00.000Z', 'B'),
+  ]);
+  assert.deepEqual([a.status, b.status].sort(), [201, 409]);
+  const loser = a.status === 409 ? a : b;
+  assert.equal((await loser.json() as { code: string }).code, 'hour-slot-occupied');
+  assert.equal([...sessions.values()].filter(row => row.hour_slot === '2026-12-07T04:00:00.000Z').length, 1);
 });
