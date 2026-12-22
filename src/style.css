@@ -1484,3 +1484,281 @@ button[type="submit"]:hover:not(:disabled) {
   font-size: 0.85rem;
   font-variant-numeric: tabular-nums;
 }
+
+/* Graph prototypes (issue #147): isolated fake-data surface under
+   /prototypes. Prefixed proto- so no production rule can leak in. */
+
+.proto-page {
+  min-height: 100vh;
+}
+
+.proto-banner {
+  background: var(--danger);
+  color: #fff;
+  padding: 0.9rem 1rem;
+}
+
+.proto-banner p {
+  width: min(76rem, calc(100% - 2rem));
+  margin: 0 auto;
+  line-height: 1.5;
+}
+
+.proto-banner-title {
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  margin-bottom: 0.25rem;
+}
+
+.proto-main {
+  width: min(76rem, calc(100% - 2rem));
+  margin: 1.25rem auto 3rem;
+  display: grid;
+  gap: 1rem;
+}
+
+.proto-main h1,
+.proto-main h2,
+.proto-main h3,
+.proto-main h4 {
+  margin: 0;
+}
+
+.proto-intro,
+.proto-muted {
+  color: var(--muted);
+  line-height: 1.55;
+  margin: 0;
+}
+
+.proto-controls {
+  display: grid;
+  gap: 0.6rem;
+  padding: 1rem;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+}
+
+.proto-variant-tabs,
+.proto-presets,
+.proto-field-toggle,
+.proto-multi-controls,
+.proto-multi-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.proto-preset-active {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #fff;
+}
+
+.proto-panel {
+  display: grid;
+  gap: 0.85rem;
+  padding: 1.25rem;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+}
+
+.proto-panel p {
+  margin: 0;
+  line-height: 1.55;
+}
+
+.proto-chart {
+  width: 100%;
+  height: auto;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+}
+
+.proto-legend,
+.proto-detail-summary {
+  color: var(--muted);
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.proto-swatch {
+  display: inline-block;
+  width: 0.8rem;
+  height: 0.8rem;
+  margin: 0 0.25rem 0 0.5rem;
+  border-radius: 0.2rem;
+  vertical-align: -0.1rem;
+}
+
+.proto-note {
+  display: grid;
+  gap: 0.35rem;
+  padding: 0.9rem;
+  background: var(--inset);
+  border: 1px solid var(--line);
+  border-radius: 0.45rem;
+}
+
+.proto-recommendation {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.proto-recommendation ul {
+  margin: 0;
+  padding-left: 1.3rem;
+  line-height: 1.55;
+}
+
+.proto-warning {
+  color: var(--danger);
+  font-weight: 700;
+}
+
+.proto-footer p {
+  color: var(--muted);
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+
+.proto-housing-title {
+  margin: 0.6rem 0 0.4rem;
+  color: var(--brand);
+}
+
+.proto-heatmap-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 0.45rem;
+  padding: 0.5rem;
+}
+
+.proto-heatmap {
+  display: grid;
+  gap: 2px;
+  min-width: calc(var(--proto-columns, 24) * 11px + 8rem);
+}
+
+.proto-heatmap-housing {
+  font-weight: 700;
+  color: var(--brand);
+  padding: 0.4rem 0 0.15rem;
+  font-size: 0.9rem;
+}
+
+.proto-heatmap-row {
+  display: grid;
+  grid-template-columns: 5.5rem 1fr;
+  gap: 0.4rem;
+  align-items: center;
+  border-radius: 0.3rem;
+  padding: 1px 2px;
+}
+
+.proto-heatmap-row-selected {
+  background: var(--accent-soft);
+  outline: 2px solid var(--accent);
+}
+
+.proto-heatmap-label {
+  min-height: 1.6rem;
+  padding: 0.1rem 0.3rem;
+  font-size: 0.82rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.proto-heatmap-cells {
+  display: grid;
+  grid-template-columns: repeat(var(--proto-columns, 24), minmax(7px, 1fr));
+  gap: 1px;
+}
+
+.proto-cell {
+  display: block;
+  height: 1.05rem;
+  border-radius: 2px;
+  background: #e5e9ef;
+}
+
+.proto-cell-excursion {
+  outline: 2px solid var(--danger);
+  outline-offset: -2px;
+}
+
+.proto-cell-voided {
+  background-color: #d7dee8;
+  background-image: repeating-linear-gradient(45deg, transparent 0 3px, rgba(23, 32, 51, 0.35) 3px 4px);
+}
+
+.proto-cell-empty {
+  background: #fff;
+  border: 1px dashed var(--line-strong);
+}
+
+.proto-cell-missing {
+  background: #e5e9ef;
+}
+
+.proto-mini-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(15.5rem, 1fr));
+  gap: 0.6rem;
+}
+
+.proto-mini-card {
+  display: grid;
+  gap: 0.3rem;
+  justify-items: stretch;
+  text-align: left;
+  padding: 0.6rem;
+}
+
+.proto-mini-card-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.proto-mini-title {
+  font-weight: 700;
+  font-size: 0.9rem;
+}
+
+.proto-mini-chart {
+  width: 100%;
+  height: auto;
+}
+
+.proto-door-picker {
+  max-width: 16rem;
+}
+
+.proto-door-chip {
+  min-height: 2.25rem;
+  padding: 0.25rem 0.6rem;
+  font-size: 0.88rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.proto-door-chip[aria-pressed="true"] {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #fff;
+}
+
+.proto-multi-group-label {
+  font-weight: 700;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.proto-multi-legend {
+  margin: 0;
+  padding-left: 1.2rem;
+  line-height: 1.55;
+  font-size: 0.9rem;
+}
