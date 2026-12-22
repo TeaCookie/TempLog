@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { authTimeFromIdToken, decideMeFailure, enrollmentCompletionAction, enrollmentRouteForRole } from './auth-session.js';
+import { PRIMARY_ENROLLMENT_HOLD_MS, authTimeFromIdToken, decideMeFailure, enrollmentCompletionAction, enrollmentRouteForRole, shouldHoldForPrimaryEnrollment } from './auth-session.js';
 
 test('enrollment routing is role-aware: recorders never land in the manager form (#134)', () => {
   assert.equal(enrollmentRouteForRole('recorder'), 'recorder');
@@ -31,6 +31,16 @@ test('post-enrollment /me rejection routes only a 401 to the daily-SMS fallback 
   assert.equal(enrollmentCompletionAction(403), 'failed');
   assert.equal(enrollmentCompletionAction(500), 'failed');
   assert.equal(enrollmentCompletionAction(503), 'failed');
+});
+
+test('cross-tab hold: own pending flag always holds; a fresh foreign flag holds; a stale flag does not (#149)', () => {
+  const now = 1_700_000_000_000;
+  assert.equal(shouldHoldForPrimaryEnrollment(true, null, now), true);
+  assert.equal(shouldHoldForPrimaryEnrollment(false, null, now), false);
+  assert.equal(shouldHoldForPrimaryEnrollment(false, now, now), true);
+  assert.equal(shouldHoldForPrimaryEnrollment(false, now - PRIMARY_ENROLLMENT_HOLD_MS + 1, now), true);
+  assert.equal(shouldHoldForPrimaryEnrollment(false, now - PRIMARY_ENROLLMENT_HOLD_MS, now), false);
+  assert.equal(shouldHoldForPrimaryEnrollment(false, now + 1000, now), false);
 });
 
 test('auth_time is read from the token payload for login-event dedupe (#135)', () => {

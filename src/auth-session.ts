@@ -39,6 +39,28 @@ export function decideMeFailure(
   return 'transient';
 }
 
+/**
+ * Cross-tab primary-enrollment hold (#149): Firebase primary auth
+ * persistence is shared across tabs, so a second tab whose own JS
+ * memory never set the pending flag would otherwise run the /me
+ * retry sequence and sign the shared session out from under the
+ * enrolling tab (#135 retry exhaustion). The enrolling tab publishes
+ * a timestamped localStorage flag; other tabs hold while it is fresh.
+ * The freshness bound keeps a stale flag (enrolling tab closed
+ * mid-flow) from holding forever.
+ */
+export const PRIMARY_ENROLLMENT_HOLD_MS = 15 * 60_000;
+
+export function shouldHoldForPrimaryEnrollment(
+  hasPendingEnrollment: boolean,
+  flagTimestamp: number | null,
+  now: number,
+): boolean {
+  if (hasPendingEnrollment) return true;
+  if (flagTimestamp === null) return false;
+  return flagTimestamp <= now && now - flagTimestamp < PRIMARY_ENROLLMENT_HOLD_MS;
+}
+
 export type EnrollmentCompletionAction = 'daily-fallback' | 'failed';
 
 /**

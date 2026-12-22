@@ -1,6 +1,5 @@
 import React from 'react';
 import { getApiToken } from '../auth';
-import { SmsEnrollmentForm } from '../SmsEnrollmentForm';
 import {
   addDays,
   assignmentCellKey,
@@ -10,28 +9,22 @@ import {
   weekStartForDate,
 } from './assignment-grid';
 import { selectionRectangle, shouldStartCellDrag, type CellCoordinate } from './manager-readings-table';
-import { PhoneNumberInput } from '../phone-number-input';
-import { toE164PhoneNumber, usPhoneValidationError } from '../phone-number';
 
 /**
- * Manager "Recorders" page: create or resume a recorder account (with SMS
- * MFA enrollment), disable and reset a recorder account, and set the
- * weekly per-hour recorder assignments that drive hourly push reminders
- * (#120). None of this needs the decrypted admin key, but it now lives on
- * its own page instead of the shared dashboard stack.
+ * Manager "Recorders" page: create a recorder account, disable and reset
+ * a recorder account, and set the weekly per-hour recorder assignments
+ * that drive hourly push reminders (#120). The recorder finishes email
+ * verification and SMS enrollment on their own device at first sign-in:
+ * onboarding inside this UI cannot complete, because the recorder's
+ * session key lives on the recorder's device, and a manager-entered
+ * phone number was never stored server-side.
  */
 
 type WeekDayAssignment = { hours: Record<string, string | null>; version: number };
 export function ManagerRecorders() {
   const [recorderEmail, setRecorderEmail] = React.useState('');
   const [recorderPassword, setRecorderPassword] = React.useState('');
-  const [recorderPhone, setRecorderPhone] = React.useState('');
   const [recorderStatus, setRecorderStatus] = React.useState('');
-  // Shared SmsEnrollmentForm owns the email/SMS steps (#134); this page only
-  // hands it the just-created (or resumed) account credentials to start with.
-  const [enrollmentAutoStart, setEnrollmentAutoStart] = React.useState<{ email: string; password: string; phone: string } | null>(null);
-  const [enrollmentRestartKey, setEnrollmentRestartKey] = React.useState(0);
-  const [recorderMode, setRecorderMode] = React.useState<'create' | 'resume'>('create');
   const [recorderBusy, setRecorderBusy] = React.useState(false);
   const [recorderOptions, setRecorderOptions] = React.useState<Array<{ uid: string; email: string }>>([]);
   const [assignmentRecorderUid, setAssignmentRecorderUid] = React.useState('');
@@ -86,42 +79,31 @@ export function ManagerRecorders() {
 
   async function submitCreateRecorder(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const phoneError = usPhoneValidationError(recorderPhone);
-    if (phoneError) { setRecorderStatus(phoneError); return; }
-    const e164Phone = toE164PhoneNumber(recorderPhone)!;
+    // No phone field: the recorder supplies and proves their own number
+    // at SMS enrollment during their first sign-in on their own device
+    // (a manager-entered phone was never stored, and recorder onboarding
+    // cannot finish in this UI — their session key lives on their
+    // device). Give them the temporary password by a trusted channel.
     setRecorderStatus('');
     setRecorderBusy(true);
-    let recorderCreated = false;
     try {
       const token = await getApiToken();
       if (!token) throw new Error('Your sign-in has expired');
       const response = await fetch('/api/recorders', {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: recorderEmail, password: recorderPassword, phoneNumber: e164Phone }),
+        body: JSON.stringify({ email: recorderEmail, password: recorderPassword }),
       });
       const result = await response.json() as {
         error?: string;
         user?: { email: string; uid: string };
-        enrollmentRequired?: boolean;
       };
       if (!response.ok) throw new Error(result.error ?? 'Could not create recorder account');
-      recorderCreated = true;
-      if (!result.enrollmentRequired) {
-        setRecorderStatus(`Recorder account created for ${result.user?.email ?? recorderEmail}`);
-        setRecorderEmail('');
-        setRecorderPassword('');
-        setRecorderPhone('');
-        return;
-      }
-      setEnrollmentRestartKey((key) => key + 1);
-      setEnrollmentAutoStart({ email: recorderEmail, password: recorderPassword, phone: e164Phone });
-      setRecorderStatus('Recorder account created. Finish SMS setup below; the account cannot sign in until SMS enrollment completes.');
+      setRecorderStatus(`Recorder account created for ${result.user?.email ?? recorderEmail}. They finish setup (email verification + SMS) on their own device at first sign-in — give them the email and temporary password through a separate trusted channel.`);
+      setRecorderEmail('');
+      setRecorderPassword('');
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Could not create recorder account';
-      setRecorderStatus(recorderCreated
-        ? `Recorder account setup is incomplete: ${message}. SMS MFA must be enrolled before this account can sign in.`
-        : message);
+      setRecorderStatus(error instanceof Error ? error.message : 'Could not create recorder account');
     } finally {
       setRecorderBusy(false);
     }
@@ -332,65 +314,24 @@ export function ManagerRecorders() {
     }
   }
 
-  async function submitResumeRecorderEnrollment(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const phoneError = usPhoneValidationError(recorderPhone);
-    if (phoneError) { setRecorderStatus(phoneError); return; }
-    const e164Phone = toE164PhoneNumber(recorderPhone)!;
-    setRecorderStatus('');
-    setEnrollmentRestartKey((key) => key + 1);
-    setEnrollmentAutoStart({ email: recorderEmail, password: recorderPassword, phone: e164Phone });
-  }
-
-  function handleRecorderEnrollmentDone(message: string) {
-    setRecorderStatus(message);
-    setRecorderEmail('');
-    setRecorderPassword('');
-    setRecorderPhone('');
-    setEnrollmentAutoStart(null);
-    setRecorderMode('create');
-  }
-
   return (
     <div className="manager-recorders">
-      {/* The shared SmsEnrollmentForm renders its own reCAPTCHA container. */}
-      {enrollmentAutoStart ? (
-        <SmsEnrollmentForm
-          key={enrollmentRestartKey}
-          kind="recorder"
-          heading="Set up recorder SMS verification"
-          autoStart={enrollmentAutoStart}
-          onDone={handleRecorderEnrollmentDone}
-        />
-      ) : (
-      <form className="panel stack-form" aria-label={recorderMode === 'create' ? 'Create recorder account' : 'Resume recorder enrollment'} onSubmit={(event) => void (
-        recorderMode === 'create' ? submitCreateRecorder(event) : submitResumeRecorderEnrollment(event)
-      )}>
-        <h3>{recorderMode === 'create' ? 'Create recorder account' : 'Resume existing recorder setup'}</h3>
+      <form className="panel stack-form" aria-label="Create recorder account" onSubmit={(event) => void submitCreateRecorder(event)}>
+        <h3>Create recorder account</h3>
+        <p>The recorder verifies their email and enrolls SMS on their own device at first sign-in; give them the email and temporary password through a separate trusted channel. A recorder whose setup was started but not finished simply continues at sign-in — there is no manager-side resume step.</p>
         <label>
           Recorder email
           <input autoComplete="email" type="email" value={recorderEmail} onChange={(event) => setRecorderEmail(event.target.value)} required />
         </label>
         <label>
-          {recorderMode === 'create' ? 'Temporary password' : 'Recorder password'}
-          <input autoComplete="current-password" type="password" minLength={6} value={recorderPassword} onChange={(event) => setRecorderPassword(event.target.value)} required />
-        </label>
-        <label>
-          Phone number
-          <PhoneNumberInput value={recorderPhone} onChange={setRecorderPhone} required />
+          Temporary password
+          <input autoComplete="new-password" type="password" minLength={6} value={recorderPassword} onChange={(event) => setRecorderPassword(event.target.value)} required />
         </label>
         {recorderStatus && <p role="status">{recorderStatus}</p>}
         <button type="submit" disabled={recorderBusy}>
-          {recorderBusy ? 'Working…' : recorderMode === 'create' ? 'Create recorder' : 'Resume setup and send SMS'}
-        </button>
-        <button type="button" disabled={recorderBusy} onClick={() => {
-          setRecorderMode(recorderMode === 'create' ? 'resume' : 'create');
-          setRecorderStatus('');
-        }}>
-          {recorderMode === 'create' ? 'Already created this recorder? Resume setup' : 'Create a new recorder instead'}
+          {recorderBusy ? 'Working…' : 'Create recorder'}
         </button>
       </form>
-      )}
       {isOwner && (
         <form className="panel stack-form" aria-label="Create manager account" onSubmit={(event) => void submitCreateManager(event)}>
           <h3>Create manager account</h3>
