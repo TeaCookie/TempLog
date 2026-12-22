@@ -162,6 +162,16 @@ test('a manager can create a recorder and cannot create or promote a manager', a
   // can (#134 follow-up); the endpoint exists but rejects non-owners.
   assert.equal((await fetch(`${baseUrl}/api/managers`, { method: 'POST', headers: { Authorization: `Bearer ${manager}` } })).status, 403);
 });
+test('a manager can create a recorder without a phone number; a malformed phone is still rejected', async () => {
+  // The recorder supplies and proves their own phone at SMS enrollment
+  // on their own device; a manager-entered phone was never stored.
+  const manager = await login('manager@example.test', 'manager-password');
+  const noPhone = await fetch(`${baseUrl}/api/recorders`, { method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'no-phone-recorder@example.test', password: 'new-password' }) });
+  assert.equal(noPhone.status, 201);
+  assert.equal(roles.get('no-phone-recorder@example.test')?.role, 'recorder');
+  const badPhone = await fetch(`${baseUrl}/api/recorders`, { method: 'POST', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'bad-phone-recorder@example.test', password: 'new-password', phoneNumber: '5550123' }) });
+  assert.equal(badPhone.status, 400);
+});
 test('recorders cannot create or disable recorder accounts', async () => {
   const recorder = await login('recorder@example.test', 'recorder-password');
   const response = await fetch(`${baseUrl}/api/recorders`, { method: 'POST', headers: { Authorization: `Bearer ${recorder}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ email: 'other@example.test', password: 'password', phoneNumber: '+14155550124' }) });

@@ -4,7 +4,7 @@ import './style.css';
 import { PushProof } from './push/PushProof';
 import { AdminKeySetup } from './readings/AdminKeySetup';
 import { ManagerDashboard } from './readings/ManagerDashboard';
-import { cancelPrimaryEnrollmentSession, completePasswordReset, establishSessionAfterPrimaryEnrollment, observeUser, sendPasswordResetEmail, signIn, signOutUser, SmsEnrollmentRequired, SmsSecondFactorRequired, verifyPasswordResetLink, type SignedInUser } from './auth';
+import { applyEmailVerificationLink, cancelPrimaryEnrollmentSession, completePasswordReset, EMAIL_VERIFIED_SIGNAL_KEY, establishSessionAfterPrimaryEnrollment, observeUser, sendPasswordResetEmail, signIn, signOutUser, SmsEnrollmentRequired, SmsSecondFactorRequired, verifyPasswordResetLink, type SignedInUser } from './auth';
 import { SmsEnrollmentForm, type SmsEnrollmentKind } from './SmsEnrollmentForm';
 import { PASSWORD_RESET_LINK_GUIDANCE_MESSAGE, parsePasswordResetLink, PasswordResetLinkError } from './password-reset';
 import { ReadingForm } from './readings/ReadingForm';
@@ -96,6 +96,52 @@ function App() {
     return () => { active = false; };
   }, []);
 
+  // An email-verification link lands back in the app
+  // (mode=verifyEmail&oobCode=..., handleCodeInApp). Apply the code
+  // here — this is the callback from the link press — then open
+  // enrollment already at the phone-number seam for that account
+  // (secondary mode: this fresh tab has no retained sign-in session,
+  // so it asks for the password once, then resumes by state), and
+  // signal other open tabs so a tab still showing the email step
+  // advances itself. Strip the code from the URL either way.
+  React.useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('mode') !== 'verifyEmail') return;
+    const code = params.get('oobCode');
+    if (!code) return;
+    let active = true;
+    const stripLinkFromUrl = () => {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('mode');
+      url.searchParams.delete('oobCode');
+      url.searchParams.delete('apiKey');
+      url.searchParams.delete('lang');
+      window.history.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
+    };
+    void applyEmailVerificationLink(code)
+      .then(({ email }) => {
+        if (!active) return;
+        stripLinkFromUrl();
+        try {
+          localStorage.setItem(EMAIL_VERIFIED_SIGNAL_KEY, JSON.stringify({ email, at: Date.now() }));
+        } catch { /* cross-tab signal only; this tab still proceeds */ }
+        setEnrollmentOpen(true);
+        setEnrollmentPrimary(false);
+        setEnrollmentChoiceNeeded(true);
+        setEnrollmentPrefillEmail(email);
+        setEnrollmentNotice('Your email is verified. Enter your password below — setup resumes at the phone-number step, with no email step again. You can also leave and sign in later; setup resumes from this state.');
+      })
+      .catch(() => {
+        if (!active) return;
+        stripLinkFromUrl();
+        setEnrollmentOpen(true);
+        setEnrollmentPrimary(false);
+        setEnrollmentChoiceNeeded(true);
+        setEnrollmentNotice('That email verification link is invalid or has expired. Sign in below — or start SMS enrollment — and use “Resend verification email” to get a fresh link.');
+      });
+    return () => { active = false; };
+  }, []);
+
   React.useEffect(() => {
     if (!user) return;
     const remaining = user.sessionExpiresAt - Date.now();
@@ -133,7 +179,7 @@ function App() {
         setEnrollmentNotice(route === 'recorder'
           ? error.primarySession
             ? 'This recorder account has no SMS second factor yet. Enroll SMS verification below — you\'ll stay signed in, with no second SMS code afterwards (#139).'
-            : 'This recorder account has no SMS second factor yet. Enroll SMS verification below, then sign in again. If setup was started by a manager and not finished, enrolling here finishes the same account — no new account is created.'
+            : 'This recorder account has no SMS second factor yet. Enroll SMS verification below, then sign in again. Setup resumes from the account’s current state — an already-verified email goes straight to the phone-number step, and no new account is created.'
           : route === 'manager'
             ? error.primarySession
               ? 'This manager account has no SMS second factor yet. Enroll SMS verification below — you\'ll stay signed in, with no second SMS code afterwards (#139).'

@@ -7,13 +7,15 @@
 // address is unverified; `sendSms` never blindly re-sends it (that masked
 // every other Firebase error behind "verify again" and caused the reported
 // loop). Resending verification is an explicit `resendEmailVerification`
-// action, and continuing after verifying is `sendSms`. Already-enrolled
-// accounts resume idempotently instead of restarting enrollment. Firebase
-// error codes are preserved on thrown errors (`SmsEnrollmentError.code`) so
-// the UI can surface the real cause. The live session still lives in memory
+// action. The phone number is asked for only after the email is verified
+// (`phone-required` from `begin`, then `sendSms(phone)`), so it is never
+// collected — or persisted — before that seam. Already-enrolled accounts
+// resume idempotently instead of restarting enrollment. Firebase error
+// codes are preserved on thrown errors (`SmsEnrollmentError.code`) so the
+// UI can surface the real cause. The live session still lives in memory
 // on a secondary Firebase app, so a refresh ends it; the saved enrollment
-// *intent* (email + phone only, never the password) lets the UI offer a
-// clean one-click resume after a refresh instead of a dead loop.
+// *intent* (email + role kind only, never the password or phone) lets the
+// UI offer a clean one-click resume after a refresh instead of a dead loop.
 
 import { toE164PhoneNumber, usPhoneValidationError } from './phone-number.js';
 
@@ -43,7 +45,7 @@ export type RecorderMfaAdapter = {
   signInWithEmailAndPassword(email: string, password: string): Promise<RecorderMfaSession>;
 };
 
-export type RecorderMfaStep = 'email-verification-required' | 'sms-sent' | 'already-enrolled';
+export type RecorderMfaStep = 'email-verification-required' | 'phone-required' | 'sms-sent' | 'already-enrolled';
 
 export type SmsMfaSession = RecorderMfaSession;
 export type SmsMfaAdapter = RecorderMfaAdapter;
@@ -78,6 +80,27 @@ export function firebaseErrorCode(error: unknown): string | undefined {
   }
   return undefined;
 }
+
+/**
+ * True when an enrollment action failed because the in-memory session is
+ * gone (page refresh, discarded mobile tab, another tab/device). The UI
+ * recovers from this by returning to the credentials step: re-entering
+ * the password re-creates the session, and `begin` then resumes from
+ * Firebase-side state (verified email / enrolled phone) instead of
+ * restarting the account setup.
+ */
+export function isEnrollmentSessionEnded(error: unknown): boolean {
+  return error instanceof SmsEnrollmentError && /session has ended/.test(error.message);
+}
+
+/**
+ * localStorage key signalled (by the tab that applied an email
+ * verification link) so other open tabs showing the email step can
+ * re-check account state and advance without a manual Continue press.
+ * The `storage` event fires only in other tabs, which is exactly the
+ * cross-tab callback the verification link needs.
+ */
+export const EMAIL_VERIFIED_SIGNAL_KEY = 'templog.email-verified';
 
 /** Wrap a provider error without masking it: same message, code preserved. */
 export function toSmsEnrollmentError(error: unknown): SmsEnrollmentError {
@@ -120,6 +143,16 @@ export function createSmsMfaEnrollment(adapter: SmsMfaAdapter) {
     }
   }
 
+  /** Any phone factor already enrolled (used before a number is asked for). */
+  async function anyEnrolled(): Promise<boolean> {
+    if (!session?.enrolledPhoneNumbers) return false;
+    try {
+      return (await session.enrolledPhoneNumbers()).length > 0;
+    } catch {
+      return false;
+    }
+  }
+
   async function requireSession(): Promise<SmsMfaSession> {
     if (!session) {
       throw new SmsEnrollmentError(
@@ -154,8 +187,12 @@ export function createSmsMfaEnrollment(adapter: SmsMfaAdapter) {
   }
 
   return {
-    async begin(email: string, password: string, phoneNumber: string): Promise<SmsMfaStep> {
-      const normalized = e164PhoneNumber(phoneNumber);
+    // Establish the session and report the account's current seam. The
+    // phone number is deliberately NOT collected here: unverified
+    // accounts get the verification email, verified accounts are asked
+    // for their number next (`phone-required`), and only then does
+    // `sendSms(phone)` dispatch a code.
+    async begin(email: string, password: string): Promise<SmsMfaStep> {
       await cancel();
       let signedIn: SmsMfaSession;
       try {
@@ -165,9 +202,9 @@ export function createSmsMfaEnrollment(adapter: SmsMfaAdapter) {
       }
       session = signedIn;
       pendingEmail = email;
-      pendingPhoneNumber = normalized;
+      pendingPhoneNumber = undefined;
       try {
-        if (await alreadyEnrolled(normalized)) {
+        if (await anyEnrolled()) {
           await cancel();
           return 'already-enrolled';
         }
@@ -175,8 +212,7 @@ export function createSmsMfaEnrollment(adapter: SmsMfaAdapter) {
           await session.sendEmailVerification();
           return 'email-verification-required';
         }
-        verificationId = await session.sendSmsCode(normalized);
-        return 'sms-sent';
+        return 'phone-required';
       } catch (error) {
         // Keep the session so the caller can retry the failing step (for
         // example after a failed SMS challenge send) without signing in again.
@@ -231,15 +267,16 @@ export function createSmsMfaEnrollment(adapter: SmsMfaAdapter) {
 
 export const createRecorderMfaEnrollment = createSmsMfaEnrollment;
 
-// Enrollment intent survives a refresh (email + phone + role kind only —
-// never the password, which the user re-enters to resume). Storage failures
-// (private mode, non-browser test envs) degrade to "no saved intent".
+// Enrollment intent survives a refresh (email + role kind only — never
+// the password, which the user re-enters to resume, and never the phone
+// number: it is collected only at the post-verification seam and kept
+// in memory for that session). Storage failures (private mode,
+// non-browser test envs) degrade to "no saved intent".
 const ENROLLMENT_INTENT_KEY = 'templog.sms-enrollment-intent';
 
 export type SmsEnrollmentIntent = {
   kind: 'manager' | 'recorder';
   email: string;
-  phoneNumber: string;
   savedAt: number;
 };
 
@@ -255,11 +292,12 @@ export function loadSmsEnrollmentIntent(): SmsEnrollmentIntent | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<SmsEnrollmentIntent>;
     if (parsed.kind !== 'manager' && parsed.kind !== 'recorder') return null;
-    if (typeof parsed.email !== 'string' || typeof parsed.phoneNumber !== 'string') return null;
+    if (typeof parsed.email !== 'string') return null;
+    // Legacy intents (pre-#149) may carry a phoneNumber field: ignore it —
+    // the number is no longer persisted anywhere.
     return {
       kind: parsed.kind,
       email: parsed.email,
-      phoneNumber: parsed.phoneNumber,
       savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : 0,
     };
   } catch {

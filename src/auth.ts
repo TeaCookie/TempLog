@@ -4,13 +4,17 @@ import { createSmsMfaEnrollment, SmsEnrollmentError, type RecorderMfaStep, type 
 
 export { enrollmentRouteForRole, type EnrollmentRoute } from './auth-session.js';
 export {
+  EMAIL_VERIFIED_SIGNAL_KEY,
   EmailVerificationRequiredError,
   SmsEnrollmentError,
   clearSmsEnrollmentIntent,
+  isEnrollmentSessionEnded,
   loadSmsEnrollmentIntent,
   saveSmsEnrollmentIntent,
 } from './recorder-mfa.js';
 import {
+  applyActionCode,
+  checkActionCode,
   confirmPasswordReset as firebaseConfirmPasswordReset,
   connectAuthEmulator,
   getAuth,
@@ -277,6 +281,20 @@ export async function signIn(email: string, password: string, smsCode?: string):
   }
 }
 
+/**
+ * Send the verification email with the link landing back in this app
+ * (?mode=verifyEmail&oobCode=...) instead of the Firebase-hosted
+ * action page: the app applies the code (applyEmailVerificationLink),
+ * then renders from the account's verified state and prompts straight
+ * into the phone/SMS seam. Shared by both enrollment adapters.
+ */
+function sendEnrollmentVerificationEmail(user: Parameters<typeof sendEmailVerification>[0]): Promise<void> {
+  return sendEmailVerification(user, {
+    url: `${window.location.origin}${window.location.pathname}`,
+    handleCodeInApp: true,
+  });
+}
+
 function createFirebaseSmsEnrollment(kind: 'recorder' | 'manager') {
   const displayName = kind === 'manager' ? 'Manager phone' : 'Recorder phone';
   const appName = kind === 'manager' ? 'templog-manager-enrollment' : 'templog-recorder-enrollment';
@@ -295,7 +313,7 @@ function createFirebaseSmsEnrollment(kind: 'recorder' | 'manager') {
           await reload(user);
           return user.emailVerified;
         },
-        sendEmailVerification: () => sendEmailVerification(user),
+        sendEmailVerification: () => sendEnrollmentVerificationEmail(user),
         async sendSmsCode(phoneNumber: string) {
           const session = await multiFactor(user).getSession();
           const recaptcha = new RecaptchaVerifier(auth, recaptchaId, { size: 'invisible' });
@@ -339,8 +357,9 @@ function createFirebaseSmsEnrollment(kind: 'recorder' | 'manager') {
  * the enrolling email and otherwise does nothing (the password is never
  * re-asked); close() is a no-op so the shared state machine's routine
  * cancels cannot sign the primary session out from under the form. The
- * secondary-app factory above remains for the manager-enrolls-recorder
- * inline flow, where the enrolling user is a different account.
+ * secondary-app factory above remains for enrollment started without a
+ * retained sign-in session (the sign-in page's manual enrollment and
+ * resuming from an email-verification link in a fresh tab).
  */
 function createFirebasePrimarySmsEnrollment(kind: 'recorder' | 'manager') {
   const displayName = kind === 'manager' ? 'Manager phone' : 'Recorder phone';
@@ -359,7 +378,7 @@ function createFirebasePrimarySmsEnrollment(kind: 'recorder' | 'manager') {
           await reload(user);
           return user.emailVerified;
         },
-        sendEmailVerification: () => sendEmailVerification(user),
+        sendEmailVerification: () => sendEnrollmentVerificationEmail(user),
         async sendSmsCode(phoneNumber: string) {
           const session = await multiFactor(user).getSession();
           const recaptcha = new RecaptchaVerifier(auth, recaptchaId, { size: 'invisible' });
@@ -393,8 +412,8 @@ const managerMfaEnrollment = createFirebaseSmsEnrollment('manager');
 const primaryRecorderEnrollment = createFirebasePrimarySmsEnrollment('recorder');
 const primaryManagerEnrollment = createFirebasePrimarySmsEnrollment('manager');
 
-export async function beginRecorderSmsEnrollment(email: string, password: string, phoneNumber: string): Promise<RecorderMfaStep> {
-  return recorderMfaEnrollment.begin(email, password, phoneNumber);
+export async function beginRecorderSmsEnrollment(email: string, password: string): Promise<RecorderMfaStep> {
+  return recorderMfaEnrollment.begin(email, password);
 }
 
 export async function sendRecorderSmsEnrollment(phoneNumber: string): Promise<RecorderMfaStep> {
@@ -417,8 +436,8 @@ export async function cancelRecorderSmsEnrollment(): Promise<void> {
   await recorderMfaEnrollment.cancel();
 }
 
-export async function beginManagerSmsEnrollment(email: string, password: string, phoneNumber: string): Promise<SmsMfaStep> {
-  return managerMfaEnrollment.begin(email, password, phoneNumber);
+export async function beginManagerSmsEnrollment(email: string, password: string): Promise<SmsMfaStep> {
+  return managerMfaEnrollment.begin(email, password);
 }
 
 export async function sendManagerSmsEnrollment(phoneNumber: string): Promise<SmsMfaStep> {
@@ -443,8 +462,8 @@ export async function cancelManagerSmsEnrollment(): Promise<void> {
 
 // Primary-session self-enrollment (#139): same steps as the secondary
 // flow, but on the retained first-factor session — no password re-entry.
-export async function beginPrimaryRecorderSmsEnrollment(email: string, phoneNumber: string): Promise<SmsMfaStep> {
-  return primaryRecorderEnrollment.begin(email, '', phoneNumber);
+export async function beginPrimaryRecorderSmsEnrollment(email: string): Promise<SmsMfaStep> {
+  return primaryRecorderEnrollment.begin(email, '');
 }
 
 export async function sendPrimaryRecorderSmsEnrollment(phoneNumber: string): Promise<SmsMfaStep> {
@@ -463,8 +482,8 @@ export async function checkPrimaryRecorderEmailVerified(): Promise<boolean> {
   return primaryRecorderEnrollment.checkEmailVerified();
 }
 
-export async function beginPrimaryManagerSmsEnrollment(email: string, phoneNumber: string): Promise<SmsMfaStep> {
-  return primaryManagerEnrollment.begin(email, '', phoneNumber);
+export async function beginPrimaryManagerSmsEnrollment(email: string): Promise<SmsMfaStep> {
+  return primaryManagerEnrollment.begin(email, '');
 }
 
 export async function sendPrimaryManagerSmsEnrollment(phoneNumber: string): Promise<SmsMfaStep> {
@@ -532,15 +551,32 @@ export async function cancelPrimaryEnrollmentSession(): Promise<void> {
   }
 }
 
+/**
+ * Apply an email-verification link that landed back in the app
+ * (?mode=verifyEmail&oobCode=..., see sendEnrollmentVerificationEmail).
+ * Returns the verified account's email so the UI can open enrollment
+ * already at the phone/SMS seam for that account. checkActionCode runs
+ * first so an invalid/expired code fails before anything is applied.
+ */
+export async function applyEmailVerificationLink(code: string): Promise<{ email: string }> {
+  if (useFakeProvider) {
+    throw new Error('Email verification links are not available with the local test sign-in.');
+  }
+  const auth = firebaseAuth();
+  const info = await checkActionCode(auth, code);
+  const email = info.data.email ?? '';
+  await applyActionCode(auth, code);
+  return { email };
+}
+
 export async function beginSmsEnrollment(
   kind: 'manager' | 'recorder',
   email: string,
   password: string,
-  phoneNumber: string,
 ): Promise<SmsMfaStep> {
   return kind === 'manager'
-    ? beginManagerSmsEnrollment(email, password, phoneNumber)
-    : beginRecorderSmsEnrollment(email, password, phoneNumber);
+    ? beginManagerSmsEnrollment(email, password)
+    : beginRecorderSmsEnrollment(email, password);
 }
 
 function notifyServerSignOut(token: string | null | undefined): void {

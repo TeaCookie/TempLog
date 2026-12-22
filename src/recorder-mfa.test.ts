@@ -3,8 +3,12 @@ import { test } from 'node:test';
 import {
   EmailVerificationRequiredError,
   SmsEnrollmentError,
+  clearSmsEnrollmentIntent,
   createRecorderMfaEnrollment,
   createSmsMfaEnrollment,
+  isEnrollmentSessionEnded,
+  loadSmsEnrollmentIntent,
+  saveSmsEnrollmentIntent,
   type RecorderMfaSession,
 } from './recorder-mfa.js';
 
@@ -30,7 +34,7 @@ test('recorder enrollment requires email verification before sending the SMS fac
     },
   });
 
-  assert.equal(await enrollment.begin('recorder@example.test', 'password', '+14155550123'), 'email-verification-required');
+  assert.equal(await enrollment.begin('recorder@example.test', 'password'), 'email-verification-required');
   assert.deepEqual(fake.calls, ['email-password:recorder@example.test:password', 'check-email', 'send-email-verification']);
 
   // #134: continuing before verifying is a distinct typed state and must NOT
@@ -50,7 +54,7 @@ test('email verification resend is an explicit action, not a side effect of cont
   const enrollment = createRecorderMfaEnrollment({
     async signInWithEmailAndPassword() { return fake.session; },
   });
-  assert.equal(await enrollment.begin('recorder@example.test', 'password', '+14155550123'), 'email-verification-required');
+  assert.equal(await enrollment.begin('recorder@example.test', 'password'), 'email-verification-required');
   assert.equal(await enrollment.resendEmailVerification(), false);
   assert.equal(await enrollment.checkEmailVerified(), false);
   fake.verifyEmail();
@@ -78,7 +82,7 @@ test('already-enrolled accounts resume idempotently instead of re-enrolling (#13
   const enrollment = createSmsMfaEnrollment({
     async signInWithEmailAndPassword() { return session; },
   });
-  assert.equal(await enrollment.begin('manager@example.test', 'password', '+14155550123'), 'already-enrolled');
+  assert.equal(await enrollment.begin('manager@example.test', 'password'), 'already-enrolled');
   // No SMS challenge or enrollment attempt for an already-enrolled phone.
   assert.deepEqual(calls, ['enrolled-numbers', 'close']);
   assert.equal(enrollment.hasActiveSession(), false);
@@ -105,14 +109,16 @@ test('primary-session enrollment adapters remain reusable after completion (#139
       };
     },
   });
-  assert.equal(await enrollment.begin('manager@example.test', '', '+14155550123'), 'sms-sent');
+  assert.equal(await enrollment.begin('manager@example.test', ''), 'phone-required');
+  assert.equal(await enrollment.sendSms('+14155550123'), 'sms-sent');
   await enrollment.complete('123456');
   assert.equal(enrollment.hasActiveSession(), false);
-  assert.equal(await enrollment.begin('manager@example.test', '', '+14155550123'), 'sms-sent');
+  assert.equal(await enrollment.begin('manager@example.test', ''), 'phone-required');
+  assert.equal(await enrollment.sendSms('+14155550123'), 'sms-sent');
   await enrollment.complete('654321');
   assert.deepEqual(fake.calls, [
-    'check-email', 'send-sms:+14155550123', 'enroll:verification-id:123456',
-    'check-email', 'send-sms:+14155550123', 'enroll:verification-id:654321',
+    'check-email', 'check-email', 'send-sms:+14155550123', 'enroll:verification-id:123456',
+    'check-email', 'check-email', 'send-sms:+14155550123', 'enroll:verification-id:654321',
   ]);
   assert.equal(closeCalls, 2);
 });
@@ -129,8 +135,9 @@ test('provider error codes surface instead of a generic verification message (#1
   const enrollment = createSmsMfaEnrollment({
     async signInWithEmailAndPassword() { return session; },
   });
+  assert.equal(await enrollment.begin('manager@example.test', 'password'), 'phone-required');
   await assert.rejects(
-    enrollment.begin('manager@example.test', 'password', '+14155550123'),
+    enrollment.sendSms('+14155550123'),
     (error: unknown) => error instanceof SmsEnrollmentError
       && error.code === 'auth/quota-exceeded'
       && /auth\/quota-exceeded/.test(error.message),
@@ -139,13 +146,46 @@ test('provider error codes surface instead of a generic verification message (#1
   assert.equal(enrollment.hasActiveSession(), true);
 });
 
+test('returning by state: a fresh instance after email verification goes straight to the phone step, with no second verification email', async () => {
+  // The user may leave at the email step and come back on any
+  // device/tab; `begin` renders the next step from account state.
+  // The phone number is asked for only at that point (#149).
+  const fake = createSession();
+  const adapter = { async signInWithEmailAndPassword() { return fake.session; } };
+  const first = createRecorderMfaEnrollment(adapter);
+  assert.equal(await first.begin('recorder@example.test', 'password'), 'email-verification-required');
+  fake.verifyEmail();
+  const returning = createRecorderMfaEnrollment(adapter);
+  assert.equal(await returning.begin('recorder@example.test', 'password'), 'phone-required');
+  assert.equal(await returning.sendSms('+14155550123'), 'sms-sent');
+  assert.deepEqual(fake.calls, [
+    'check-email', 'send-email-verification',
+    'check-email',
+    'check-email', 'send-sms:+14155550123',
+  ]);
+});
+
+test('isEnrollmentSessionEnded only matches the ended-session error (UI recovery signal)', async () => {
+  const fake = createSession();
+  const fresh = createRecorderMfaEnrollment({
+    async signInWithEmailAndPassword() { return fake.session; },
+  });
+  await assert.rejects(
+    fresh.sendSms('+14155550123'),
+    (error: unknown) => isEnrollmentSessionEnded(error),
+  );
+  assert.equal(isEnrollmentSessionEnded(new EmailVerificationRequiredError('a@b.test')), false);
+  assert.equal(isEnrollmentSessionEnded(new SmsEnrollmentError('Quota exceeded (auth/quota-exceeded)', { code: 'auth/quota-exceeded' })), false);
+  assert.equal(isEnrollmentSessionEnded(new Error('session has ended')), false);
+});
+
 test('a refreshed page (new enrollment instance) reports the ended session cleanly (#134)', async () => {
   const fake = createSession();
   fake.verifyEmail();
   const beforeRefresh = createRecorderMfaEnrollment({
     async signInWithEmailAndPassword() { return fake.session; },
   });
-  assert.equal(await beforeRefresh.begin('recorder@example.test', 'password', '+14155550123'), 'sms-sent');
+  assert.equal(await beforeRefresh.begin('recorder@example.test', 'password'), 'phone-required');
   // A page refresh destroys the in-memory secondary-app session; the new
   // instance has none and says so instead of demanding email verification.
   const afterRefresh = createRecorderMfaEnrollment({
@@ -165,9 +205,11 @@ test('recorder enrollment only completes after the SMS code is enrolled', async 
     async signInWithEmailAndPassword() { return fake.session; },
   });
 
-  assert.equal(await enrollment.begin('recorder@example.test', 'password', '+14155550123'), 'sms-sent');
+  assert.equal(await enrollment.begin('recorder@example.test', 'password'), 'phone-required');
+  assert.equal(await enrollment.sendSms('+14155550123'), 'sms-sent');
   await enrollment.complete('123456');
   assert.deepEqual(fake.calls, [
+    'check-email',
     'check-email',
     'send-sms:+14155550123',
     'enroll:verification-id:123456',
@@ -198,7 +240,8 @@ test('recorder enrollment can resend an SMS code after a failed code attempt', a
     async signInWithEmailAndPassword() { return fakeSession; },
   });
 
-  assert.equal(await enrollment.begin('recorder@example.test', 'password', '+14155550123'), 'sms-sent');
+  assert.equal(await enrollment.begin('recorder@example.test', 'password'), 'phone-required');
+  assert.equal(await enrollment.sendSms('+14155550123'), 'sms-sent');
   await assert.rejects(enrollment.complete('111111'), /expired/);
   assert.equal(await enrollment.sendSms('+14155550123'), 'sms-sent');
   await enrollment.complete('222222');
@@ -219,13 +262,17 @@ test('enrollment normalizes national and formatted phone entries to E.164 before
     const enrollment = createSmsMfaEnrollment({
       async signInWithEmailAndPassword() { return fake.session; },
     });
-    assert.equal(await enrollment.begin('manager@example.test', 'password', entered), 'sms-sent');
-    assert.deepEqual(fake.calls, ['check-email', 'send-sms:+14155550123']);
+    assert.equal(await enrollment.begin('manager@example.test', 'password'), 'phone-required');
+    assert.equal(await enrollment.sendSms(entered), 'sms-sent');
+    assert.deepEqual(fake.calls, ['check-email', 'check-email', 'send-sms:+14155550123']);
     await enrollment.cancel();
   }
 });
 
-test('enrollment rejects an invalid phone number before sign-in or SMS (#133)', async () => {
+test('enrollment rejects an invalid phone number before any SMS is sent (#133)', async () => {
+  // The number is asked for only after verification (#149), so the
+  // validation seam is sendSms: begin establishes the session and
+  // reports phone-required without touching a number.
   const fake = createSession();
   fake.verifyEmail();
   const enrollment = createSmsMfaEnrollment({
@@ -234,11 +281,12 @@ test('enrollment rejects an invalid phone number before sign-in or SMS (#133)', 
       return fake.session;
     },
   });
+  assert.equal(await enrollment.begin('manager@example.test', 'password'), 'phone-required');
   await assert.rejects(
-    enrollment.begin('manager@example.test', 'password', '5550123'),
+    enrollment.sendSms('5550123'),
     /Enter a 10-digit US phone number\./,
   );
-  assert.deepEqual(fake.calls, []);
+  assert.deepEqual(fake.calls, ['email-password:manager@example.test:password', 'check-email']);
 });
 
 test('a resend with an invalid phone number fails before any new SMS or email (#133)', async () => {
@@ -246,7 +294,7 @@ test('a resend with an invalid phone number fails before any new SMS or email (#
   const enrollment = createRecorderMfaEnrollment({
     async signInWithEmailAndPassword() { return fake.session; },
   });
-  assert.equal(await enrollment.begin('recorder@example.test', 'password', '+14155550123'), 'email-verification-required');
+  assert.equal(await enrollment.begin('recorder@example.test', 'password'), 'email-verification-required');
   await assert.rejects(enrollment.sendSms('5550123'), /Enter a 10-digit US phone number\./);
   assert.deepEqual(fake.calls, ['check-email', 'send-email-verification']);
 });
@@ -260,10 +308,12 @@ test('manager enrollment uses the same generic SMS flow and completes happily', 
       return fake.session;
     },
   });
-  assert.equal(await enrollment.begin('manager@example.test', 'password', '+14155550123'), 'sms-sent');
+  assert.equal(await enrollment.begin('manager@example.test', 'password'), 'phone-required');
+  assert.equal(await enrollment.sendSms('+14155550123'), 'sms-sent');
   await enrollment.complete('654321');
   assert.deepEqual(fake.calls, [
     'email-password:manager@example.test:password',
+    'check-email',
     'check-email',
     'send-sms:+14155550123',
     'enroll:verification-id:654321',
@@ -296,7 +346,8 @@ test('manager enrollment failures are recoverable without recreating the account
   });
 
   // Challenge send failure: the same session can retry, no new account needed.
-  await assert.rejects(enrollment.begin('manager@example.test', 'password', '+14155550123'), /challenge timed out/);
+  assert.equal(await enrollment.begin('manager@example.test', 'password'), 'phone-required');
+  await assert.rejects(enrollment.sendSms('+14155550123'), /challenge timed out/);
   assert.equal(await enrollment.sendSms('+14155550123'), 'sms-sent');
   // Wrong/expired code: resend and retry on the same session.
   await assert.rejects(enrollment.complete('111111'), /expired/);
@@ -333,8 +384,9 @@ test('recorder enrollment can retry SMS after the challenge send fails', async (
     async signInWithEmailAndPassword() { return fakeSession; },
   });
 
+  assert.equal(await enrollment.begin('recorder@example.test', 'secret-pass'), 'phone-required');
   await assert.rejects(
-    enrollment.begin('recorder@example.test', 'secret-pass', '+14155550123'),
+    enrollment.sendSms('+14155550123'),
     /challenge timed out/,
   );
   assert.equal(await enrollment.sendSms('+14155550123'), 'sms-sent');
@@ -346,4 +398,32 @@ test('recorder enrollment can retry SMS after the challenge send fails', async (
     'enroll:replacement-id:valid-code',
     'close',
   ]);
+});
+
+test('enrollment intent stores only kind + email — never the phone number (#149)', () => {
+  const store = new Map<string, string>();
+  const original = globalThis.sessionStorage;
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => { store.set(k, v); },
+      removeItem: (k: string) => { store.delete(k); },
+    },
+  });
+  try {
+    saveSmsEnrollmentIntent({ kind: 'recorder', email: 'rec@example.test' });
+    const raw = [...store.values()][0];
+    assert.ok(!raw.includes('phoneNumber'), 'saved intent must not persist a phone number');
+    assert.deepEqual(loadSmsEnrollmentIntent(), { kind: 'recorder', email: 'rec@example.test', savedAt: loadSmsEnrollmentIntent()?.savedAt });
+    // A legacy intent carrying a phone number loads without exposing it.
+    store.set('templog.sms-enrollment-intent', JSON.stringify({ kind: 'recorder', email: 'rec@example.test', phoneNumber: '+14155550123', savedAt: 42 }));
+    const legacy = loadSmsEnrollmentIntent();
+    assert.equal(legacy?.email, 'rec@example.test');
+    assert.equal((legacy as unknown as Record<string, unknown>)?.phoneNumber, undefined);
+    clearSmsEnrollmentIntent();
+    assert.equal(loadSmsEnrollmentIntent(), null);
+  } finally {
+    Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: original });
+  }
 });
