@@ -3,8 +3,8 @@
 // Consumes already-decrypted sessions plus the effective layout per date
 // and produces one grid per day: housings in layout order, doors under
 // their housing, and the 24 hour slots of the day split into unit (temp)
-// and prod (product) sub-columns side by side. Both the print surface and
-// the Excel workbook render this model, so their grids cannot drift.
+// and prod (product) sub-columns side by side. Print narrows the visible
+// columns to the first and last session; Excel retains the complete day axis.
 //
 // Same-hour conflicts mirror the hourly view (#26) exactly: the builder
 // reuses `buildHourlySeries`, so the latest `recordedAt` per cell wins
