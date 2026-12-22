@@ -7,3 +7,4 @@ public/vendor/
 .neon
 compose.override.yaml
 firebase-debug.log
+.worktrees/

@@ -21,7 +21,7 @@ open, and `main` is green.
 ## Starting point and method
 
 - Repo: `TeaCookie/TempLog`. This session follows
-  `docs/session-2026-12-12-summary.md` (session 12-12 (1)): the foundations
+  `docs/sessions/session-2026-12-12-summary.md` (session 12-12 (1)): the foundations
   from that session (#76 server lifecycle, #69 envelope v2, #71 device
   registration, #19 voice, #11 biometric) are already on `main`, as are the
   first implementations of #67, #72, #74, #21, and #68 via the #88/#89 stack
