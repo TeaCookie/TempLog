@@ -160,6 +160,8 @@ const database = {
       const row = operations.get(String(values[0]));
       return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
     }
+    // Issue #144: identity creation advances any pending key reset; none exists here.
+    if (sql.includes('manager_key_resets')) return { rows: [], rowCount: 0 };
     throw new Error(`Unexpected test query: ${sql}`);
   },
   async connect() {

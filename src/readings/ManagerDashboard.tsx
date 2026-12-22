@@ -40,6 +40,8 @@ export function ManagerDashboard(props: {
   onUnitTypesConfigChange: (config: UnitTypesConfig | null) => void;
   onLock: () => void;
   keyPage: React.ReactNode;
+  /** Issue #144: republish the signed manager directory after a key reset or manager delete. */
+  onManagerDirectoryChanged?: () => Promise<void> | void;
 }) {
   const [page, setPage] = React.useState<ManagerPageId>(() => pageFromHash());
 
@@ -90,7 +92,7 @@ export function ManagerDashboard(props: {
             onConfigChange={props.onUnitTypesConfigChange}
           />
         )}
-        {page === 'recorders' && <ManagerRecorders />}
+        {page === 'recorders' && <ManagerRecorders onManagerDirectoryChanged={props.onManagerDirectoryChanged} />}
         {page === 'notifications' && <PushProof />}
         {page === 'key-security' && (
           <>

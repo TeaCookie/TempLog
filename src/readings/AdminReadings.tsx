@@ -201,8 +201,11 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
           headers: { Authorization: 'Bearer ' + token, ...(init?.headers ?? {}) },
           cache: 'no-store',
         });
-        const result = await response.json() as { error?: string };
+        const result = await response.json() as { error?: string; operation?: unknown };
         if (!response.ok) throw new Error(result.error ?? 'Request failed.');
+        // The readings router wraps operations as { operation }; the
+        // rewrap client expects the bare summary (issue #144 adapter fix).
+        if (result.operation !== undefined && !(result as { state?: unknown }).state) return result.operation as T;
         return result as T;
       },
     };
@@ -350,8 +353,9 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
             headers: { Authorization: 'Bearer ' + token, ...(init?.headers ?? {}) },
             cache: 'no-store',
           });
-          const result = await response.json() as { error?: string };
+          const result = await response.json() as { error?: string; operation?: unknown };
           if (!response.ok) throw new Error(result.error ?? 'Rewrap request failed.');
+          if (result.operation !== undefined && !(result as { state?: unknown }).state) return result.operation as T;
           return result as T;
         },
       };

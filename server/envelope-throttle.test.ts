@@ -70,6 +70,8 @@ function fakeStore() {
       [row.recovery_encrypted_private_key, row.recovery_salt, row.recovery_iv, row.recovery_kdf_iterations] = values.slice(0, 4);
       return { rows: [{ id: row.id }], rowCount: 1 };
     }
+    // Issue #144: identity creation advances any pending key reset; none exists here.
+    if (sql.includes('manager_key_resets')) return { rows: [], rowCount: 0 };
     throw new Error(`Unexpected fake query: ${sql}`);
   }
 

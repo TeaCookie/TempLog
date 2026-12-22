@@ -6,12 +6,17 @@ import {
   computeKeyId,
   createManagerIdentity,
   getCurrentIdentityForUser,
+  getLatestKeyResetForUser,
   getRewrapOperation,
+  listAwaitingRewrapResets,
   listCurrentIdentitiesForUser,
   listCurrentManagerIdentities,
+  listRewrapOperationsForIdentity,
   prepareRewrapOperation,
   reconcileLegacyOwnerIdentity,
   recordRewrapVerification,
+  requestManagerKeyReset,
+  retireManagerIdentityForUser,
   updatePassphraseEnvelope,
   updateRecoveryEnvelope,
   uploadRewrapWraps,
@@ -36,6 +41,7 @@ function fakeStore() {
     ['third-uid', { email: 'third@example.test', role: 'manager', active: true, isOwner: false }],
   ]);
   let identities: IdentityRow[] = [];
+  let resets: Array<Record<string, unknown>> = [];
   const operations = new Map<string, OperationRow>();
   let staged: Array<Record<string, string>> = [];
   let verifications: Array<Record<string, string>> = [];
@@ -49,18 +55,19 @@ function fakeStore() {
 
   function takeSnapshot(): string {
     return JSON.stringify({
-      identities, staged, verifications,
+      identities, resets, staged, verifications,
       operations: [...operations.entries()], sessions: [...sessions.entries()],
       appUsers: [...appUsers.entries()], events,
     });
   }
   function restoreSnapshot(value: string): void {
     const state = JSON.parse(value) as {
-      identities: IdentityRow[]; staged: Array<Record<string, string>>; verifications: Array<Record<string, string>>;
+      identities: IdentityRow[]; resets: Array<Record<string, unknown>>; staged: Array<Record<string, string>>; verifications: Array<Record<string, string>>;
       operations: Array<[string, OperationRow]>; sessions: Array<[string, SessionRow]>;
       appUsers: Array<[string, AppUser]>; events: Array<Record<string, unknown>>;
     };
     identities = state.identities;
+    resets = state.resets ?? [];
     staged = state.staged;
     verifications = state.verifications;
     operations.clear();
@@ -133,7 +140,9 @@ function fakeStore() {
       return { rows: [], rowCount: 1 };
     }
     if (sql.includes("SET status = 'retired'")) {
-      const row = identities.find(item => item.id === values[0]);
+      const row = sql.includes('WHERE firebase_uid')
+        ? identities.find(item => item.firebase_uid === values[0] && item.status === 'current')
+        : identities.find(item => item.id === values[0]);
       if (!row) return { rows: [], rowCount: 0 };
       row.status = 'retired';
       row.retired_at = new Date();
@@ -143,7 +152,71 @@ function fakeStore() {
       row.recovery_encrypted_private_key = '';
       row.recovery_salt = '';
       row.recovery_iv = '';
-      return { rows: [], rowCount: 1 };
+      return { rows: [row], rowCount: 1 };
+    }
+    if (sql.includes("SET status = 'displaced'")) {
+      const row = identities.find(item => item.id === values[0] && item.status === 'current');
+      if (!row) return { rows: [], rowCount: 0 };
+      row.status = 'displaced';
+      row.retired_at = new Date();
+      row.encrypted_private_key = '';
+      row.salt = '';
+      row.iv = '';
+      row.recovery_encrypted_private_key = '';
+      row.recovery_salt = '';
+      row.recovery_iv = '';
+      return { rows: [{ id: row.id }], rowCount: 1 };
+    }
+    if (sql.includes('SELECT firebase_uid, email, role, is_owner, active FROM app_users')) {
+      const user = appUsers.get(String(values[0]));
+      if (!user) return { rows: [], rowCount: 0 };
+      return { rows: [{ firebase_uid: values[0], email: user.email, role: user.role, is_owner: user.isOwner, active: user.active }], rowCount: 1 };
+    }
+    if (sql.includes('manager_key_resets')) {
+      if (sql.includes('INSERT INTO manager_key_resets')) {
+        const [id, firebase_uid, displaced_manager_identity_id, requested_by] = values as string[];
+        const row: Record<string, unknown> = {
+          id, firebase_uid, displaced_manager_identity_id, status: 'awaiting-new-identity',
+          requested_by, rewrap_operation_id: null, created_at: new Date(), updated_at: new Date(), completed_at: null,
+        };
+        resets.push(row);
+        return { rows: [row], rowCount: 1 };
+      }
+      if (sql.includes("SET status = 'completed'")) {
+        const row = resets.find(item => item.id === values[0] && item.status === 'awaiting-rewrap');
+        if (!row) return { rows: [], rowCount: 0 };
+        row.status = 'completed';
+        row.rewrap_operation_id = values[1];
+        row.completed_at = new Date();
+        row.updated_at = new Date();
+        return { rows: [{ id: row.id }], rowCount: 1 };
+      }
+      if (sql.includes("SET status = 'awaiting-rewrap'")) {
+        let count = 0;
+        for (const row of resets) {
+          if (row.firebase_uid === values[0] && row.status === 'awaiting-new-identity') {
+            row.status = 'awaiting-rewrap';
+            row.updated_at = new Date();
+            count++;
+          }
+        }
+        return { rows: [], rowCount: count };
+      }
+      if (sql.includes("status IN ('awaiting-new-identity', 'awaiting-rewrap')")) {
+        const rows = resets.filter(row => row.firebase_uid === values[0] && row.status !== 'completed');
+        return { rows: rows.slice(-1), rowCount: Math.min(rows.length, 1) };
+      }
+      if (sql.includes("WHERE status = 'awaiting-rewrap'")) {
+        const rows = resets.filter(row => row.status === 'awaiting-rewrap');
+        return { rows, rowCount: rows.length };
+      }
+      const mine = resets.filter(row => row.firebase_uid === values[0]);
+      const row = mine[mine.length - 1];
+      return { rows: row ? [row] : [], rowCount: row ? 1 : 0 };
+    }
+    if (sql.includes('FROM rewrap_operations ORDER BY')) {
+      const rows = [...operations.values()];
+      return { rows, rowCount: rows.length };
     }
     if (sql.includes('INSERT INTO rewrap_operations')) {
       const [id, kind, initiated_by, targets, sessionIds, retire, hashes] = values;
@@ -241,6 +314,7 @@ function fakeStore() {
   return {
     database, pool, appUsers, sessions, events,
     identitiesList: () => identities,
+    resetsList: () => resets,
     failNextSessionUpdate() { failSessionUpdate = true; },
   };
 }
@@ -476,4 +550,100 @@ test('legacy owner reconciliation fixes a stale identity owner flag without dupl
   const missing = await reconcileLegacyOwnerIdentity(store.database, 'third-uid', 'provisioning-cli');
   assert.equal(missing.needsIdentity, true);
   assert.equal(missing.identity, null);
+});
+
+test('key reset displaces the dead identity, then completes through the recovery rewrap (issue #144)', async () => {
+  const store = fakeStore();
+  const owner = await createIdentity(store, 'owner-uid', 'A');
+  const second = await createIdentity(store, 'second-uid', 'B');
+
+  // Guards: non-owner, self-reset, recorder target, unknown account, and a
+  // manager with no identity yet are all refused before any displacement.
+  await assert.rejects(requestManagerKeyReset(store.database, 'second-uid', 'third-uid'), /designated owner/);
+  await assert.rejects(requestManagerKeyReset(store.database, 'owner-uid', 'owner-uid'), /own cryptographic key/);
+  store.appUsers.set('recorder-uid', { email: 'recorder@example.test', role: 'recorder', active: true, isOwner: false });
+  await assert.rejects(requestManagerKeyReset(store.database, 'owner-uid', 'recorder-uid'), /manager accounts only/);
+  await assert.rejects(requestManagerKeyReset(store.database, 'owner-uid', 'missing-uid'), /not found/);
+  await assert.rejects(requestManagerKeyReset(store.database, 'owner-uid', 'third-uid'), /no current cryptographic identity/);
+
+  const requested = await requestManagerKeyReset(store.database, 'owner-uid', 'second-uid');
+  assert.equal(requested.created, true);
+  assert.equal(requested.reset.status, 'awaiting-new-identity');
+  assert.equal(requested.reset.displacedManagerIdentityId, second.managerIdentityId);
+  // The dead identity is displaced (not current, material cleared) while
+  // the login account stays active; the offerable set drops it at once.
+  assert.equal(await getCurrentIdentityForUser(store.database, 'second-uid'), null);
+  assert.equal(store.appUsers.get('second-uid')?.active, true);
+  const displacedRow = store.identitiesList().find(item => item.id === second.managerIdentityId);
+  assert.equal(displacedRow?.status, 'displaced');
+  assert.equal(displacedRow?.encrypted_private_key, '');
+  assert.ok(!(await listCurrentManagerIdentities(store.database)).some(item => item.managerIdentityId === second.managerIdentityId));
+  assert.ok(store.events.some(event => event.action === 'manager.key-reset-requested' && event.outcome === 'requested'));
+
+  // Re-requesting while pending is idempotent and audits only once.
+  const again = await requestManagerKeyReset(store.database, 'owner-uid', 'second-uid');
+  assert.equal(again.created, false);
+  assert.equal(again.reset.id, requested.reset.id);
+  assert.equal(store.events.filter(event => event.action === 'manager.key-reset-requested').length, 1);
+
+  // The manager creates a fresh identity; the reset now awaits the rewrap.
+  const recovered = await createIdentity(store, 'second-uid', 'C');
+  assert.equal((await getLatestKeyResetForUser(store.database, 'second-uid'))?.status, 'awaiting-rewrap');
+  const awaiting = await listAwaitingRewrapResets(store.database);
+  assert.equal(awaiting.length, 1);
+  assert.equal(awaiting[0].newManagerIdentityId, recovered.managerIdentityId);
+
+  // A reset-key rewrap must target the new identity and retires nothing.
+  await assert.rejects(prepareRewrapOperation(store.database, 'owner-uid', {
+    kind: 'reset-key', targetManagerIdentityIds: [owner.managerIdentityId],
+    sessionIds: [SESSION_1], retireManagerIdentityId: recovered.managerIdentityId,
+  }), /does not retire/);
+  await assert.rejects(prepareRewrapOperation(store.database, 'owner-uid', {
+    kind: 'reset-key', targetManagerIdentityIds: [owner.managerIdentityId],
+    sessionIds: [SESSION_1],
+  }), /awaiting a recovery rewrap/);
+
+  const wrap = (identity: typeof owner) => ({
+    sessionId: SESSION_1, managerIdentityId: identity.managerIdentityId, keyId: identity.keyId, wrappedKey: WRAPPED,
+  });
+  const operation = await prepareRewrapOperation(store.database, 'owner-uid', {
+    kind: 'reset-key',
+    targetManagerIdentityIds: [owner.managerIdentityId, recovered.managerIdentityId],
+    sessionIds: [SESSION_1],
+    expectedKeyHashes: { [SESSION_1]: HASH_1 },
+  });
+  await uploadRewrapWraps(store.database, 'owner-uid', operation.id, [wrap(owner), wrap(recovered)]);
+  const targeting = await listRewrapOperationsForIdentity(store.database, recovered.managerIdentityId);
+  assert.equal(targeting.length, 1);
+  assert.equal(targeting[0].id, operation.id);
+  await recordRewrapVerification(store.database, 'owner-uid', operation.id, {
+    sessionId: SESSION_1, managerIdentityId: owner.managerIdentityId, keyHash: HASH_1,
+  });
+  await recordRewrapVerification(store.database, 'second-uid', operation.id, {
+    sessionId: SESSION_1, managerIdentityId: recovered.managerIdentityId, keyHash: HASH_1,
+  });
+  // Incomplete until the verified commit: the reset is still awaiting.
+  assert.equal((await getLatestKeyResetForUser(store.database, 'second-uid'))?.status, 'awaiting-rewrap');
+  const committed = await commitRewrapOperation(store.pool, 'owner-uid', operation.id);
+  assert.equal(committed.operation.state, 'committed');
+  const completed = await getLatestKeyResetForUser(store.database, 'second-uid');
+  assert.equal(completed?.status, 'completed');
+  assert.equal(completed?.rewrapOperationId, operation.id);
+  assert.ok(completed?.completedAt);
+  assert.ok(store.events.some(event => event.action === 'manager.key-reset-completed' && event.outcome === 'committed'));
+  const wraps = store.sessions.get(SESSION_1)!.key_wraps as Array<{ managerIdentityId: string }>;
+  assert.deepEqual(wraps.map(item => item.managerIdentityId).sort(), [owner.managerIdentityId, recovered.managerIdentityId].sort());
+  assert.equal((await listAwaitingRewrapResets(store.database)).length, 0);
+});
+
+test('retiring a manager identity for account delete clears it from the current set (issue #144)', async () => {
+  const store = fakeStore();
+  await createIdentity(store, 'owner-uid', 'A');
+  const second = await createIdentity(store, 'second-uid', 'B');
+  assert.equal(await retireManagerIdentityForUser(store.database, 'second-uid'), true);
+  assert.equal(await getCurrentIdentityForUser(store.database, 'second-uid'), null);
+  const row = store.identitiesList().find(item => item.id === second.managerIdentityId);
+  assert.equal(row?.status, 'retired');
+  assert.equal(row?.encrypted_private_key, '');
+  assert.equal(await retireManagerIdentityForUser(store.database, 'second-uid'), false);
 });

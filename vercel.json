@@ -1,7 +1,11 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "vite",
-  "rewrites": [{ "source": "/api/(.*)", "destination": "/api" }],
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api" },
+    { "source": "/prototypes", "destination": "/index.html" },
+    { "source": "/prototypes/(.*)", "destination": "/index.html" }
+  ],
   "schedules": {
     "session-finalize-sweep": {
       "schedule": "*/15 * * * *",
