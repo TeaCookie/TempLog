@@ -10,6 +10,12 @@ test('parses spoken temperature readings with the negative toggle on', () => {
     ['twenty one', -21],
     ['twenty one five', -21.5],
     ['positive four', 4],
+    // A whole tens+ones reading wins over the shorthand fraction reading.
+    ['twenty five', -25],
+    ['one five', -1.5],
+    ['zero five', -0.5],
+    ['nineteen nine', -19.9],
+    ['twenty point five', -20.5],
   ];
 
   for (const [spoken, expected] of cases) {
