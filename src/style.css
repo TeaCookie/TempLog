@@ -1604,6 +1604,12 @@ button[type="submit"]:hover:not(:disabled) {
 
   .print-day-grids {
     display: block !important;
+    visibility: visible !important;
+  }
+
+  .print-day-grids,
+  .print-day-grids * {
+    visibility: visible !important;
   }
 
   .print-day {
@@ -1695,6 +1701,8 @@ button[type="submit"]:hover:not(:disabled) {
   .print-day-grid .print-initials-row td {
     height: 1.6rem;
   }
+}
+
 /* Graph prototypes (issue #147): isolated fake-data surface under
    /prototypes. Prefixed proto- so no production rule can leak in. */
 
