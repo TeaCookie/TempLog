@@ -81,6 +81,8 @@ export type DayGridSection = {
 export type DayGridDay = {
   day: string;
   layoutVersion: number | null;
+  /** Actual session hour slots for this day, independent of whether cells contain readings. */
+  sessionHourSlots: string[];
   hourSlots: string[];
   sections: DayGridSection[];
 };
@@ -295,7 +297,11 @@ function buildDayGrid(
         a.doorLabel.localeCompare(b.doorLabel)),
     }));
 
-  return { day, layoutVersion: dayLayout?.layoutVersion ?? null, hourSlots, sections };
+  const sessionHourSlots = [...new Set(sessions
+    .map(session => hourStartIso(session.hourSlot))
+    .filter((slot): slot is string => slot !== null && slot.slice(0, 10) === day))].sort();
+
+  return { day, layoutVersion: dayLayout?.layoutVersion ?? null, sessionHourSlots, hourSlots, sections };
 }
 
 /**
