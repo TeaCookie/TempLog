@@ -316,27 +316,61 @@ test('Excel workbook has one formatted sheet per day with merged headers and bla
   assert.equal(dayGridExcelFilename(DAY1, DAY2), 'templog-readings-2026-12-07-to-2026-12-08.xlsx');
 });
 
-test('print markup renders one day section with housing bands, unit|prod headers and initials row', () => {
+test('print markup uses the first and last session hours with aligned compact columns', () => {
   const grids = buildDayGrids([
-    session('s1', '2026-12-07T12:00:00.000Z', [{
+    session('s1', '2026-12-07T07:00:00.000Z', [{
       number: 1,
-      temp: [valueAt(-16.4, '2026-12-07T12:05:00.000Z')],
+      temp: [valueAt(-16.4, '2026-12-07T07:05:00.000Z')],
+      product: [emptyAt('2026-12-07T07:06:00.000Z')],
+    }]),
+    session('s2', '2026-12-07T12:00:00.000Z', [{
+      number: 1,
+      temp: [valueAt(-15.2, '2026-12-07T12:05:00.000Z')],
       product: [emptyAt('2026-12-07T12:06:00.000Z')],
     }]),
+    session('s3', '2026-12-07T19:00:00.000Z', [{
+      number: 1,
+      temp: [valueAt(-14.8, '2026-12-07T19:05:00.000Z')],
+      product: [emptyAt('2026-12-07T19:06:00.000Z')],
+    }]),
   ], [layoutV1], { fromDay: DAY1, toDay: DAY1 }, { nowMs: NOW });
+
+  // The shared model retains all 24 hours for Excel, but records actual
+  // session slots separately so print can render only the active range.
+  assert.equal(grids[0].hourSlots.length, 24);
+  assert.deepEqual(grids[0].sessionHourSlots, [
+    '2026-12-07T07:00:00.000Z',
+    '2026-12-07T12:00:00.000Z',
+    '2026-12-07T19:00:00.000Z',
+  ]);
 
   const html = renderToStaticMarkup(React.createElement(PrintDayGrids, { grids }));
   assert.ok(html.includes('print-day-grids'));
   assert.ok(html.includes('data-day="2026-12-07"'));
+  assert.ok(html.includes('data-hour-count="13"'));
+  assert.ok(html.includes('data-first-hour="07:00"'));
+  assert.ok(html.includes('data-last-hour="19:00"'));
   assert.ok(html.includes('Freezer'));
-  assert.ok(html.includes('print-housing-label'));
-  assert.ok(html.includes('rowSpan="2"') || html.includes('rowspan="2"'));
+  assert.ok(html.includes('print-housing-row'));
   assert.ok(html.includes('>unit<'));
   assert.ok(html.includes('>prod<'));
-  assert.ok(html.includes('12:00'));
+  assert.ok(html.includes('07:00'));
+  assert.ok(html.includes('19:00'));
+  assert.ok(!html.includes('>00:00<'));
+  assert.ok(!html.includes('>23:00<'));
   assert.ok(html.includes('-16.4'));
+  assert.ok(html.includes('-15.2'));
+  assert.ok(html.includes('-14.8'));
   assert.ok(html.includes('print-initials-row'));
   assert.ok(html.includes('Initials'));
   assert.ok(html.includes('† = voided'), 'legend explains markers');
+
+  // Every data row has the same two label columns plus two cells per
+  // visible hour, keeping hour headers directly above their readings.
+  const doorRows = [...html.matchAll(/<tr[^>]*class="[^"]*print-section-end[^"]*"[^>]*>(.*?)<\/tr>/g)];
+  assert.ok(doorRows.length > 0);
+  for (const [, row] of doorRows) {
+    assert.equal((row.match(/<td/g) ?? []).length, 1 + 13 * 2);
+  }
 });
 
