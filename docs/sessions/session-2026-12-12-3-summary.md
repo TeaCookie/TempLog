@@ -24,7 +24,7 @@ PR.
 ## Starting point and method
 
 - Repo: `TeaCookie/TempLog`. This session follows
-  `docs/session-2026-12-12-2-summary.md` (session 12-12 (2)): the foundations
+  `docs/sessions/session-2026-12-12-2-summary.md` (session 12-12 (2)): the foundations
   from sessions (1) and (2) are already on `main`, including #67, #22, #30,
   #72, #74, #76, #69, #71, #19, and #11. Still open at session start: #23,
   #32, #35 (blocked by #22 in session (2), now unblocked), #31 (on #30), the

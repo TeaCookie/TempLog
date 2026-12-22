@@ -24,7 +24,7 @@ checkout stayed on `issue-149-state-driven-recorder-enrollment` throughout.
 ## Starting point and method
 
 - Repo: `TeaCookie/TempLog`. This session follows the 2026-12-12 summaries
-  (`docs/session-2026-12-12-summary.md`, `-2`, `-3`): their foundations and
+  (`docs/sessions/session-2026-12-12-summary.md`, `-2`, `-3`): their foundations and
   stacks already landed, and `main` stood at `66b7c72` ("Merge pull request
   #141 from TeaCookie/feat/emulator-auth-sync") at session start.
 - Open issues at start: #149 (in active work in a parallel session; branch
