@@ -50,7 +50,10 @@ import type { ReadingField, SessionPayload, SessionPayloadRow } from '../src/rea
 const { Pool } = pg;
 
 export const SEED_ACCOUNT_UID = 'recorder@example.test';
-const ROW_COUNT = 40;
+// Payload contract (isSessionPayload): exactly 50 rows. Rows 41-50 are
+// not-recorded, matching real recorder payloads and seed-mock-data.
+const ROW_COUNT = 50;
+const MEASURED_ROWS = 40;
 const FREEZER_MAX_ROW = 20;
 const HOTTER_CHANCE = 0.1;
 const FLIP_CHANCE = 0.05;
@@ -135,7 +138,7 @@ function planEmptyDays(startDayMs: number, endDayMs: number): Map<number, EmptyD
     if (!weekDays.length) continue;
     const chosenDay = weekDays[Math.floor(rng() * weekDays.length)];
     const length = 1 + Math.floor(rng() * 4);
-    const startRow = 1 + Math.floor(rng() * (ROW_COUNT - length));
+    const startRow = 1 + Math.floor(rng() * (MEASURED_ROWS - length));
     plans.set(chosenDay, { startRow, length });
   }
   return plans;
@@ -151,6 +154,14 @@ function buildSession(hourSlotMs: number, emptyPlan: EmptyDayPlan | undefined): 
   };
   const rows: SessionPayloadRow[] = [];
   for (let number = 1; number <= ROW_COUNT; number += 1) {
+    if (number > MEASURED_ROWS) {
+      rows.push({
+        number,
+        temp: { state: 'not-recorded', history: [] },
+        product: { state: 'not-recorded', history: [] },
+      });
+      continue;
+    }
     const base = number <= FREEZER_MAX_ROW
       ? -28 + rng() * 14
       : -0.5 + rng() * 8.5;
