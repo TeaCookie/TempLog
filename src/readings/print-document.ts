@@ -4,8 +4,9 @@
 // `@media print` CSS unhiding of in-page DOM tables: the app page is
 // never printed. Hour columns compact to the first-to-last session
 // hours of each day (PR #161); labels are local time. Each day prints
-// at a fixed 11pt over as many pages as its rows need, 25 door rows
-// per page with the hour header repeated. At 11pt a landscape page
+// at a fixed 11pt over as many pages as its rows need, 30 door rows
+// per page with the hour header repeated; the last page reserves two
+// rows of height for the double-height assignee sign-off row. At 11pt a landscape page
 // fits PRINT_MAX_HOUR_SLOTS hour slots without clipping, so longer
 // days (at most 15 slots) print in two halves: the first slots, then
 // the remainder. The grid follows the layout sections: each housing
@@ -27,8 +28,11 @@ import {
   type DayGridDoor,
 } from './day-grid.js';
 
-/** Door rows printed on each page of a day. */
-export const PRINT_ROWS_PER_PAGE = 25;
+/** Door rows printed on each page of a day (the last page also carries the assignee row). */
+export const PRINT_ROWS_PER_PAGE = 30;
+
+/** Row-height units reserved on the last page for the double-height assignee row. */
+const ASSIGNEE_ROW_UNITS = 2;
 
 /** Hour slots that fit one landscape page at 11pt without clipping readings. */
 export const PRINT_MAX_HOUR_SLOTS = 12;
@@ -101,9 +105,10 @@ th, td { border: 1px solid #d0d7de; padding: 1px; text-align: center; overflow: 
 .cell-temp { color: #0f766e; font-weight: 600; }
 .cell-product { color: #92400e; font-weight: 600; }
 .is-empty { background-image: linear-gradient(to bottom right, transparent calc(50% - 0.5px), #98a2b3 calc(50% - 0.5px), #98a2b3 calc(50% + 0.5px), transparent calc(50% + 0.5px)), linear-gradient(to top right, transparent calc(50% - 0.5px), #98a2b3 calc(50% - 0.5px), #98a2b3 calc(50% + 0.5px), transparent calc(50% + 0.5px)); }
-.is-voided { background-color: #d0d7de; }
-.is-empty.is-voided { background-image: linear-gradient(to bottom right, transparent calc(50% - 0.5px), #98a2b3 calc(50% - 0.5px), #98a2b3 calc(50% + 0.5px), transparent calc(50% + 0.5px)), linear-gradient(to top right, transparent calc(50% - 0.5px), #98a2b3 calc(50% - 0.5px), #98a2b3 calc(50% + 0.5px), transparent calc(50% + 0.5px)); }
+.is-voided { background-color: #bfc9d4; }
+.is-empty.is-voided { background-image: linear-gradient(to bottom right, transparent calc(50% - 0.5px), #667085 calc(50% - 0.5px), #667085 calc(50% + 0.5px), transparent calc(50% + 0.5px)), linear-gradient(to top right, transparent calc(50% - 0.5px), #667085 calc(50% - 0.5px), #667085 calc(50% + 0.5px), transparent calc(50% + 0.5px)); }
 .is-missing { color: #c3ccd4; }
+.assignee-cell { height: 42px; }
 `;
 
 /** Print cell text: the number, a blank (crossed-out) empty, or `—` missing. Voids are shown by the grey cell background only. */
@@ -116,6 +121,24 @@ function printCellText(cell: DayGridCell): string {
 function cellHtml(cell: DayGridCell, fieldClass: 'cell-temp' | 'cell-product'): string {
   const voidedClass = cell.voided && cell.kind !== 'missing' ? ' is-voided' : '';
   return `<td class="cell ${fieldClass} is-${cell.kind}${voidedClass}">${escapeHtml(printCellText(cell))}</td>`;
+}
+
+let doorLabelMeasureContext: CanvasRenderingContext2D | null | undefined;
+
+/**
+ * Widest rendered door label in CSS px at the print font, measured on
+ * a canvas in the browser. Character-width estimates (ch units)
+ * overstate proportional label text, leaving the door column wider
+ * than its labels need; off-browser (tests) returns null and the
+ * caller falls back to the ch estimate.
+ */
+function measureDoorLabelsPx(labels: readonly string[]): number | null {
+  if (typeof document === 'undefined') return null;
+  doorLabelMeasureContext ??= document.createElement('canvas').getContext('2d');
+  const ctx = doorLabelMeasureContext;
+  if (!ctx) return null;
+  ctx.font = '600 11pt system-ui, -apple-system, "Segoe UI", sans-serif';
+  return labels.reduce((max, label) => Math.max(max, ctx.measureText(label).width), 0);
 }
 
 function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
@@ -147,15 +170,20 @@ function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
       else printSections.push({ housingLabel: name, doors: [door] });
     }
   }
-  // Door column sized to the longest rendered label (plus padding),
-  // instead of a fixed width that dwarfs short labels like "Door 1".
-  // The section name sits in a narrow borderless cell merged into the
-  // door column's left edge (same background, no divider), so the pair
-  // reads as one column with the name beside the right-aligned labels.
-  const longestDoorLabel = renderedSections
-    .flatMap(section => section.doors)
-    .reduce((max, door) => Math.max(max, door.doorLabel.length), 0);
-  const doorColumnWidth = `${Math.min(20, Math.max(6, longestDoorLabel + 2))}ch`;
+  // Door column sized to the longest rendered label, measured in the
+  // browser so proportional label text does not leave the column
+  // wider than needed (off-browser falls back to the ch estimate).
+  // The section name sits outside the grid's left edge in the margin
+  // bracket cell; door labels are right-aligned.
+  const doorLabels = [
+    ...renderedSections.flatMap(section => section.doors.map(door => door.doorLabel)),
+    'Assignee',
+  ];
+  const longestDoorLabel = doorLabels.reduce((max, label) => Math.max(max, label.length), 0);
+  const measuredDoorPx = measureDoorLabelsPx(doorLabels);
+  const doorColumnWidth = measuredDoorPx !== null
+    ? `${Math.ceil(measuredDoorPx) + 8}px`
+    : `${Math.min(20, Math.max(6, longestDoorLabel + 2))}ch`;
   const headHours = slots
     .map(slot => `<th class="hour-head" colspan="2">${escapeHtml(dayGridHourLabel(slot))}</th>`)
     .join('');
@@ -195,10 +223,18 @@ function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
     return `<tr${classAttr}>${sectionCellHtml}<th class="door-label" scope="row">${escapeHtml(door.doorLabel)}</th>${cells}</tr>`;
   };
   // One table per printed page: at most PRINT_ROWS_PER_PAGE door rows,
-  // with the hour header repeated on every page of the day.
+  // with the hour header repeated on every page of the day. The last
+  // page reserves ASSIGNEE_ROW_UNITS rows of height for the assignee
+  // sign-off row appended below.
+  const lastPageDoorCapacity = PRINT_ROWS_PER_PAGE - ASSIGNEE_ROW_UNITS;
   const pages: string[][] = [];
-  for (let start = 0; start < flatDoors.length; start += PRINT_ROWS_PER_PAGE) {
-    const pageDoors = flatDoors.slice(start, start + PRINT_ROWS_PER_PAGE);
+  for (let start = 0; start < flatDoors.length;) {
+    const remaining = flatDoors.length - start;
+    const take = remaining > PRINT_ROWS_PER_PAGE
+      ? PRINT_ROWS_PER_PAGE
+      : Math.min(remaining, lastPageDoorCapacity);
+    const pageDoors = flatDoors.slice(start, start + take);
+    start += take;
     pages.push(pageDoors.map((entry, index) => {
       const segmentStart = index === 0 || pageDoors[index - 1].section !== entry.section;
       let sectionCellHtml = '';
@@ -215,13 +251,14 @@ function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
     }));
   }
   if (pages.length === 0) pages.push([]);
+  const assigneeRowHtml = `<tr><td class="section-name-cell"></td><th class="door-label" scope="row">Assignee</th>${slots.map(() => '<td class="assignee-cell" colspan="2"></td>').join('')}</tr>`;
   return pages.map((pageRows, pageIndex) => `<section class="day-page">
 ${pageIndex === 0 ? `<h1>TempLog readings — ${escapeHtml(grid.day)}</h1>\n<p class="legend">${escapeHtml(PRINT_LEGEND)}</p>` : ''}
 <table>
 ${cols}
 ${head}
 <tbody>
-${pageRows.join('\n')}
+${pageRows.join('\n')}${pageIndex === pages.length - 1 ? `\n${assigneeRowHtml}` : ''}
 </tbody>
 </table>
 </section>`).join('\n');

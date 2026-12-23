@@ -152,7 +152,7 @@ test('print document renders section names, faded voids and crossed-out empties,
   assert.ok(html.includes('Door &lt;A&gt;'), 'door label escaped');
   assert.ok(!html.includes('Door <A>'), 'raw door label absent');
   assert.ok(html.includes('is-voided'), 'voided styling present');
-  assert.ok(html.includes('background-color: #d0d7de'), 'voided cells get a grey background');
+  assert.ok(html.includes('background-color: #bfc9d4'), 'voided cells get a grey background');
   assert.ok(!html.includes('line-through'), 'voids are not crossed out');
   assert.ok(!html.includes('†'), 'no voided dagger suffix in print');
   assert.ok(html.includes('-16.4'), 'voided number still prints');
@@ -167,8 +167,8 @@ test('print document renders section names, faded voids and crossed-out empties,
   assert.ok(html.includes('crossed-out = empty'), 'legend explains crossed-out empties');
 });
 
-test('print document paginates a day at 25 grid rows per page with repeated headers', () => {
-  assert.equal(PRINT_ROWS_PER_PAGE, 25);
+test('print document paginates a day at 30 rows per page with repeated headers and an assignee row', () => {
+  assert.equal(PRINT_ROWS_PER_PAGE, 30);
   const manyDoors: LayoutVersion = {
     version: 1,
     layoutVersion: 1,
@@ -190,22 +190,27 @@ test('print document paginates a day at 25 grid rows per page with repeated head
       product: [] as CellChange[],
     }))),
   ], [manyDoors], { fromDay: DAY, toDay: DAY }, { nowMs: NOW });
-  // 30 door rows -> pages of 25 and 5; the section strip cell is
-  // re-emitted for the continuation segment on the second page.
+  // 30 door rows: the last page reserves 2 row-heights for the
+  // assignee row, so pages hold 28 doors + 2 doors and the bracket
+  // cell is re-emitted for the Section 3 continuation segment.
   const html = buildPrintDocumentHtml(grids);
   const pages = html.split('<section class="day-page">').slice(1);
   assert.equal(pages.length, 2, 'day splits over two printed pages');
   const count = (text: string, needle: string) => text.split(needle).length - 1;
-  assert.equal(count(pages[0], '<tr'), 25 + 2, 'first page: 25 door rows + 2 header rows');
-  assert.equal(count(pages[1], '<tr'), 5 + 2, 'second page: 5 door rows + 2 header rows');
-  assert.equal(count(pages[0], 'door-label'), 25, 'first page holds 25 doors');
-  assert.equal(count(pages[1], 'door-label'), 5, 'second page holds remaining 5 doors');
+  assert.equal(count(pages[0], '<tr'), 28 + 2, 'first page: 28 door rows + 2 header rows');
+  assert.equal(count(pages[1], '<tr'), 2 + 1 + 2, 'second page: 2 door rows + assignee row + 2 header rows');
+  assert.equal(count(pages[0], 'door-label'), 28, 'first page holds 28 doors');
+  assert.equal(count(pages[1], 'door-label'), 3, 'second page holds 2 doors + assignee label');
   // Hardcoded ranges within rows 1-30: S1 rows1-3 (3), S2 rows4-20 (17),
-  // S3 rows21-30 (page0 segment 5, page1 continuation 5).
+  // S3 rows21-30 (page0 segment 8, page1 continuation 2).
   assert.ok(html.includes('>Section 1</span>') && html.includes('rowspan="3"'), 'Section 1 spans rows 1-3');
   assert.ok(html.includes('>Section 2</span>') && html.includes('rowspan="17"'), 'Section 2 spans rows 4-20');
-  assert.equal(count(html, 'rowspan="5"'), 2, 'Section 3 segment spans 5 rows on each page');
+  assert.equal(count(html, 'section-name-cell is-named" rowspan="8"'), 1, 'Section 3 first segment spans 8 rows');
+  assert.equal(count(html, 'section-name-cell is-named" rowspan="2"'), 1, 'Section 3 continuation spans 2 rows');
   assert.equal(count(html, 'section-name-cell is-named'), 4, 'named bracket cell re-emitted per segment (S3 splits across pages)');
+  assert.ok(html.includes('>Assignee</th>'), 'assignee sign-off row labelled');
+  assert.equal(count(html, 'class="assignee-cell"'), 1, 'one empty assignee cell per printed slot');
+  assert.ok(html.includes('height: 42px'), 'assignee row is double height');
   assert.equal(count(html, 'class="hour-head"'), 2, 'hour header repeated once per page (single slot)');
   assert.equal(count(html, '<h1>'), 1, 'day title only on the first page');
 });

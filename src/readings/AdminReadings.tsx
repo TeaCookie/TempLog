@@ -394,7 +394,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       </div>
       <section className="print-controls" aria-label="Select day range">
         <h3>Select day range</h3>
-        <p>Pick a day range, or All for every loaded session. Export downloads the decrypted sessions in that range on this device only; PDF opens the browser print dialog (Save as PDF) at 11pt, landscape pages of 25 rows and 12 hour slots — use First half / Second half when a day has more than 12 slots.</p>
+        <p>Pick a day range, or All for every loaded session. Export downloads the decrypted sessions in that range on this device only; PDF opens the browser print dialog (Save as PDF) at 11pt, landscape pages of 30 rows and 12 hour slots, with an assignee sign-off row at the end of each day — use First half / Second half when a day has more than 12 slots.</p>
         <div className="day-graph-controls">
           <label htmlFor="print-from">From</label>
           <input
