@@ -15,8 +15,6 @@ import {
   DECRYPT_CHUNK_SIZE,
   decryptInChunks,
   graphSessionCacheKey,
-  historyRetentionStartMs,
-  historySessionsPath,
   isSessionPayload,
 } from './history-graph';
 import { fetchDecryptedLayouts, type LayoutApi } from './layout-store';
@@ -48,8 +46,6 @@ export type SharedSessions = {
   ensureLoaded: () => Promise<SharedRefreshResult>;
   updateRecordVoids: (sessionId: string, voids: VoidAnnotation[]) => void;
 };
-
-const HOUR_MS = 60 * 60 * 1000;
 
 function makeLayoutApi(token: string): LayoutApi {
   return {
@@ -86,12 +82,13 @@ export function useSharedSessions(privateKeyPem: string, managerIdentityId?: str
       try {
         const token = await getApiToken();
         if (!token) throw new Error('Your sign-in has expired.');
-        const nowMs = Date.now();
-        const range = {
-          fromMs: historyRetentionStartMs(nowMs),
-          toMs: Math.ceil(nowMs / HOUR_MS) * HOUR_MS,
-        };
-        const response = await fetch(historySessionsPath(range, managerIdentityId), {
+        // No client range: the server applies its retention window from
+        // its own clock. A client-computed range collapses to empty
+        // whenever browser and server clocks disagree (test clock, skew).
+        const sessionsPath = managerIdentityId
+          ? '/api/sessions?managerIdentityId=' + encodeURIComponent(managerIdentityId)
+          : '/api/sessions';
+        const response = await fetch(sessionsPath, {
           headers: { Authorization: 'Bearer ' + token },
           cache: 'no-store',
         });
