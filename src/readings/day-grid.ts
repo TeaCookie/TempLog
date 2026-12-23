@@ -2,9 +2,13 @@
 //
 // Consumes already-decrypted sessions plus the effective layout per date
 // and produces one grid per day: housings in layout order, doors under
-// their housing, and the 24 hour slots of the day split into unit (temp)
-// and prod (product) sub-columns side by side. Both the print surface and
-// the Excel workbook render this model, so their grids cannot drift.
+// their housing, and the local day's hour slots split into unit (temp)
+// and prod (product) sub-columns side by side. Both the generated print
+// document and the Excel workbook render this model, so their grids
+// cannot drift. Days and labels are local; slots remain UTC-aligned
+// instants. Print additionally compacts a day to its first-to-last
+// session hours (see `sessionHourSlots`, from PR #161); Excel keeps the
+// full local day.
 //
 // Same-hour conflicts mirror the hourly view (#26) exactly: the builder
 // reuses `buildHourlySeries`, so the latest `recordedAt` per cell wins
@@ -20,15 +24,18 @@
 import {
   buildHourlySeries,
   hourStartIso,
-  hourSlotsForUtcDay,
   type HourlyPoint,
   type HourlySessionInput,
 } from './hourly-view.js';
 import {
   HISTORY_RETENTION_MS,
-  formatUtcDateInput,
-  parseUtcDateInput,
 } from './history-graph.js';
+import {
+  formatLocalDateTime,
+  localDayHourSlots,
+  localDayKey,
+  parseLocalDateInput,
+} from './day-graph.js';
 import {
   layoutEffectiveAt,
   type LayoutVersion,
@@ -82,6 +89,8 @@ export type DayGridDay = {
   day: string;
   layoutVersion: number | null;
   hourSlots: string[];
+  /** Sorted unique floored session slots inside this day (print compaction bounds; PR #161). */
+  sessionHourSlots: string[];
   sections: DayGridSection[];
 };
 
@@ -105,16 +114,16 @@ export function dayGridCellMarker(cell: DayGridCell): DayGridCellKind | 'voided'
   return cell.kind;
 }
 
-/** `HH:00` UTC label for an hour slot. */
+/** `HH:MM` local label for an hour slot. */
 export function dayGridHourLabel(hourSlot: string): string {
-  return `${hourSlot.slice(11, 13)}:00`;
+  const ms = Date.parse(hourSlot);
+  if (Number.isNaN(ms)) return `${hourSlot.slice(11, 13)}:00`;
+  return formatLocalDateTime(ms).slice(11);
 }
-
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Clamp a requested print range to at most `MAX_PRINT_DAYS` days inside
- * the retained window ending today (UTC). Invalid or reversed inputs
+ * the retained window ending today (local). Invalid or reversed inputs
  * yield no days. `clamped` reports whether any requested day was dropped
  * or capped, so the picker can say so instead of silently widening.
  */
@@ -123,19 +132,24 @@ export function clampPrintDayRange(
   toDay: string,
   nowMs: number = Date.now(),
 ): PrintDayRange {
-  const fromMs = parseUtcDateInput(fromDay);
-  const toMs = parseUtcDateInput(toDay);
+  const fromMs = parseLocalDateInput(fromDay);
+  const toMs = parseLocalDateInput(toDay);
   if (fromMs === null || toMs === null || fromMs > toMs) {
     return { fromDay, toDay, days: [], clamped: false };
   }
   const retentionStartMs = nowMs - HISTORY_RETENTION_MS;
+  const [fromYear, fromMonth, fromDate] = fromDay.split('-').map(Number);
+  const [toYear, toMonth, toDateNum] = toDay.split('-').map(Number);
   const enumerated: string[] = [];
-  for (let dayMs = fromMs; dayMs <= toMs; dayMs += DAY_MS) {
-    enumerated.push(formatUtcDateInput(dayMs));
+  for (let cursor = new Date(fromYear, fromMonth - 1, fromDate);
+    cursor <= new Date(toYear, toMonth - 1, toDateNum);
+    cursor = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate() + 1)) {
+    enumerated.push(localDayKey(cursor.toISOString()) as string);
   }
   const retained = enumerated.filter(day => {
-    const dayStartMs = parseUtcDateInput(day) as number;
-    const dayEndMs = dayStartMs + DAY_MS;
+    const dayStartMs = parseLocalDateInput(day) as number;
+    const [year, month, date] = day.split('-').map(Number);
+    const dayEndMs = new Date(year, month - 1, date + 1).getTime();
     return dayEndMs > retentionStartMs && dayStartMs <= nowMs;
   });
   const days = retained.slice(0, MAX_PRINT_DAYS);
@@ -179,8 +193,11 @@ function buildDayGrid(
   sessions: readonly DayGridSessionInput[],
   layouts: readonly LayoutVersion[],
 ): DayGridDay {
-  const hourSlots = hourSlotsForUtcDay(day);
-  const dayLayout = layoutEffectiveAt(layouts, `${day}T00:00:00.000Z`);
+  const hourSlots = localDayHourSlots(day);
+  const dayStartMs = parseLocalDateInput(day);
+  const dayLayout = dayStartMs !== null
+    ? layoutEffectiveAt(layouts, new Date(dayStartMs).toISOString())
+    : undefined;
 
   const drafts = new Map<string, DoorDraft>();
   let encounter = 0;
@@ -263,7 +280,7 @@ function buildDayGrid(
       const locked = row !== null ? seriesByRow.get(row)?.[index] : undefined;
       return {
         hourSlot,
-        hour: Number(hourSlot.slice(11, 13)),
+        hour: new Date(hourSlot).getHours(),
         label: dayGridHourLabel(hourSlot),
         temp: toDayGridCell(locked?.temp),
         product: toDayGridCell(locked?.product),
@@ -295,7 +312,14 @@ function buildDayGrid(
         a.doorLabel.localeCompare(b.doorLabel)),
     }));
 
-  return { day, layoutVersion: dayLayout?.layoutVersion ?? null, hourSlots, sections };
+  const slotSet = new Set(hourSlots);
+  const sessionSlotSet = new Set<string>();
+  for (const session of sessions) {
+    const floored = hourStartIso(session.hourSlot);
+    if (floored && slotSet.has(floored)) sessionSlotSet.add(floored);
+  }
+  const sessionHourSlots = [...sessionSlotSet].sort();
+  return { day, layoutVersion: dayLayout?.layoutVersion ?? null, hourSlots, sessionHourSlots, sections };
 }
 
 /**

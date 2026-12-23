@@ -5,16 +5,17 @@ import {
   PROD_SUBCOLUMN_LABEL,
   UNIT_SUBCOLUMN_LABEL,
   dayGridCellMarker,
+  dayGridHourLabel,
   formatDayGridCell,
   type DayGridDay,
 } from './day-grid';
 
 /**
- * Print-only day grids (issue #146): one landscape Letter page per day,
- * rendered from the shared day-grid model. Screen-hidden and shown only
- * by the `@media print` rules in style.css; the manager reaches it via
- * the browser print dialog ("Save as PDF"). Backfill provenance is never
- * shown — backfilled sessions print as ordinary readings.
+ * On-screen preview of the day grids from the shared model. The actual
+ * PDF/print output is a generated standalone document
+ * (print-document.ts) — this preview is never printed. Backfill
+ * provenance is never shown — backfilled sessions appear as ordinary
+ * readings.
  */
 export function PrintDayGrids({ grids }: { grids: readonly DayGridDay[] }) {
   return (
@@ -29,14 +30,14 @@ export function PrintDayGrids({ grids }: { grids: readonly DayGridDay[] }) {
                 <th rowSpan={2} className="print-housing-head">Housing</th>
                 <th rowSpan={2} className="print-door-head">Door</th>
                 {grid.hourSlots.map(slot => (
-                  <th key={slot} colSpan={2} className="print-hour-head">{slot.slice(11, 13)}:00</th>
+                  <th key={slot} colSpan={2} className="print-hour-head">{dayGridHourLabel(slot)}</th>
                 ))}
               </tr>
               <tr>
                 {grid.hourSlots.map(slot => (
                   <React.Fragment key={slot}>
-                    <th className="print-sub-head">{UNIT_SUBCOLUMN_LABEL}</th>
-                    <th className="print-sub-head">{PROD_SUBCOLUMN_LABEL}</th>
+                    <th className="print-sub-head print-sub-head-temp">{UNIT_SUBCOLUMN_LABEL}</th>
+                    <th className="print-sub-head print-sub-head-product">{PROD_SUBCOLUMN_LABEL}</th>
                   </React.Fragment>
                 ))}
               </tr>

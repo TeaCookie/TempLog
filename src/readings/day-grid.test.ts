@@ -8,11 +8,14 @@ import {
   clampPrintDayRange,
   formatDayGridCell,
   dayGridCellMarker,
+  type DayGridDoor,
+  type DayGridHour,
   type DayGridSessionInput,
 } from './day-grid.js';
 import { buildDayGridWorkbook, dayGridExcelFilename } from './day-grid-excel.js';
 import { PrintDayGrids } from './DayGridPrint.js';
 import { buildBackfillPayload } from './backfill.js';
+import { localDayHourSlots } from './day-graph.js';
 import type { LayoutVersion } from './layouts.js';
 import {
   voidKeySet,
@@ -39,6 +42,24 @@ function valueAt(value: number, recordedAt: string): CellChange {
 
 function emptyAt(recordedAt: string): CellChange {
   return { state: 'empty', recordedAt };
+}
+
+// Days and labels are local (slots stay UTC-aligned instants), so tests
+// must pick slots by local hour rather than assuming UTC == local.
+function slotAt(day: string, localHour: number): string {
+  const slot = localDayHourSlots(day).find(entry => new Date(entry).getHours() === localHour);
+  if (!slot) throw new Error(`No local hour ${localHour} slot on ${day}`);
+  return slot;
+}
+
+function plusMinutes(iso: string, minutes: number): string {
+  return new Date(Date.parse(iso) + minutes * 60_000).toISOString();
+}
+
+function hourAt(door: DayGridDoor, slot: string): DayGridHour {
+  const hour = door.hours.find(entry => entry.hourSlot === slot);
+  if (!hour) throw new Error(`Hour ${slot} not in door grid`);
+  return hour;
 }
 
 type RowSpec = { number: number; temp: CellChange[]; product: CellChange[] };
@@ -112,10 +133,11 @@ function doorOf(grid: ReturnType<typeof buildDayGrids>[number], doorLabel: strin
 }
 
 test('grid groups doors by housing in layout order with unit|prod per hour', () => {
+  const noon = slotAt(DAY1, 12);
   const grids = buildDayGrids([
-    session('s1', '2026-12-07T12:00:00.000Z', [
-      { number: 1, temp: [valueAt(-16.4, '2026-12-07T12:05:00.000Z')], product: [emptyAt('2026-12-07T12:06:00.000Z')] },
-      { number: 3, temp: [valueAt(3.5, '2026-12-07T12:07:00.000Z')], product: [valueAt(4.5, '2026-12-07T12:08:00.000Z')] },
+    session('s1', noon, [
+      { number: 1, temp: [valueAt(-16.4, plusMinutes(noon, 5))], product: [emptyAt(plusMinutes(noon, 6))] },
+      { number: 3, temp: [valueAt(3.5, plusMinutes(noon, 7))], product: [valueAt(4.5, plusMinutes(noon, 8))] },
     ]),
   ], [layoutV1], { fromDay: DAY1, toDay: DAY1 }, { nowMs: NOW });
 
@@ -124,7 +146,7 @@ test('grid groups doors by housing in layout order with unit|prod per hour', () 
   assert.deepEqual(grids[0].sections.map(s => s.housingLabel), ['Freezer', 'Cooler']);
   assert.deepEqual(grids[0].sections[0].doors.map(d => d.doorLabel), ['Door A', 'Door B']);
 
-  const hour12 = doorOf(grids[0], 'Door A').door.hours[12];
+  const hour12 = hourAt(doorOf(grids[0], 'Door A').door, noon);
   assert.equal(hour12.label, '12:00');
   assert.equal(hour12.temp.kind, 'value');
   assert.equal(hour12.temp.value, -16.4);
@@ -133,45 +155,48 @@ test('grid groups doors by housing in layout order with unit|prod per hour', () 
 
   const cooler = doorOf(grids[0], 'Door C');
   assert.equal(cooler.section.housingLabel, 'Cooler');
-  assert.equal(cooler.door.hours[12].product.value, 4.5);
+  assert.equal(hourAt(cooler.door, noon).product.value, 4.5);
   // A missed hour is missing for both sub-columns.
-  assert.equal(cooler.door.hours[13].temp.kind, 'missing');
-  assert.equal(formatDayGridCell(cooler.door.hours[13].temp), '—');
+  const hour13 = hourAt(cooler.door, slotAt(DAY1, 13));
+  assert.equal(hour13.temp.kind, 'missing');
+  assert.equal(formatDayGridCell(hour13.temp), '—');
 });
 
 test('layout-effective resolution renumbers doors per date', () => {
+  const noon1 = slotAt(DAY1, 12);
+  const noon2 = slotAt(DAY2, 12);
   const grids = buildDayGrids([
-    session('day1', '2026-12-07T12:00:00.000Z', [
-      { number: 1, temp: [valueAt(-10, '2026-12-07T12:05:00.000Z')], product: [] },
+    session('day1', noon1, [
+      { number: 1, temp: [valueAt(-10, plusMinutes(noon1, 5))], product: [] },
     ]),
-    session('day2', '2026-12-08T12:00:00.000Z', [
-      { number: 2, temp: [valueAt(-20, '2026-12-08T12:05:00.000Z')], product: [] },
-      { number: 1, temp: [valueAt(-99, '2026-12-08T12:06:00.000Z')], product: [] },
+    session('day2', noon2, [
+      { number: 2, temp: [valueAt(-20, plusMinutes(noon2, 5))], product: [] },
+      { number: 1, temp: [valueAt(-99, plusMinutes(noon2, 6))], product: [] },
     ]),
   ], [layoutV1, layoutV2], { fromDay: DAY1, toDay: DAY2 }, { nowMs: NOW });
 
   assert.deepEqual(grids.map(g => g.day), [DAY1, DAY2]);
   assert.deepEqual(grids.map(g => g.layoutVersion), [1, 2]);
   // Day 1: Door A is row 1. Day 2: Door A moved to row 2, Door B to row 1.
-  assert.equal(doorOf(grids[0], 'Door A').door.hours[12].temp.value, -10);
-  assert.equal(doorOf(grids[1], 'Door A').door.hours[12].temp.value, -20);
-  assert.equal(doorOf(grids[1], 'Door B').door.hours[12].temp.value, -99);
+  assert.equal(hourAt(doorOf(grids[0], 'Door A').door, noon1).temp.value, -10);
+  assert.equal(hourAt(doorOf(grids[1], 'Door A').door, noon2).temp.value, -20);
+  assert.equal(hourAt(doorOf(grids[1], 'Door B').door, noon2).temp.value, -99);
 });
 
 test('latest-per-cell merge mirrors hourly view independently for unit and prod', () => {
-  const slot = '2026-12-07T12:00:00.000Z';
+  const slot = slotAt(DAY1, 12);
   const recorderA = session('recorder-a', slot, [{
     number: 1,
-    temp: [valueAt(-16.4, '2026-12-07T12:10:00.000Z')],
-    product: [emptyAt('2026-12-07T12:11:00.000Z')],
+    temp: [valueAt(-16.4, plusMinutes(slot, 10))],
+    product: [emptyAt(plusMinutes(slot, 11))],
   }]);
   const recorderB = session('recorder-b', slot, [{
     number: 1,
-    temp: [valueAt(-15, '2026-12-07T12:50:00.000Z')],
-    product: [valueAt(-15.5, '2026-12-07T12:09:00.000Z')],
+    temp: [valueAt(-15, plusMinutes(slot, 50))],
+    product: [valueAt(-15.5, plusMinutes(slot, 9))],
   }]);
   const [grid] = buildDayGrids([recorderB, recorderA], [layoutV1], { fromDay: DAY1, toDay: DAY1 }, { nowMs: NOW });
-  const hour = doorOf(grid, 'Door A').door.hours[12];
+  const hour = hourAt(doorOf(grid, 'Door A').door, slot);
   assert.equal(hour.temp.value, -15);
   assert.equal(hour.temp.sessionId, 'recorder-b');
   assert.equal(hour.product.kind, 'empty');
@@ -179,24 +204,25 @@ test('latest-per-cell merge mirrors hourly view independently for unit and prod'
 });
 
 test('voided winning cells keep a distinct marker; missing and empty differ', () => {
+  const slot = slotAt(DAY1, 12);
   const voids = voidKeySet([{ row: 1, field: 'temp' }, { row: 1, field: 'product' }]);
   const [grid] = buildDayGrids([
-    session('s1', '2026-12-07T12:00:00.000Z', [{
+    session('s1', slot, [{
       number: 1,
-      temp: [valueAt(-16, '2026-12-07T12:05:00.000Z')],
-      product: [emptyAt('2026-12-07T12:06:00.000Z')],
+      temp: [valueAt(-16, plusMinutes(slot, 5))],
+      product: [emptyAt(plusMinutes(slot, 6))],
     }], voids),
   ], [layoutV1], { fromDay: DAY1, toDay: DAY1 }, { nowMs: NOW });
-  const hour = doorOf(grid, 'Door A').door.hours[12];
+  const hour = hourAt(doorOf(grid, 'Door A').door, slot);
   assert.equal(dayGridCellMarker(hour.temp), 'voided');
   assert.equal(formatDayGridCell(hour.temp), '-16†');
   assert.equal(dayGridCellMarker(hour.product), 'voided');
   assert.equal(formatDayGridCell(hour.product), 'E†');
-  assert.equal(dayGridCellMarker(doorOf(grid, 'Door B').door.hours[12].temp), 'missing');
+  assert.equal(dayGridCellMarker(hourAt(doorOf(grid, 'Door B').door, slot).temp), 'missing');
 });
 
 test('backfills print as ordinary readings and never beat in-hour recordings', () => {
-  const slot = '2026-12-07T12:00:00.000Z';
+  const slot = slotAt(DAY1, 12);
   const backfillPayload = buildBackfillPayload({
     hourSlot: slot,
     rows: Array.from({ length: 50 }, (_, index) => index === 0
@@ -209,12 +235,12 @@ test('backfills print as ordinary readings and never beat in-hour recordings', (
   const backfill = session('s-bf', slot, [], undefined, backfillPayload);
   const normal = session('normal', slot, [{
     number: 1,
-    temp: [valueAt(5, '2026-12-07T12:10:00.000Z')],
-    product: [valueAt(6, '2026-12-07T12:10:00.000Z')],
+    temp: [valueAt(5, plusMinutes(slot, 10))],
+    product: [valueAt(6, plusMinutes(slot, 10))],
   }]);
 
   const [contested] = buildDayGrids([backfill, normal], [layoutV1], { fromDay: DAY1, toDay: DAY1 }, { nowMs: NOW });
-  const contestedHour = doorOf(contested, 'Door A').door.hours[12];
+  const contestedHour = hourAt(doorOf(contested, 'Door A').door, slot);
   assert.equal(contestedHour.temp.value, 5);
   assert.equal(contestedHour.product.value, 6);
 
@@ -229,10 +255,11 @@ test('backfills print as ordinary readings and never beat in-hour recordings', (
 });
 
 test('without any layout, rows fall back to recorder row numbers', () => {
+  const slot = slotAt(DAY1, 1);
   const [grid] = buildDayGrids([
-    session('s1', '2026-12-07T01:00:00.000Z', [
-      { number: 2, temp: [valueAt(2, '2026-12-07T01:05:00.000Z')], product: [] },
-      { number: 1, temp: [valueAt(1, '2026-12-07T01:05:00.000Z')], product: [] },
+    session('s1', slot, [
+      { number: 2, temp: [valueAt(2, plusMinutes(slot, 5))], product: [] },
+      { number: 1, temp: [valueAt(1, plusMinutes(slot, 5))], product: [] },
     ]),
   ], [], { fromDay: DAY1, toDay: DAY1 }, { nowMs: NOW });
   assert.equal(grid.layoutVersion, null);
@@ -265,11 +292,12 @@ test('range clamp caps at 7 days and drops days outside retention or in the futu
 });
 
 test('Excel workbook has one formatted sheet per day with merged headers and blank initials row', async () => {
+  const noon = slotAt(DAY1, 12);
   const grids = buildDayGrids([
-    session('s1', '2026-12-07T12:00:00.000Z', [{
+    session('s1', noon, [{
       number: 1,
-      temp: [valueAt(-16.4, '2026-12-07T12:05:00.000Z')],
-      product: [emptyAt('2026-12-07T12:06:00.000Z')],
+      temp: [valueAt(-16.4, plusMinutes(noon, 5))],
+      product: [emptyAt(plusMinutes(noon, 6))],
     }]),
   ], [layoutV1], { fromDay: DAY1, toDay: DAY2 }, { nowMs: NOW });
 
@@ -317,11 +345,12 @@ test('Excel workbook has one formatted sheet per day with merged headers and bla
 });
 
 test('print markup renders one day section with housing bands, unit|prod headers and initials row', () => {
+  const noon = slotAt(DAY1, 12);
   const grids = buildDayGrids([
-    session('s1', '2026-12-07T12:00:00.000Z', [{
+    session('s1', noon, [{
       number: 1,
-      temp: [valueAt(-16.4, '2026-12-07T12:05:00.000Z')],
-      product: [emptyAt('2026-12-07T12:06:00.000Z')],
+      temp: [valueAt(-16.4, plusMinutes(noon, 5))],
+      product: [emptyAt(plusMinutes(noon, 6))],
     }]),
   ], [layoutV1], { fromDay: DAY1, toDay: DAY1 }, { nowMs: NOW });
 

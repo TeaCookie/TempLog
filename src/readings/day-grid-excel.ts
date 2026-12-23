@@ -10,6 +10,7 @@ import {
   INITIALS_ROW_LABEL,
   PROD_SUBCOLUMN_LABEL,
   UNIT_SUBCOLUMN_LABEL,
+  dayGridHourLabel,
   formatDayGridCell,
   type DayGridDay,
   type DayGridCell,
@@ -83,7 +84,7 @@ function buildSheet(workbook: ExcelJS.Workbook, grid: DayGridDay): void {
   for (let index = 0; index < hourCount; index += 1) {
     const start = FIRST_HOUR_COLUMN + index * 2;
     sheet.mergeCells(3, start, 3, start + 1);
-    sheet.getCell(3, start).value = grid.hourSlots[index].slice(11, 13) + ':00';
+    sheet.getCell(3, start).value = dayGridHourLabel(grid.hourSlots[index]);
     sheet.getCell(4, start).value = UNIT_SUBCOLUMN_LABEL;
     sheet.getCell(4, start + 1).value = PROD_SUBCOLUMN_LABEL;
   }

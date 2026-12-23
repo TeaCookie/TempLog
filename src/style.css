@@ -731,6 +731,12 @@ button[type="submit"]:hover:not(:disabled) {
     visibility: hidden !important;
   }
 
+  /* Day grids are a screen preview only; PDF output is a generated
+     standalone document (print-document.ts), never this page. */
+  .print-day-grids {
+    display: none !important;
+  }
+
   .recovery-print,
   .recovery-print * {
     visibility: visible !important;
@@ -1768,140 +1774,130 @@ button[type="submit"]:hover:not(:disabled) {
   font-variant-numeric: tabular-nums;
 }
 
-/* Print-by-day grids (#146): screen-hidden, print-only. */
+/* Day-grid preview (screen only; PDF is a generated standalone document). */
 .print-day-grids {
-  display: none;
+  display: grid;
+  gap: 1.25rem;
+  margin-top: 1rem;
+  overflow-x: auto;
 }
 
-@media print {
-  @page {
-    size: Letter landscape;
-    margin: 0.4in;
-  }
+.print-day h3 {
+  margin: 0 0 0.25rem;
+  font-size: 1rem;
+}
 
-  body {
-    background: #fff;
-  }
+.print-legend {
+  margin: 0 0 0.5rem;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
 
-  .app-header,
-  .service-status,
-  .manager-nav {
-    display: none !important;
-  }
+.print-day-grid {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 0.78rem;
+  font-variant-numeric: tabular-nums;
+}
 
-  .page-wide,
-  .manager-shell,
-  .manager-content,
-  .admin-readings {
-    display: block !important;
-    width: auto !important;
-    margin: 0 !important;
-    padding: 0 !important;
-  }
+.print-day-grid th,
+.print-day-grid td {
+  border: 1px solid #d0d7de;
+  padding: 2px 3px;
+  text-align: center;
+  overflow: hidden;
+}
 
-  .admin-readings > *:not(.print-day-grids) {
-    display: none !important;
-  }
+.print-day-grid .print-hour-head,
+.print-day-grid .print-housing-head,
+.print-day-grid .print-door-head {
+  background: #eef2f5;
+  font-weight: 700;
+}
 
-  .print-day-grids {
-    display: block !important;
-    visibility: visible !important;
-  }
+.print-day-grid .print-sub-head-temp {
+  background: #e6f4f1;
+  color: #0f766e;
+  font-weight: 700;
+}
 
-  .print-day-grids,
-  .print-day-grids * {
-    visibility: visible !important;
-  }
+.print-day-grid .print-sub-head-product {
+  background: #fdf3e3;
+  color: #92400e;
+  font-weight: 700;
+}
 
-  .print-day {
-    page-break-after: always;
-    break-after: page;
-  }
+.print-day-grid .print-door-label {
+  text-align: left;
+  font-weight: 600;
+  background: #f8fafc;
+}
 
-  .print-day:last-child {
-    page-break-after: auto;
-    break-after: auto;
-  }
+.print-day-grid .print-housing-label {
+  background: #e6f4f1;
+  font-weight: 700;
+  vertical-align: middle;
+}
 
-  .print-day h3 {
-    margin: 0 0 0.25rem;
-    font-size: 14pt;
-  }
+.print-day-grid .print-housing-label span {
+  display: inline-block;
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  white-space: nowrap;
+}
 
-  .print-legend {
-    margin: 0 0 0.5rem;
-    color: #444;
-    font-size: 8pt;
-  }
+.print-day-grid .print-section-end th,
+.print-day-grid .print-section-end td {
+  border-bottom: 3px double #0f766e;
+}
 
-  .print-day-grid {
-    width: 100%;
-    border-collapse: collapse;
-    table-layout: fixed;
-    font-size: 8pt;
-    font-variant-numeric: tabular-nums;
-  }
+.print-day-grid .print-cell-temp {
+  color: #0f766e;
+  font-weight: 600;
+}
 
-  .print-day-grid th,
-  .print-day-grid td {
-    border: 1px solid #b3c1d0;
-    padding: 1px 2px;
-    text-align: center;
-    overflow: hidden;
-  }
+.print-day-grid .print-cell-product {
+  color: #92400e;
+  font-weight: 600;
+}
 
-  .print-day-grid .print-hour-head,
-  .print-day-grid .print-sub-head {
-    background: #e4f1f4;
-    font-weight: 700;
-  }
+.print-day-grid .is-voided {
+  color: #98a2b3;
+  text-decoration: line-through;
+}
 
-  .print-day-grid .print-housing-head,
-  .print-day-grid .print-door-head {
-    background: #e4f1f4;
-    font-weight: 700;
-  }
+.print-day-grid .is-missing {
+  color: #c3ccd4;
+}
 
-  .print-day-grid .print-door-label {
-    text-align: left;
-    font-weight: 600;
-  }
+.print-day-grid .print-initials-row th {
+  text-align: left;
+  font-weight: 700;
+  background: #f8fafc;
+}
 
-  .print-day-grid .print-housing-label {
-    background: #e4f1f4;
-    font-weight: 700;
-    vertical-align: middle;
-  }
+.print-day-grid .print-initials-row td {
+  height: 1.6rem;
+}
 
-  .print-day-grid .print-housing-label span {
-    display: inline-block;
-    writing-mode: vertical-rl;
-    transform: rotate(180deg);
-    white-space: nowrap;
-  }
+.print-half-toggle {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
 
-  .print-day-grid .print-section-end th,
-  .print-day-grid .print-section-end td {
-    border-bottom: 3px double #153d4b;
-  }
+.print-half-toggle button {
+  color: var(--brand);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
 
-  .print-day-grid .is-voided {
-    color: #b42318;
-    text-decoration: line-through;
-  }
-
-  .print-day-grid .is-missing {
-    color: #8a9ba8;
-  }
-
-  .print-day-grid .print-initials-row th {
-    text-align: left;
-    font-weight: 700;
-  }
-
-  .print-day-grid .print-initials-row td {
-    height: 1.6rem;
-  }
+.print-half-toggle button.print-half-active {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #fff;
 }
 
 /* Graph prototypes (issue #147): isolated fake-data surface under

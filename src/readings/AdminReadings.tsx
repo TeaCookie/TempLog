@@ -41,6 +41,7 @@ import {
   type DayGridDay,
 } from './day-grid';
 import { localDateRangeToMs } from './day-graph';
+import { buildPrintDocumentHtml, type PrintHourHalf } from './print-document';
 import { PrintDayGrids } from './DayGridPrint';
 import {
   clampHistoryRange,
@@ -78,6 +79,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const [printRangeKey, setPrintRangeKey] = React.useState('');
   const [printLoading, setPrintLoading] = React.useState(false);
   const [printStatus, setPrintStatus] = React.useState('');
+  const [printHalf, setPrintHalf] = React.useState<PrintHourHalf>('first');
   // #29 highlighting resolves doors through the #28 layouts loaded below
   // unless the caller supplied its own resolver.
   const effectiveResolveDoorId: DoorIdResolver = resolveDoorId
@@ -219,6 +221,10 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       setPrintStatus('Choose a valid day range with the from date on or before the to date.');
       return;
     }
+    // Open the print window synchronously in the click gesture so popup
+    // blockers allow it; the generated document is written once ready.
+    const popup = format === 'pdf' ? window.open('', '_blank') : null;
+    let popupWritten = false;
     setPrintLoading(true);
     setPrintStatus('');
     try {
@@ -252,6 +258,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       const inputs = await inputsForRange(refreshed.sessions, requested);
       const grids = buildDayGrids(inputs, refreshed.layouts, { fromDay: printFrom, toDay: printTo });
       if (grids.length === 0) {
+        popup?.close();
         setPrintStatus('No days in this range to export. Pick another range or load sessions first.');
         return;
       }
@@ -262,10 +269,20 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       } else {
         setPrintGrids(grids);
         setPrintRangeKey(`${printFrom}/${printTo}`);
-        setPrintStatus(`${grids.length} day${grids.length === 1 ? '' : 's'} ready â€” choose Save as PDF in the print dialog.`);
-        window.setTimeout(() => window.print(), 60);
+        const html = buildPrintDocumentHtml(grids, { hourHalf: printHalf });
+        if (popup) {
+          popup.document.open();
+          popup.document.write(html);
+          popup.document.close();
+          popupWritten = true;
+          setPrintStatus(grids.length + ' day(s) ready - print dialog opened; choose Save as PDF there.');
+        } else {
+          downloadExport(html, 'templog-readings-' + printFrom + '-to-' + printTo + '.html', 'text/html;charset=utf-8');
+          setPrintStatus('Pop-up blocked - downloaded the print document as HTML instead; open it and print to PDF.');
+        }
       }
     } catch (error) {
+      if (popup && !popupWritten) popup.close();
       setPrintStatus(error instanceof Error ? error.message : 'Could not export the selected range.');
     } finally { setPrintLoading(false); }
   }
@@ -377,7 +394,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       </div>
       <section className="print-controls" aria-label="Select day range">
         <h3>Select day range</h3>
-        <p>Pick a day range, or All for every loaded session. Export downloads the decrypted sessions in that range on this device only; PDF opens the browser print dialog (Save as PDF), one landscape page per day. The bottom initials row is left blank for pen initials.</p>
+        <p>Pick a day range, or All for every loaded session. Export downloads the decrypted sessions in that range on this device only; PDF opens the browser print dialog (Save as PDF) at 11pt, landscape pages of 30 rows and 12 hour slots, with an assignee sign-off row at the end of each day — use First half / Second half when a day has more than 12 slots.</p>
         <div className="day-graph-controls">
           <label htmlFor="print-from">From</label>
           <input
@@ -413,6 +430,27 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
           >
             All
           </button>
+          <span className="print-half-toggle" role="group" aria-label="PDF hour slots">
+            <span>PDF hours:</span>
+            <button
+              type="button"
+              className={printHalf === 'first' ? 'print-half-active' : undefined}
+              aria-pressed={printHalf === 'first'}
+              disabled={printLoading}
+              onClick={() => setPrintHalf('first')}
+            >
+              First half
+            </button>
+            <button
+              type="button"
+              className={printHalf === 'second' ? 'print-half-active' : undefined}
+              aria-pressed={printHalf === 'second'}
+              disabled={printLoading}
+              onClick={() => setPrintHalf('second')}
+            >
+              Second half
+            </button>
+          </span>
           <details className="export-dropdown" ref={exportMenuRef}>
             <summary>Export</summary>
             <div className="export-menu" role="menu" aria-label="Export file type">
