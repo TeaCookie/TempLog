@@ -9,10 +9,11 @@
 // fits PRINT_MAX_HOUR_SLOTS hour slots without clipping, so longer
 // days (at most 15 slots) print in two halves: the first slots, then
 // the remainder. The grid follows the layout sections: each housing
-// (section) name runs vertically inside the door column, centered
-// over the section's rows, with a bracket spine beside the name and
-// thicker divider lines at the section boundaries (its range) —
-// space reserved ahead of the layout-system rework, which will store
+// (section) name runs vertically in the margin outside the grid's
+// left edge, centered over the section's rows inside a bracket whose
+// arms run into the thicker divider lines at the section boundaries
+// (its range) — space reserved ahead of the layout-system rework,
+// which will store
 // sections as name + row range. Voided readings sit on a grey cell;
 // empty readings are crossed out. Doors with nothing entered in the
 // printed slots are omitted. Backfill provenance is never shown in
@@ -84,16 +85,17 @@ h1 { margin: 0 0 1mm; font-size: 13pt; letter-spacing: -0.01em; }
 .legend { margin: 0 0 3mm; color: #667085; }
 table { width: 100%; border-collapse: collapse; table-layout: fixed; font-variant-numeric: tabular-nums; }
 th, td { border: 1px solid #d0d7de; padding: 1px; text-align: center; overflow: hidden; white-space: nowrap; height: 21px; }
-.door-head { text-align: right; padding-right: 4px; border-left: none; }
+.door-head { text-align: right; padding-right: 4px; }
 .door-head span { display: inline-block; writing-mode: vertical-rl; transform: rotate(180deg); }
 .section-name-col { width: 1.75em; }
-.section-name-head { border-right: none; }
-.section-name-cell { background: #f8fafc; border-right: none; vertical-align: middle; padding: 2px 1px; }
-.section-name-cell span { display: inline-block; writing-mode: vertical-rl; transform: rotate(180deg); border-right: 2px solid #0f766e; padding-right: 2px; color: #0f766e; font-weight: 700; }
+.section-name-head { border: none; background: transparent; }
+.section-name-cell { background: transparent; border-right: none; vertical-align: middle; padding: 2px 1px; }
+.section-name-cell.is-named { border-left: 3px solid #0f766e; border-top: 3px solid #0f766e; border-bottom: 3px solid #0f766e; }
+.section-name-cell span { display: inline-block; writing-mode: vertical-rl; transform: rotate(180deg); color: #0f766e; font-weight: 700; }
 .hour-head { background: #eef2f5; font-weight: 700; }
 .sub-temp { background: #e6f4f1; color: #0f766e; font-weight: 700; }
 .sub-product { background: #fdf3e3; color: #92400e; font-weight: 700; }
-.door-label { background: #f8fafc; text-align: right; padding-right: 4px; border-left: none; font-weight: 600; }
+.door-label { background: #f8fafc; text-align: right; padding-right: 4px; font-weight: 600; }
 .section-start th, .section-start td { border-top: 2px solid #0f766e; }
 .section-end th, .section-end td { border-bottom: 2px solid #0f766e; }
 .cell-temp { color: #0f766e; font-weight: 600; }
@@ -206,7 +208,8 @@ function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
           pageDoors[index + segmentLength].section === entry.section) {
           segmentLength += 1;
         }
-        sectionCellHtml = `<td class="section-name-cell" rowspan="${segmentLength}"><span>${escapeHtml(entry.section.housingLabel ?? '')}</span></td>`;
+        const namedClass = entry.section.housingLabel !== null ? ' is-named' : '';
+        sectionCellHtml = `<td class="section-name-cell${namedClass}" rowspan="${segmentLength}"><span>${escapeHtml(entry.section.housingLabel ?? '')}</span></td>`;
       }
       return doorRowHtml(entry, sectionCellHtml);
     }));

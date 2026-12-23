@@ -141,7 +141,8 @@ test('print document renders section names, faded voids and crossed-out empties,
   const html = buildPrintDocumentHtml(grids);
   assert.ok(!html.includes('housing-band'), 'no full-width housing band rows');
   assert.ok(!html.includes('section-label'), 'no separate section column');
-  assert.ok(html.includes('class="section-name-cell"'), 'section name sits at the door column left edge');
+  assert.ok(html.includes('section-name-cell is-named'), 'named section gets an outside bracket cell');
+  assert.ok(html.includes('border-left: 3px solid #0f766e'), 'bracket spine and arms are thick teal');
   assert.ok(html.includes('>Section 1</span>'), 'row 1 falls in hardcoded Section 1 (rows 1-3)');
   assert.ok(!html.includes('>Freezer</span>'), 'layout housing name is overridden by hardcoded ranges');
   assert.ok(html.includes('.door-head { text-align: right'), 'Door header right-aligned with the labels');
@@ -204,7 +205,7 @@ test('print document paginates a day at 25 grid rows per page with repeated head
   assert.ok(html.includes('>Section 1</span>') && html.includes('rowspan="3"'), 'Section 1 spans rows 1-3');
   assert.ok(html.includes('>Section 2</span>') && html.includes('rowspan="17"'), 'Section 2 spans rows 4-20');
   assert.equal(count(html, 'rowspan="5"'), 2, 'Section 3 segment spans 5 rows on each page');
-  assert.equal(count(html, 'class="section-name-cell"'), 4, 'name cell re-emitted per segment (S3 splits across pages)');
+  assert.equal(count(html, 'section-name-cell is-named'), 4, 'named bracket cell re-emitted per segment (S3 splits across pages)');
   assert.equal(count(html, 'class="hour-head"'), 2, 'hour header repeated once per page (single slot)');
   assert.equal(count(html, '<h1>'), 1, 'day title only on the first page');
 });
@@ -241,6 +242,6 @@ test('print document omits not-entered doors and the unassigned band row', () =>
   assert.ok(!html.includes('>Freezer</span>'), 'layout housing name overridden by hardcoded ranges');
   assert.ok(!html.includes('Missing Door'), 'door with nothing entered is omitted');
   assert.ok(!html.includes('Unassigned'), 'no unassigned band row');
-  assert.equal(html.split('class="section-name-cell"').length - 1, 1,
+  assert.equal(html.split('section-name-cell is-named').length - 1, 1,
     'both rendered doors share the single Section 1 name');
 });
