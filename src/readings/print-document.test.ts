@@ -140,8 +140,10 @@ test('print document renders housing bands, faded voids and crossed-out empties,
   const { grids } = gridsWithSessions();
   const html = buildPrintDocumentHtml(grids);
   assert.ok(!html.includes('housing-band'), 'no full-width housing band rows');
-  assert.ok(html.includes('section-label'), 'vertical section strip present');
-  assert.ok(html.includes('<span>Freezer</span>'), 'housing name runs vertically in the left strip');
+  assert.ok(!html.includes('section-label'), 'no separate section column');
+  assert.ok(html.includes('class="section-name"'), 'section name sits inside the door column');
+  assert.ok(html.includes('>Freezer</span>'), 'housing name runs vertically in the door column');
+  assert.ok(html.includes('text-align: right'), 'door labels are right-aligned');
   assert.ok(html.includes('<span>Door</span>'), 'rotated Door header present');
   assert.ok(html.includes('writing-mode: vertical-rl'), 'vertical text styling present');
   assert.ok(html.includes('Door &lt;A&gt;'), 'door label escaped');
@@ -157,7 +159,7 @@ test('print document renders housing bands, faded voids and crossed-out empties,
   assert.ok(!html.includes('>Housing<'), 'no housing column header');
   assert.ok(!html.includes('Initials'), 'no initials row in print');
   assert.ok(html.includes('class="door-col"'), 'door column has a fixed width class');
-  assert.ok(html.includes('width:10ch'), 'door column sized to longest label (Door <A> = 8 chars + 2)');
+  assert.ok(html.includes('width:14ch'), 'door column sized to longest label + name room (Door <A> = 8 + 6)');
   assert.ok(html.includes('unit = temp'), 'legend present');
   assert.ok(html.includes('crossed-out = empty'), 'legend explains crossed-out empties');
 });
@@ -195,8 +197,9 @@ test('print document paginates a day at 25 grid rows per page with repeated head
   assert.equal(count(pages[1], '<tr'), 5 + 2, 'second page: 5 door rows + 2 header rows');
   assert.equal(count(pages[0], 'door-label'), 25, 'first page holds 25 doors');
   assert.equal(count(pages[1], 'door-label'), 5, 'second page holds remaining 5 doors');
-  assert.ok(html.includes('rowspan="25"'), 'section strip spans the first page segment');
-  assert.ok(html.includes('rowspan="5"'), 'section strip continues on the second page');
+  assert.ok(html.includes('top:262.5px'), 'section name centered over the 25-row first segment');
+  assert.ok(html.includes('top:52.5px'), 'section name centered over the 5-row continuation');
+  assert.equal(count(html, 'class="section-name"'), 2, 'section name re-emitted per page segment');
   assert.equal(count(html, 'class="hour-head"'), 2, 'hour header repeated once per page (single slot)');
   assert.equal(count(html, '<h1>'), 1, 'day title only on the first page');
 });
@@ -232,6 +235,6 @@ test('print document omits not-entered doors and the unassigned band row', () =>
   assert.ok(html.includes('Freezer'), 'known housing band renders');
   assert.ok(!html.includes('Missing Door'), 'door with nothing entered is omitted');
   assert.ok(!html.includes('Unassigned'), 'no unassigned band row');
-  assert.equal(html.split('class="section-label"').length - 1, 2,
-    'one strip segment per rendered section (orphan segment is blank)');
+  assert.equal(html.split('class="section-name"').length - 1, 1,
+    'only the known housing gets a vertical name (orphan doors get none)');
 });
