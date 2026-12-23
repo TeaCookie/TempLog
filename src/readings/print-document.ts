@@ -23,6 +23,7 @@ import {
   dayGridHourLabel,
   type DayGridCell,
   type DayGridDay,
+  type DayGridDoor,
 } from './day-grid.js';
 
 /** Door rows printed on each page of a day. */
@@ -33,8 +34,17 @@ export const PRINT_MAX_HOUR_SLOTS = 12;
 
 export type PrintHourHalf = 'first' | 'second';
 
-/** Fixed printed row height in CSS px; section names are centered over their rows arithmetically. */
-const PRINT_ROW_HEIGHT_PX = 21;
+/**
+ * TEMPORARY hardcoded print sections by recorder row range, so the
+ * range/divider rendering can be reviewed against real data ahead of
+ * the layout rework. Remove once layouts store sections as
+ * name + row range (+ unit type, unused by print).
+ */
+const TEMPORARY_PRINT_SECTIONS = [
+  { name: 'Section 1', fromRow: 1, toRow: 3 },
+  { name: 'Section 2', fromRow: 4, toRow: 20 },
+  { name: 'Section 3', fromRow: 21, toRow: 40 },
+] as const;
 
 const PRINT_LEGEND =
   'unit = temp · prod = product · crossed-out = empty · — = not recorded · grey cell = voided';
@@ -74,12 +84,16 @@ h1 { margin: 0 0 1mm; font-size: 13pt; letter-spacing: -0.01em; }
 .legend { margin: 0 0 3mm; color: #667085; }
 table { width: 100%; border-collapse: collapse; table-layout: fixed; font-variant-numeric: tabular-nums; }
 th, td { border: 1px solid #d0d7de; padding: 1px; text-align: center; overflow: hidden; white-space: nowrap; height: 21px; }
+.door-head { text-align: right; padding-right: 4px; border-left: none; }
 .door-head span { display: inline-block; writing-mode: vertical-rl; transform: rotate(180deg); }
-.section-name { position: absolute; left: 2px; writing-mode: vertical-rl; transform: translateY(-50%) rotate(180deg); border-right: 2px solid #0f766e; padding-right: 2px; color: #0f766e; font-weight: 700; }
+.section-name-col { width: 1.75em; }
+.section-name-head { border-right: none; }
+.section-name-cell { background: #f8fafc; border-right: none; vertical-align: middle; padding: 2px 1px; }
+.section-name-cell span { display: inline-block; writing-mode: vertical-rl; transform: rotate(180deg); border-right: 2px solid #0f766e; padding-right: 2px; color: #0f766e; font-weight: 700; }
 .hour-head { background: #eef2f5; font-weight: 700; }
 .sub-temp { background: #e6f4f1; color: #0f766e; font-weight: 700; }
 .sub-product { background: #fdf3e3; color: #92400e; font-weight: 700; }
-.door-label { background: #f8fafc; text-align: right; padding-right: 4px; overflow: visible; position: relative; font-weight: 600; }
+.door-label { background: #f8fafc; text-align: right; padding-right: 4px; border-left: none; font-weight: 600; }
 .section-start th, .section-start td { border-top: 2px solid #0f766e; }
 .section-end th, .section-end td { border-bottom: 2px solid #0f766e; }
 .cell-temp { color: #0f766e; font-weight: 600; }
@@ -116,26 +130,43 @@ function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
           (hour.temp.kind !== 'missing' || hour.product.kind !== 'missing'))),
     }))
     .filter(section => section.doors.length > 0);
-  // Door column sized to the longest rendered label (plus padding and
-  // room for the vertical section name at its left), instead of a
-  // fixed width that dwarfs short labels like "Door 1".
+  // TEMPORARY: regroup rendered doors into the hardcoded row-range
+  // sections above (consecutive doors in the same range form one
+  // section; rows outside every range stay unnamed). Remove with
+  // TEMPORARY_PRINT_SECTIONS once layouts store sections directly.
+  const printSections: Array<{ housingLabel: string | null; doors: DayGridDoor[] }> = [];
+  for (const section of renderedSections) {
+    for (const door of section.doors) {
+      const name = door.row === null
+        ? null
+        : TEMPORARY_PRINT_SECTIONS.find(range => door.row !== null && door.row >= range.fromRow && door.row <= range.toRow)?.name ?? null;
+      const last = printSections[printSections.length - 1];
+      if (last && last.housingLabel === name) last.doors.push(door);
+      else printSections.push({ housingLabel: name, doors: [door] });
+    }
+  }
+  // Door column sized to the longest rendered label (plus padding),
+  // instead of a fixed width that dwarfs short labels like "Door 1".
+  // The section name sits in a narrow borderless cell merged into the
+  // door column's left edge (same background, no divider), so the pair
+  // reads as one column with the name beside the right-aligned labels.
   const longestDoorLabel = renderedSections
     .flatMap(section => section.doors)
     .reduce((max, door) => Math.max(max, door.doorLabel.length), 0);
-  const doorColumnWidth = `${Math.min(24, Math.max(10, longestDoorLabel + 6))}ch`;
+  const doorColumnWidth = `${Math.min(20, Math.max(6, longestDoorLabel + 2))}ch`;
   const headHours = slots
     .map(slot => `<th class="hour-head" colspan="2">${escapeHtml(dayGridHourLabel(slot))}</th>`)
     .join('');
   const headSubs = slots
     .map(() => `<th class="sub-temp">${escapeHtml(UNIT_SUBCOLUMN_LABEL)}</th><th class="sub-product">${escapeHtml(PROD_SUBCOLUMN_LABEL)}</th>`)
     .join('');
-  const cols = `<colgroup><col class="door-col" style="width:${doorColumnWidth}">${slots.map(() => '<col><col>').join('')}</colgroup>`;
-  const head = `<thead><tr><th class="door-head" rowspan="2"><span>Door</span></th>${headHours}</tr>\n<tr>${headSubs}</tr></thead>`;
+  const cols = `<colgroup><col class="section-name-col"><col class="door-col" style="width:${doorColumnWidth}">${slots.map(() => '<col><col>').join('')}</colgroup>`;
+  const head = `<thead><tr><th class="section-name-head" rowspan="2"></th><th class="door-head" rowspan="2"><span>Door</span></th>${headHours}</tr>\n<tr>${headSubs}</tr></thead>`;
   // Flatten rendered doors with their section so pages can break
   // mid-section; the vertical section name is re-emitted centered
   // over the segment of its section that starts each page. Doors with
   // no known housing get no name instead of an "Unassigned" row.
-  const flatDoors = renderedSections.flatMap(section =>
+  const flatDoors = printSections.flatMap(section =>
     section.doors.map((door, doorIndex) => ({
       section,
       door,
@@ -144,7 +175,7 @@ function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
     })));
   const doorRowHtml = (
     entry: (typeof flatDoors)[number],
-    sectionNameHtml: string,
+    sectionCellHtml: string,
   ): string => {
     const { door } = entry;
     const hourBySlot = new Map(door.hours.map(hour => [hour.hourSlot, hour]));
@@ -159,7 +190,7 @@ function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
       entry.isLastOfSection ? 'section-end' : '',
     ].filter(Boolean).join(' ');
     const classAttr = rowClasses ? ` class="${rowClasses}"` : '';
-    return `<tr${classAttr}><th class="door-label" scope="row">${sectionNameHtml}${escapeHtml(door.doorLabel)}</th>${cells}</tr>`;
+    return `<tr${classAttr}>${sectionCellHtml}<th class="door-label" scope="row">${escapeHtml(door.doorLabel)}</th>${cells}</tr>`;
   };
   // One table per printed page: at most PRINT_ROWS_PER_PAGE door rows,
   // with the hour header repeated on every page of the day.
@@ -168,17 +199,16 @@ function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
     const pageDoors = flatDoors.slice(start, start + PRINT_ROWS_PER_PAGE);
     pages.push(pageDoors.map((entry, index) => {
       const segmentStart = index === 0 || pageDoors[index - 1].section !== entry.section;
-      let sectionNameHtml = '';
-      if (segmentStart && entry.section.housingLabel !== null) {
+      let sectionCellHtml = '';
+      if (segmentStart) {
         let segmentLength = 1;
         while (index + segmentLength < pageDoors.length &&
           pageDoors[index + segmentLength].section === entry.section) {
           segmentLength += 1;
         }
-        const centerPx = segmentLength * PRINT_ROW_HEIGHT_PX / 2;
-        sectionNameHtml = `<span class="section-name" style="top:${centerPx}px">${escapeHtml(entry.section.housingLabel)}</span>`;
+        sectionCellHtml = `<td class="section-name-cell" rowspan="${segmentLength}"><span>${escapeHtml(entry.section.housingLabel ?? '')}</span></td>`;
       }
-      return doorRowHtml(entry, sectionNameHtml);
+      return doorRowHtml(entry, sectionCellHtml);
     }));
   }
   if (pages.length === 0) pages.push([]);

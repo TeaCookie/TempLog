@@ -136,13 +136,15 @@ test('print document is standalone with tight print styling and theme colours', 
   assert.ok(!/https?:\/\//.test(html), 'no external assets');
 });
 
-test('print document renders housing bands, faded voids and crossed-out empties, and escapes labels', () => {
+test('print document renders section names, faded voids and crossed-out empties, and escapes labels', () => {
   const { grids } = gridsWithSessions();
   const html = buildPrintDocumentHtml(grids);
   assert.ok(!html.includes('housing-band'), 'no full-width housing band rows');
   assert.ok(!html.includes('section-label'), 'no separate section column');
-  assert.ok(html.includes('class="section-name"'), 'section name sits inside the door column');
-  assert.ok(html.includes('>Freezer</span>'), 'housing name runs vertically in the door column');
+  assert.ok(html.includes('class="section-name-cell"'), 'section name sits at the door column left edge');
+  assert.ok(html.includes('>Section 1</span>'), 'row 1 falls in hardcoded Section 1 (rows 1-3)');
+  assert.ok(!html.includes('>Freezer</span>'), 'layout housing name is overridden by hardcoded ranges');
+  assert.ok(html.includes('.door-head { text-align: right'), 'Door header right-aligned with the labels');
   assert.ok(html.includes('text-align: right'), 'door labels are right-aligned');
   assert.ok(html.includes('<span>Door</span>'), 'rotated Door header present');
   assert.ok(html.includes('writing-mode: vertical-rl'), 'vertical text styling present');
@@ -159,7 +161,7 @@ test('print document renders housing bands, faded voids and crossed-out empties,
   assert.ok(!html.includes('>Housing<'), 'no housing column header');
   assert.ok(!html.includes('Initials'), 'no initials row in print');
   assert.ok(html.includes('class="door-col"'), 'door column has a fixed width class');
-  assert.ok(html.includes('width:14ch'), 'door column sized to longest label + name room (Door <A> = 8 + 6)');
+  assert.ok(html.includes('width:10ch'), 'door column sized to longest label (Door <A> = 8 chars + 2)');
   assert.ok(html.includes('unit = temp'), 'legend present');
   assert.ok(html.includes('crossed-out = empty'), 'legend explains crossed-out empties');
 });
@@ -197,9 +199,12 @@ test('print document paginates a day at 25 grid rows per page with repeated head
   assert.equal(count(pages[1], '<tr'), 5 + 2, 'second page: 5 door rows + 2 header rows');
   assert.equal(count(pages[0], 'door-label'), 25, 'first page holds 25 doors');
   assert.equal(count(pages[1], 'door-label'), 5, 'second page holds remaining 5 doors');
-  assert.ok(html.includes('top:262.5px'), 'section name centered over the 25-row first segment');
-  assert.ok(html.includes('top:52.5px'), 'section name centered over the 5-row continuation');
-  assert.equal(count(html, 'class="section-name"'), 2, 'section name re-emitted per page segment');
+  // Hardcoded ranges within rows 1-30: S1 rows1-3 (3), S2 rows4-20 (17),
+  // S3 rows21-30 (page0 segment 5, page1 continuation 5).
+  assert.ok(html.includes('>Section 1</span>') && html.includes('rowspan="3"'), 'Section 1 spans rows 1-3');
+  assert.ok(html.includes('>Section 2</span>') && html.includes('rowspan="17"'), 'Section 2 spans rows 4-20');
+  assert.equal(count(html, 'rowspan="5"'), 2, 'Section 3 segment spans 5 rows on each page');
+  assert.equal(count(html, 'class="section-name-cell"'), 4, 'name cell re-emitted per segment (S3 splits across pages)');
   assert.equal(count(html, 'class="hour-head"'), 2, 'hour header repeated once per page (single slot)');
   assert.equal(count(html, '<h1>'), 1, 'day title only on the first page');
 });
@@ -232,9 +237,10 @@ test('print document omits not-entered doors and the unassigned band row', () =>
   const html = buildPrintDocumentHtml(grids);
   assert.ok(html.includes('Entered Door'), 'entered door renders');
   assert.ok(html.includes('Orphan Door'), 'door without a known housing still renders');
-  assert.ok(html.includes('Freezer'), 'known housing band renders');
+  assert.ok(html.includes('>Section 1</span>'), 'rows 1 and 3 both fall in hardcoded Section 1');
+  assert.ok(!html.includes('>Freezer</span>'), 'layout housing name overridden by hardcoded ranges');
   assert.ok(!html.includes('Missing Door'), 'door with nothing entered is omitted');
   assert.ok(!html.includes('Unassigned'), 'no unassigned band row');
-  assert.equal(html.split('class="section-name"').length - 1, 1,
-    'only the known housing gets a vertical name (orphan doors get none)');
+  assert.equal(html.split('class="section-name-cell"').length - 1, 1,
+    'both rendered doors share the single Section 1 name');
 });
