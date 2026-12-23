@@ -1881,6 +1881,25 @@ button[type="submit"]:hover:not(:disabled) {
   height: 1.6rem;
 }
 
+.print-half-toggle {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.print-half-toggle button {
+  color: var(--brand);
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.print-half-toggle button.print-half-active {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #fff;
+}
+
 /* Graph prototypes (issue #147): isolated fake-data surface under
    /prototypes. Prefixed proto- so no production rule can leak in. */
 

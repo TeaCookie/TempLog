@@ -5,7 +5,12 @@ import {
   dayGridHourLabel,
   type DayGridSessionInput,
 } from './day-grid.js';
-import { buildPrintDocumentHtml, printHourSlots } from './print-document.js';
+import {
+  PRINT_MAX_HOUR_SLOTS,
+  PRINT_ROWS_PER_PAGE,
+  buildPrintDocumentHtml,
+  printHourSlots,
+} from './print-document.js';
 import { localDayHourSlots } from './day-graph.js';
 import type { LayoutVersion } from './layouts.js';
 import {
@@ -84,13 +89,38 @@ test('print document compacts a day to its first-to-last session hours with loca
   const { slots, grids } = gridsWithSessions();
   assert.equal(grids.length, 1);
   assert.deepEqual(grids[0].sessionHourSlots, [slots[7], slots[12], slots[19]]);
-  assert.equal(printHourSlots(grids[0]).length, 13);
+  // 13 compacted slots > 12 fit: first half prints slots 7..18, second the rest.
+  assert.equal(printHourSlots(grids[0]).length, PRINT_MAX_HOUR_SLOTS);
+  assert.deepEqual(printHourSlots(grids[0], 'second'), [slots[19]]);
 
-  const html = buildPrintDocumentHtml(grids);
-  assert.ok(html.includes(`>${dayGridHourLabel(slots[7])}<`), 'first active hour labelled locally');
-  assert.ok(html.includes(`>${dayGridHourLabel(slots[19])}<`), 'last active hour labelled locally');
-  assert.ok(!html.includes(`>${dayGridHourLabel(slots[6])}<`), 'hour before first session excluded');
-  assert.ok(!html.includes(`>${dayGridHourLabel(slots[20])}<`), 'hour after last session excluded');
+  const firstHtml = buildPrintDocumentHtml(grids);
+  assert.ok(firstHtml.includes(`>${dayGridHourLabel(slots[7])}<`), 'first active hour labelled locally');
+  assert.ok(!firstHtml.includes(`>${dayGridHourLabel(slots[19])}<`), '13th slot waits for the second half');
+  assert.ok(!firstHtml.includes(`>${dayGridHourLabel(slots[6])}<`), 'hour before first session excluded');
+  assert.ok(!firstHtml.includes(`>${dayGridHourLabel(slots[20])}<`), 'hour after last session excluded');
+
+  const secondHtml = buildPrintDocumentHtml(grids, { hourHalf: 'second' });
+  assert.ok(secondHtml.includes(`>${dayGridHourLabel(slots[19])}<`), 'second half prints the remaining slot');
+  assert.ok(!secondHtml.includes(`>${dayGridHourLabel(slots[7])}<`), 'second half excludes the first slots');
+});
+
+test('print hour halves split at the fit capacity with a whole-range fallback', () => {
+  const hourSlots = Array.from({ length: 24 }, (_, index) =>
+    new Date(Date.UTC(2026, 11, 7, index)).toISOString());
+  const grid = {
+    day: DAY,
+    layoutVersion: null,
+    hourSlots,
+    sessionHourSlots: hourSlots.slice(4, 20), // 16 recorded slots
+    sections: [],
+  };
+  assert.equal(PRINT_MAX_HOUR_SLOTS, 12);
+  assert.deepEqual(printHourSlots(grid, 'first'), hourSlots.slice(4, 16));
+  assert.deepEqual(printHourSlots(grid, 'second'), hourSlots.slice(16, 20));
+
+  const shortGrid = { ...grid, sessionHourSlots: hourSlots.slice(4, 12) };
+  assert.deepEqual(printHourSlots(shortGrid, 'second'), hourSlots.slice(4, 12),
+    'second half falls back to the whole range when it fits');
 });
 
 test('print document is standalone with tight print styling and theme colours', () => {
@@ -98,6 +128,7 @@ test('print document is standalone with tight print styling and theme colours', 
   const html = buildPrintDocumentHtml(grids);
   assert.ok(html.startsWith('<!doctype html>'));
   assert.match(html, /@page \{ size: Letter landscape;/);
+  assert.ok(html.includes('font-size: 11pt'), 'text kept at 11pt');
   assert.ok(html.includes('#0f766e'), 'unit teal present');
   assert.ok(html.includes('#92400e'), 'product amber present');
   assert.ok(html.includes('window.print()'), 'auto-opens the print dialog');
@@ -105,7 +136,7 @@ test('print document is standalone with tight print styling and theme colours', 
   assert.ok(!/https?:\/\//.test(html), 'no external assets');
 });
 
-test('print document renders housing bands, markers, initials row and escapes labels', () => {
+test('print document renders housing bands, faded voids and crossed-out empties, and escapes labels', () => {
   const { grids } = gridsWithSessions();
   const html = buildPrintDocumentHtml(grids);
   assert.ok(html.includes('housing-band'), 'housing band row present');
@@ -113,9 +144,46 @@ test('print document renders housing bands, markers, initials row and escapes la
   assert.ok(html.includes('Door &lt;A&gt;'), 'door label escaped');
   assert.ok(!html.includes('Door <A>'), 'raw door label absent');
   assert.ok(html.includes('is-voided'), 'voided styling present');
-  assert.ok(html.includes('†'), 'voided dagger present');
+  assert.ok(!html.includes('line-through'), 'voids are faded, not crossed out');
+  assert.ok(!html.includes('†'), 'no voided dagger suffix in print');
+  assert.ok(html.includes('-16.4'), 'voided number still prints');
   assert.ok(html.includes('is-empty'), 'empty styling present');
-  assert.ok(html.includes('>E<'), 'empty marker present');
-  assert.ok(html.includes('Initials'), 'initials row present');
+  assert.ok(html.includes('linear-gradient'), 'empty cells are crossed out with gradients');
+  assert.ok(!html.includes('>E<'), 'no E marker in print');
+  assert.ok(!html.includes('>Housing<'), 'no housing column header');
+  assert.ok(!html.includes('Initials'), 'no initials row in print');
+  assert.ok(html.includes('class="door-col"'), 'door column has a fixed width class');
   assert.ok(html.includes('unit = temp'), 'legend present');
+  assert.ok(html.includes('crossed-out = empty'), 'legend explains crossed-out empties');
+});
+
+test('print document paginates a day at 25 grid rows per page with repeated headers', () => {
+  assert.equal(PRINT_ROWS_PER_PAGE, 25);
+  const manyDoors: LayoutVersion = {
+    version: 1,
+    layoutVersion: 1,
+    effectiveFrom: '2026-12-01T00:00:00.000Z',
+    housings: [{ housingId: 'h1', label: 'Freezer' }],
+    doors: Array.from({ length: 30 }, (_, index) => ({
+      doorId: `door-${index + 1}`,
+      label: `Door ${index + 1}`,
+      housingId: 'h1',
+    })),
+    rowToDoor: Array.from({ length: 30 }, (_, index) => ({ row: index + 1, doorId: `door-${index + 1}` })),
+  };
+  const slot = localDayHourSlots(DAY)[12];
+  const grids = buildDayGrids([
+    session('s1', slot, [{ number: 1, temp: [valueAt(-16, slot)], product: [] }]),
+  ], [manyDoors], { fromDay: DAY, toDay: DAY }, { nowMs: NOW });
+  // 1 housing band + 30 door rows = 31 rows -> pages of 25 and 6.
+  const html = buildPrintDocumentHtml(grids);
+  const pages = html.split('<section class="day-page">').slice(1);
+  assert.equal(pages.length, 2, 'day splits over two printed pages');
+  const count = (text: string, needle: string) => text.split(needle).length - 1;
+  assert.equal(count(pages[0], '<tr'), 25 + 2, 'first page: 25 grid rows + 2 header rows');
+  assert.equal(count(pages[1], '<tr'), 6 + 2, 'second page: 6 grid rows + 2 header rows');
+  assert.equal(count(pages[0], 'door-label'), 24, 'first page holds band + 24 doors');
+  assert.equal(count(pages[1], 'door-label'), 6, 'second page holds remaining 6 doors');
+  assert.equal(count(html, 'class="hour-head"'), 2, 'hour header repeated once per page (single slot)');
+  assert.equal(count(html, '<h1>'), 1, 'day title only on the first page');
 });

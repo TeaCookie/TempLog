@@ -41,7 +41,7 @@ import {
   type DayGridDay,
 } from './day-grid';
 import { localDateRangeToMs } from './day-graph';
-import { buildPrintDocumentHtml } from './print-document';
+import { buildPrintDocumentHtml, type PrintHourHalf } from './print-document';
 import { PrintDayGrids } from './DayGridPrint';
 import {
   clampHistoryRange,
@@ -79,6 +79,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const [printRangeKey, setPrintRangeKey] = React.useState('');
   const [printLoading, setPrintLoading] = React.useState(false);
   const [printStatus, setPrintStatus] = React.useState('');
+  const [printHalf, setPrintHalf] = React.useState<PrintHourHalf>('first');
   // #29 highlighting resolves doors through the #28 layouts loaded below
   // unless the caller supplied its own resolver.
   const effectiveResolveDoorId: DoorIdResolver = resolveDoorId
@@ -268,7 +269,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       } else {
         setPrintGrids(grids);
         setPrintRangeKey(`${printFrom}/${printTo}`);
-        const html = buildPrintDocumentHtml(grids);
+        const html = buildPrintDocumentHtml(grids, { hourHalf: printHalf });
         if (popup) {
           popup.document.open();
           popup.document.write(html);
@@ -393,7 +394,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       </div>
       <section className="print-controls" aria-label="Select day range">
         <h3>Select day range</h3>
-        <p>Pick a day range, or All for every loaded session. Export downloads the decrypted sessions in that range on this device only; PDF opens the browser print dialog (Save as PDF), one landscape page per day. The bottom initials row is left blank for pen initials.</p>
+        <p>Pick a day range, or All for every loaded session. Export downloads the decrypted sessions in that range on this device only; PDF opens the browser print dialog (Save as PDF) at 11pt, landscape pages of 25 rows and 12 hour slots — use First half / Second half when a day has more than 12 slots.</p>
         <div className="day-graph-controls">
           <label htmlFor="print-from">From</label>
           <input
@@ -429,6 +430,27 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
           >
             All
           </button>
+          <span className="print-half-toggle" role="group" aria-label="PDF hour slots">
+            <span>PDF hours:</span>
+            <button
+              type="button"
+              className={printHalf === 'first' ? 'print-half-active' : undefined}
+              aria-pressed={printHalf === 'first'}
+              disabled={printLoading}
+              onClick={() => setPrintHalf('first')}
+            >
+              First half
+            </button>
+            <button
+              type="button"
+              className={printHalf === 'second' ? 'print-half-active' : undefined}
+              aria-pressed={printHalf === 'second'}
+              disabled={printLoading}
+              onClick={() => setPrintHalf('second')}
+            >
+              Second half
+            </button>
+          </span>
           <details className="export-dropdown" ref={exportMenuRef}>
             <summary>Export</summary>
             <div className="export-menu" role="menu" aria-label="Export file type">
