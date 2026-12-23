@@ -1992,6 +1992,7 @@ button[type="submit"]:hover:not(:disabled) {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
   gap: 0.6rem;
+  margin-bottom: 1.25rem;
 }
 
 .proto-ranked-meta {
