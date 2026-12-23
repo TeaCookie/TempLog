@@ -108,6 +108,8 @@ th, td { border: 1px solid #d0d7de; padding: 1px; text-align: center; overflow: 
 .is-voided { background-color: #bfc9d4; }
 .is-empty.is-voided { background-image: linear-gradient(to bottom right, transparent calc(50% - 0.5px), #667085 calc(50% - 0.5px), #667085 calc(50% + 0.5px), transparent calc(50% + 0.5px)), linear-gradient(to top right, transparent calc(50% - 0.5px), #667085 calc(50% - 0.5px), #667085 calc(50% + 0.5px), transparent calc(50% + 0.5px)); }
 .is-missing { color: #c3ccd4; }
+.assignee-table { margin: 0; }
+.assignee-label { background: #f8fafc; text-align: right; padding-right: 4px; font-weight: 600; }
 .assignee-cell { height: 42px; }
 `;
 
@@ -175,10 +177,7 @@ function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
   // wider than needed (off-browser falls back to the ch estimate).
   // The section name sits outside the grid's left edge in the margin
   // bracket cell; door labels are right-aligned.
-  const doorLabels = [
-    ...renderedSections.flatMap(section => section.doors.map(door => door.doorLabel)),
-    'Assignee',
-  ];
+  const doorLabels = renderedSections.flatMap(section => section.doors.map(door => door.doorLabel));
   const longestDoorLabel = doorLabels.reduce((max, label) => Math.max(max, label.length), 0);
   const measuredDoorPx = measureDoorLabelsPx(doorLabels);
   const doorColumnWidth = measuredDoorPx !== null
@@ -251,16 +250,24 @@ function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
     }));
   }
   if (pages.length === 0) pages.push([]);
-  const assigneeRowHtml = `<tr><td class="section-name-cell"></td><th class="door-label" scope="row">Assignee</th>${slots.map(() => '<td class="assignee-cell" colspan="2"></td>').join('')}</tr>`;
+  // Assignee sign-off is its own table flush under the day grid
+  // (margin 0, same column widths so cells align) so its label never
+  // widens the measured door column of the main grid.
+  const assigneeTableHtml = `<table class="assignee-table">
+${cols}
+<tbody>
+<tr><th class="assignee-label" colspan="2" scope="row">Assignee</th>${slots.map(() => '<td class="assignee-cell" colspan="2"></td>').join('')}</tr>
+</tbody>
+</table>`;
   return pages.map((pageRows, pageIndex) => `<section class="day-page">
 ${pageIndex === 0 ? `<h1>TempLog readings — ${escapeHtml(grid.day)}</h1>\n<p class="legend">${escapeHtml(PRINT_LEGEND)}</p>` : ''}
 <table>
 ${cols}
 ${head}
 <tbody>
-${pageRows.join('\n')}${pageIndex === pages.length - 1 ? `\n${assigneeRowHtml}` : ''}
+${pageRows.join('\n')}
 </tbody>
-</table>
+</table>${pageIndex === pages.length - 1 ? `\n${assigneeTableHtml}` : ''}
 </section>`).join('\n');
 }
 

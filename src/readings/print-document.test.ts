@@ -200,7 +200,7 @@ test('print document paginates a day at 30 rows per page with repeated headers a
   assert.equal(count(pages[0], '<tr'), 28 + 2, 'first page: 28 door rows + 2 header rows');
   assert.equal(count(pages[1], '<tr'), 2 + 1 + 2, 'second page: 2 door rows + assignee row + 2 header rows');
   assert.equal(count(pages[0], 'door-label'), 28, 'first page holds 28 doors');
-  assert.equal(count(pages[1], 'door-label'), 3, 'second page holds 2 doors + assignee label');
+  assert.equal(count(pages[1], 'door-label'), 2, 'second page holds 2 doors (assignee is a separate table)');
   // Hardcoded ranges within rows 1-30: S1 rows1-3 (3), S2 rows4-20 (17),
   // S3 rows21-30 (page0 segment 8, page1 continuation 2).
   assert.ok(html.includes('>Section 1</span>') && html.includes('rowspan="3"'), 'Section 1 spans rows 1-3');
@@ -208,6 +208,7 @@ test('print document paginates a day at 30 rows per page with repeated headers a
   assert.equal(count(html, 'section-name-cell is-named" rowspan="8"'), 1, 'Section 3 first segment spans 8 rows');
   assert.equal(count(html, 'section-name-cell is-named" rowspan="2"'), 1, 'Section 3 continuation spans 2 rows');
   assert.equal(count(html, 'section-name-cell is-named'), 4, 'named bracket cell re-emitted per segment (S3 splits across pages)');
+  assert.ok(html.includes('<table class="assignee-table">'), 'assignee sign-off is a separate table');
   assert.ok(html.includes('>Assignee</th>'), 'assignee sign-off row labelled');
   assert.equal(count(html, 'class="assignee-cell"'), 1, 'one empty assignee cell per printed slot');
   assert.ok(html.includes('height: 42px'), 'assignee row is double height');
