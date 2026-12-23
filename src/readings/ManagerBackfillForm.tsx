@@ -3,13 +3,13 @@ import { getApiToken } from '../auth';
 import {
   BACKFILL_ROW_COUNT,
   buildBackfillPayload,
-  hourOptionsForUtcDay,
   hourSlotHasSession,
   parseBackfillCellInput,
   validateBackfillHourSlot,
   type BackfillCellInput,
   type BackfillRowInput,
 } from './backfill';
+import { formatLocalDateTime, localDayHourSlots, localDayKey } from './day-graph';
 import { encryptSession, type SessionKeyRecipient } from './session-crypto';
 
 /**
@@ -44,8 +44,8 @@ export function ManagerBackfillForm({ existingHourSlots, onSubmitted }: {
   existingHourSlots: readonly string[];
   onSubmitted: () => void;
 }) {
-  const [day, setDay] = React.useState(() => new Date().toISOString().slice(0, 10));
-  const [hour, setHour] = React.useState(10);
+  const [day, setDay] = React.useState(() => localDayKey(new Date().toISOString()) ?? '');
+  const [hourSlotSel, setHourSlotSel] = React.useState('');
   const [grid, setGrid] = React.useState<GridRow[]>(emptyGrid);
   const [recorderUid, setRecorderUid] = React.useState('');
   const [recorders, setRecorders] = React.useState<Array<{ uid: string; email: string }>>([]);
@@ -71,12 +71,19 @@ export function ManagerBackfillForm({ existingHourSlots, onSubmitted }: {
   }, []);
 
   const hourOptions = React.useMemo(() => {
-    try { return hourOptionsForUtcDay(day, existingHourSlots); }
-    catch { return []; }
+    const existing = new Set(existingHourSlots.map(slot => {
+      const ms = Date.parse(slot);
+      return Number.isNaN(ms) ? slot : new Date(Math.floor(ms / 3_600_000) * 3_600_000).toISOString();
+    }));
+    return localDayHourSlots(day).map(slot => ({
+      hourSlot: slot,
+      label: formatLocalDateTime(Date.parse(slot)).slice(11),
+      hasSession: existing.has(slot),
+    }));
   }, [day, existingHourSlots]);
-  const hourSlot = /^\d{4}-\d{2}-\d{2}$/.test(day)
-    ? `${day}T${String(hour).padStart(2, '0')}:00:00.000Z`
-    : '';
+  const hourSlot = hourOptions.some(option => option.hourSlot === hourSlotSel)
+    ? hourSlotSel
+    : (hourOptions[10]?.hourSlot ?? hourOptions.find(option => !option.hasSession)?.hourSlot ?? '');
   const slotValidation = hourSlot ? validateBackfillHourSlot(hourSlot) : null;
   const slotHasSession = hourSlot ? hourSlotHasSession(existingHourSlots, hourSlot) : false;
   const blockedReason = slotHasSession
@@ -178,10 +185,10 @@ export function ManagerBackfillForm({ existingHourSlots, onSubmitted }: {
             value={day}
             onChange={event => setDay(event.target.value)}
           />
-          <label htmlFor="backfill-hour">Hour (UTC)</label>
-          <select id="backfill-hour" value={hour} onChange={event => setHour(Number(event.target.value))}>
+          <label htmlFor="backfill-hour">Hour (local)</label>
+          <select id="backfill-hour" value={hourSlot} onChange={event => setHourSlotSel(event.target.value)}>
             {hourOptions.map(option => (
-              <option key={option.hourSlot} value={Number(option.label.slice(0, 2))} disabled={option.hasSession}>
+              <option key={option.hourSlot} value={option.hourSlot} disabled={option.hasSession}>
                 {option.label}{option.hasSession ? ' — has a session' : ''}
               </option>
             ))}

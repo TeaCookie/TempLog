@@ -10,6 +10,7 @@ import {
 } from './voiding';
 import { countOutOfRangeReadings, highlightForRow, type DoorIdResolver, type UnitTypesConfig } from './unit-types';
 import { selectionRectangle, shouldStartCellDrag, type CellCoordinate } from './manager-readings-table';
+import { localDayKey } from './day-graph';
 
 export type ManagerTableSession = {
   record: {
@@ -51,7 +52,7 @@ export function ManagerReadingsTable(props: Props) {
   const gesture = React.useRef<{ pointerId: number; start: CellCoordinate; x: number; y: number; dragging: boolean; additive: boolean } | null>(null);
   const scrollRef = React.useRef<HTMLDivElement>(null);
 
-  const sessions = React.useMemo(() => props.sessions.filter(session => session.record.hourSlot.slice(0, 10) === props.day).sort((a, b) =>
+  const sessions = React.useMemo(() => props.sessions.filter(session => localDayKey(session.record.hourSlot) === props.day).sort((a, b) =>
     a.record.hourSlot.localeCompare(b.record.hourSlot) || a.record.id.localeCompare(b.record.id),
   ), [props.sessions, props.day]);
 
