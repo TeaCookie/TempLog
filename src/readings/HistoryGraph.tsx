@@ -1,18 +1,12 @@
 import React from 'react';
-import { getApiToken } from '../auth';
-import { decryptSession, type EncryptedSession } from './session-crypto';
-import { voidKeySet, type ReadingField, type VoidAnnotation } from './voiding';
+import { voidKeySet, type ReadingField } from './voiding';
 import {
-  DECRYPT_CHUNK_SIZE,
   HISTORY_RETENTION_DAYS,
   buildRowSeries,
   clampHistoryRange,
   dateRangeToMs,
-  decryptInChunks,
   formatUtcDateInput,
-  graphSessionCacheKey,
-  historySessionsPath,
-  isSessionPayload,
+  historyRetentionStartMs,
   rankRowSeries,
   seriesValueBounds,
   splitCountedRuns,
@@ -22,17 +16,9 @@ import {
   type GraphSession,
   type RowSeries,
 } from './history-graph';
-import { fetchDecryptedLayouts, type LayoutApi } from './layout-store';
-import { resolveRowDoor, type LayoutVersion } from './layouts';
+import { resolveRowDoor } from './layouts';
 import { unitTypeForDoor, type DoorIdResolver, type UnitTypesConfig } from './unit-types';
-
-type SessionRecord = {
-  id: string;
-  hourSlot: string;
-  snapshotVersion: number;
-  envelope: EncryptedSession;
-  voids?: VoidAnnotation[];
-};
+import { useSharedSessions, type SharedSessions } from './shared-sessions';
 
 type RowThresholds = { tempMax: number | null; productMax: number | null };
 
@@ -58,21 +44,6 @@ function presetDates(days: number): { from: string; to: string } {
   return {
     from: formatUtcDateInput(toMs - (days - 1) * DAY_MS),
     to: formatUtcDateInput(toMs),
-  };
-}
-
-function makeLayoutApi(token: string): LayoutApi {
-  return {
-    async request<T>(path: string, init?: RequestInit): Promise<T> {
-      const response = await fetch(path, {
-        ...init,
-        headers: { Authorization: 'Bearer ' + token, ...(init?.headers ?? {}) },
-        cache: 'no-store',
-      });
-      const result = await response.json() as { error?: string };
-      if (!response.ok) throw new Error(result.error ?? 'Request failed.');
-      return result as T;
-    },
   };
 }
 
@@ -365,30 +336,34 @@ function HistoryDetailChart({ series, thresholds, range }: {
   );
 }
 
-export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig, resolveDoorId }: {
+export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig, resolveDoorId, sharedSessions }: {
   privateKeyPem: string;
   managerIdentityId?: string;
   /** Decrypted private unit types + limits (#29); ranking needs the upper limits. */
   unitTypesConfig?: UnitTypesConfig | null;
   resolveDoorId?: DoorIdResolver;
+  /** Dashboard-owned shared dataset; falls back to a private store when rendered standalone. */
+  sharedSessions?: SharedSessions;
 }) {
+  const ownShared = useSharedSessions(privateKeyPem, managerIdentityId);
+  const shared = sharedSessions ?? ownShared;
   const [mode, setMode] = React.useState<GraphMode>('hourly');
   const [fromDate, setFromDate] = React.useState(() => presetDates(7).from);
   const [toDate, setToDate] = React.useState(() => presetDates(7).to);
-  const [loading, setLoading] = React.useState(false);
-  const [progress, setProgress] = React.useState<{ done: number; total: number } | null>(null);
-  const [status, setStatus] = React.useState('');
-  const [rangeNote, setRangeNote] = React.useState('');
-  const [sessions, setSessions] = React.useState<GraphSession[]>([]);
-  const [layouts, setLayouts] = React.useState<LayoutVersion[]>([]);
-  const [appliedRange, setAppliedRange] = React.useState<{ fromMs: number; toMs: number } | null>(null);
+  const [rangeError, setRangeError] = React.useState('');
+  const [appliedRange, setAppliedRange] = React.useState(() => {
+    const preset = presetDates(7);
+    const requested = dateRangeToMs(preset.from, preset.to);
+    return requested
+      ? clampHistoryRange(requested.fromMs, requested.toMs, Date.now())
+      : { fromMs: historyRetentionStartMs(Date.now()), toMs: Date.now(), clamped: false };
+  });
   const [pickedRow, setPickedRow] = React.useState<number | null>(null);
-  const cacheRef = React.useRef(new Map<string, GraphSession>());
 
-  // #29 thresholds resolve doors through the #28 layouts loaded with each
-  // graph load, unless the caller supplied its own resolver.
+  // #29 thresholds resolve doors through the #28 layouts in the shared
+  // store, unless the caller supplied its own resolver.
   const effectiveResolveDoorId: DoorIdResolver = resolveDoorId
-    ?? ((rowNumber, hourSlot) => resolveRowDoor(layouts, hourSlot, rowNumber)?.doorId ?? undefined);
+    ?? ((rowNumber, hourSlot) => resolveRowDoor(shared.layouts, hourSlot, rowNumber)?.doorId ?? undefined);
 
   const thresholdMaxFor = React.useCallback((rowNumber: number, field: ReadingField, hourSlotMs: number): number | null => {
     if (!unitTypesConfig) return null;
@@ -396,15 +371,30 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
     if (!doorId) return null;
     const type = unitTypeForDoor(unitTypesConfig, doorId);
     return type?.limits[field].max ?? null;
-    // effectiveResolveDoorId is rebuilt from layouts each render; layouts/resolveDoorId cover its inputs.
+    // effectiveResolveDoorId is rebuilt from layouts each render; shared.layouts/resolveDoorId cover its inputs.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [unitTypesConfig, layouts, resolveDoorId]);
+  }, [unitTypesConfig, shared.layouts, resolveDoorId]);
+
+  // Local range filtering over the shared full-window dataset: presets
+  // and date changes never re-fetch or re-decrypt.
+  const rangedSessions = React.useMemo<GraphSession[]>(() => (
+    (shared.loaded ?? [])
+      .filter(item => {
+        const ms = Date.parse(item.record.hourSlot);
+        return ms >= appliedRange.fromMs && ms < appliedRange.toMs;
+      })
+      .map(item => ({
+        hourSlot: item.record.hourSlot,
+        payload: item.payload,
+        voids: voidKeySet(item.record.voids ?? []),
+      }))
+  ), [shared.loaded, appliedRange]);
 
   const allSeries = React.useMemo<RowSeries[]>(() => (
-    appliedRange && sessions.length > 0
-      ? Array.from({ length: 50 }, (_, index) => buildRowSeries(sessions, index + 1, mode, appliedRange))
+    rangedSessions.length > 0
+      ? Array.from({ length: 50 }, (_, index) => buildRowSeries(rangedSessions, index + 1, mode, appliedRange))
       : []
-  ), [sessions, mode, appliedRange]);
+  ), [rangedSessions, mode, appliedRange]);
 
   const ranked = React.useMemo(() => rankRowSeries(allSeries, thresholdMaxFor), [allSeries, thresholdMaxFor]);
   const topSix = ranked.slice(0, 6);
@@ -412,7 +402,7 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
     const doorId = appliedRange ? effectiveResolveDoorId(rowNumber, new Date(appliedRange.toMs - 1).toISOString()) : undefined;
     return doorId ? `Row ${rowNumber} · ${doorId}` : `Row ${rowNumber}`;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [appliedRange, layouts, resolveDoorId]);
+  }, [appliedRange, shared.layouts, resolveDoorId]);
   const thresholdsForRow = React.useCallback((rowNumber: number): RowThresholds => {
     const atMs = appliedRange ? appliedRange.toMs - 1 : Date.now();
     return {
@@ -425,92 +415,34 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
   const crossedCount = ranked.filter(rank => rank.crossed).length;
   const hasSwingRanked = ranked.some(rank => rank.worstMargin === null && rank.span !== null);
 
-  async function loadGraph(override?: { from: string; to: string }) {
-    const requested = dateRangeToMs(override?.from ?? fromDate, override?.to ?? toDate);
+  function applyRange(from: string, to: string): boolean {
+    const requested = dateRangeToMs(from, to);
     if (!requested) {
-      setStatus('Choose a valid date range with the from date on or before the to date.');
-      return;
+      setRangeError('Choose a valid date range with the from date on or before the to date.');
+      return false;
     }
     const range = clampHistoryRange(requested.fromMs, requested.toMs, Date.now());
-    setRangeNote(range.clamped
-      ? `Range limited to the retained ${HISTORY_RETENTION_DAYS} days.`
-      : '');
-    if (range.fromMs >= range.toMs) {
-      setSessions([]);
-      setAppliedRange(range);
-      setStatus('That range is outside the retained history, so there is nothing to show.');
-      return;
-    }
-    setLoading(true);
-    setStatus('');
-    setProgress(null);
+    setRangeError('');
     setAppliedRange(range);
-    try {
-      const token = await getApiToken();
-      if (!token) throw new Error('Your sign-in has expired.');
-      const response = await fetch(historySessionsPath(range, managerIdentityId), {
-        headers: { Authorization: 'Bearer ' + token },
-        cache: 'no-store',
-      });
-      const result = await response.json() as { sessions?: SessionRecord[]; error?: string };
-      if (!response.ok || !Array.isArray(result.sessions)) throw new Error(result.error ?? 'Could not load encrypted sessions.');
-      const records = result.sessions;
-      const cache = cacheRef.current;
-      const missing = records.filter(record => !cache.has(graphSessionCacheKey(record.id, record.snapshotVersion)));
-      // Decrypt in chunks with yields between them: a 90-day range is up to
-      // ~2,160 sessions, and decrypting them in one await would freeze the
-      // page. Already-decrypted payloads come from the cache.
-      const decrypted = await decryptInChunks(missing, async record => {
-        const payload = await decryptSession(
-          record.envelope,
-          privateKeyPem,
-          managerIdentityId ? { managerIdentityId } : undefined,
-        );
-        return isSessionPayload(payload) && payload.hourSlot === record.hourSlot
-          ? { hourSlot: record.hourSlot, payload, voids: voidKeySet(record.voids) }
-          : null;
-      }, {
-        chunkSize: DECRYPT_CHUNK_SIZE,
-        onProgress: (done, total) => setProgress({ done, total }),
-      });
-      decrypted.forEach((graphSession, index) => {
-        if (graphSession) cache.set(graphSessionCacheKey(missing[index].id, missing[index].snapshotVersion), graphSession);
-      });
-      const ordered = records
-        .map(record => cache.get(graphSessionCacheKey(record.id, record.snapshotVersion)))
-        .filter((graphSession): graphSession is GraphSession => graphSession !== undefined);
-      setSessions(ordered);
-      // Layouts resolve rows to doors for unit-type limits; failure
-      // degrades ranking to row order without hiding sessions.
-      let layoutNote = '';
-      try {
-        const loadedLayouts = await fetchDecryptedLayouts(makeLayoutApi(token), { privateKeyPem, managerIdentityId });
-        setLayouts(loadedLayouts.layouts);
-        if (loadedLayouts.failed > 0) {
-          layoutNote = ' ' + loadedLayouts.failed + ' layout version(s) could not be decrypted.';
-        }
-      } catch {
-        setLayouts([]);
-        layoutNote = ' Layouts could not be loaded, so rows are ranked by number only.';
-      }
-      const failed = records.length - ordered.length;
-      setStatus((records.length === 0
-        ? 'No sessions in this range.'
-        : failed === 0
-          ? `${ordered.length} encrypted session${ordered.length === 1 ? '' : 's'} decrypted.`
-          : `${ordered.length} of ${records.length} sessions decrypted. ${failed} could not be decrypted; encrypted sessions remain stored.`) + layoutNote);
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : 'Could not load the history graph.');
-    } finally {
-      setLoading(false);
-      setProgress(null);
-    }
+    return range.fromMs < range.toMs;
+  }
+
+  function applyPreset(days: number) {
+    const preset = presetDates(days);
+    setFromDate(preset.from);
+    setToDate(preset.to);
+    if (applyRange(preset.from, preset.to) && !shared.loaded) void shared.ensureLoaded();
+  }
+
+  async function loadGraph(override?: { from: string; to: string }) {
+    if (!applyRange(override?.from ?? fromDate, override?.to ?? toDate)) return;
+    await shared.refresh();
   }
 
   return (
     <section className="history-graph" aria-labelledby="history-graph-title">
       <h3 id="history-graph-title">History graph</h3>
-      <p>Rows are ranked by attention needed across the chosen range: any row that crossed an upper limit outranks every row that never crossed, and rows without a configured limit rank by their biggest min-to-max swing. Sessions are fetched encrypted for this range only and decrypted in this browser.</p>
+      <p>Rows are ranked by attention needed across the chosen range: any row that crossed an upper limit outranks every row that never crossed, and rows without a configured limit rank by their biggest min-to-max swing. The full retained history is loaded encrypted once and decrypted in this browser, shared with the Sessions tab; presets and dates filter it locally.</p>
       <div className="history-controls">
         <fieldset className="history-mode">
           <legend>View</legend>
@@ -537,25 +469,24 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
           <button
             key={days}
             type="button"
-            disabled={loading}
-            onClick={() => {
-              const preset = presetDates(days);
-              setFromDate(preset.from);
-              setToDate(preset.to);
-              void loadGraph(preset);
-            }}
+            disabled={shared.loading}
+            onClick={() => applyPreset(days)}
           >
             {label}
           </button>
         ))}
       </div>
-      <button type="button" disabled={loading} onClick={() => void loadGraph()}>
-        {loading ? 'Loading…' : 'Load graph'}
-      </button>
-      {progress && <p role="status">Decrypting sessions… {progress.done} of {progress.total}</p>}
-      {status && <p role="status">{status}</p>}
-      {rangeNote && <p>{rangeNote}</p>}
-      {appliedRange && sessions.length > 0 && selectedSeries && (
+      <div className="history-load-row">
+        <button type="button" disabled={shared.loading} onClick={() => void loadGraph()}>
+          {shared.loading ? 'Loading…' : shared.loaded ? 'Refresh' : 'Load graph'}
+        </button>
+        {shared.progress && <span role="status">Decrypting sessions… {shared.progress.done} of {shared.progress.total}</span>}
+      </div>
+      {rangeError && <p role="status">{rangeError}</p>}
+      {shared.status && <p role="status">{shared.status}</p>}
+      {appliedRange.clamped && <p>{`Range limited to the retained ${HISTORY_RETENTION_DAYS} days.`}</p>}
+      {shared.loaded && rangedSessions.length === 0 && <p>No sessions in this range.</p>}
+      {rangedSessions.length > 0 && selectedSeries && (
         <>
           <p>
             {`${crossedCount} of 50 rows crossed an upper limit in this range (${mode} view, ${formatUtcDateInput(appliedRange.fromMs)} to ${formatUtcDateInput(appliedRange.toMs - 1)}).`}

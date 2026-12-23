@@ -1166,6 +1166,13 @@ button[type="submit"]:hover:not(:disabled) {
   border-color: var(--accent);
 }
 
+.history-load-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
 .history-chart {
   width: 100%;
   height: auto;

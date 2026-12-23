@@ -1,7 +1,6 @@
 import React from 'react';
 import { getApiToken } from '../auth';
 import { ManagerReadingsTable } from './ManagerReadingsTable';
-import { decryptSession, type EncryptedSession } from './session-crypto';
 import {
   cellKey,
   voidKeySet,
@@ -26,8 +25,6 @@ import {
   downloadExport,
   exportFilename,
 } from './data-export';
-import { isSessionPayload } from './history-graph';
-import { fetchDecryptedLayouts } from './layout-store';
 import { formatBackfillProvenance } from './backfill';
 import { ManagerBackfillForm } from './ManagerBackfillForm';
 import { resolveRowDoor, type LayoutVersion } from './layouts';
@@ -50,32 +47,30 @@ import { PrintDayGrids } from './DayGridPrint';
 import {
   clampHistoryRange,
   dateRangeToMs,
-  decryptInChunks,
   formatUtcDateInput,
-  historySessionsPath,
   parseUtcDateInput,
 } from './history-graph';
+import { useSharedSessions, type SessionListRecord, type SharedSessions } from './shared-sessions';
 
-type EncryptedSessionRecord = {
-  id: string; accountId: string; deviceId: string; hourSlot: string;
-  recordingStatus: 'draft' | 'finalized'; syncStatus: 'pending' | 'complete'; snapshotVersion: number;
-  envelope: EncryptedSession; uploadedAt: string; updatedAt: string;
-  voids?: VoidAnnotation[];
-};
+type EncryptedSessionRecord = SessionListRecord;
 
-export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfig, resolveDoorId }: {
+export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfig, resolveDoorId, sharedSessions }: {
   privateKeyPem: string;
   managerIdentityId?: string;
   /** Decrypted private unit types + limits (#29); highlighting also needs the #28 door resolver. */
   unitTypesConfig?: UnitTypesConfig | null;
   resolveDoorId?: DoorIdResolver;
+  /** Dashboard-owned shared dataset (Sessions + History tabs); falls back to a private store standalone. */
+  sharedSessions?: SharedSessions;
 }) {
+  const ownShared = useSharedSessions(privateKeyPem, managerIdentityId);
+  const shared = sharedSessions ?? ownShared;
   const [sessions, setSessions] = React.useState<Array<{ record: EncryptedSessionRecord; payload: SessionPayload }>>([]);
   const [voidsBySession, setVoidsBySession] = React.useState<Record<string, VoidAnnotation[]>>({});
   const [auditByCell, setAuditByCell] = React.useState<Record<string, VoidAuditEntry[]>>({});
   const [busyCell, setBusyCell] = React.useState('');
   const [status, setStatus] = React.useState('');
-  const [loading, setLoading] = React.useState(false);
+  const loading = shared.loading;
   const [rewrapping, setRewrapping] = React.useState(false);
   const [graphDay, setGraphDay] = React.useState(() => new Date().toISOString().slice(0, 10));
   const [tableDay, setTableDay] = React.useState(() => new Date().toISOString().slice(0, 10));
@@ -95,62 +90,49 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const effectiveResolveDoorId: DoorIdResolver = resolveDoorId
     ?? ((rowNumber, hourSlot) => resolveRowDoor(layouts, hourSlot, rowNumber)?.doorId ?? undefined);
   async function loadSessions() {
-    setLoading(true); setStatus(''); setSessions([]); setVoidsBySession({}); setAuditByCell({}); setLayouts([]);
-    try {
-      const token = await getApiToken();
-      if (!token) throw new Error('Your sign-in has expired.');
-      const sessionsPath = managerIdentityId
-        ? '/api/sessions?managerIdentityId=' + encodeURIComponent(managerIdentityId)
-        : '/api/sessions';
-      const response = await fetch(sessionsPath, { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' });
-      const result = await response.json() as { sessions?: EncryptedSessionRecord[]; error?: string };
-      if (!response.ok || !Array.isArray(result.sessions)) throw new Error(result.error ?? 'Could not load encrypted sessions.');
-      const decrypted = await Promise.all(result.sessions.map(async record => {
-        try {
-          const payload = await decryptSession(record.envelope, privateKeyPem, managerIdentityId ? { managerIdentityId } : undefined);
-          return isSessionPayload(payload) && payload.hourSlot === record.hourSlot ? { record, payload } : null;
-        } catch { return null; }
-      }));
-      const valid = decrypted.filter((item): item is { record: EncryptedSessionRecord; payload: SessionPayload } => item !== null);
-      setSessions(valid);
-      // Default the day graph to the UTC day of the newest loaded session.
-      const latestDay = valid
-        .map(({ record }) => utcDayKey(record.hourSlot))
-        .filter((day): day is string => day !== null)
-        .sort()
-        .pop();
-      if (latestDay) { setGraphDay(latestDay); setTableDay(latestDay); setPrintFrom(latestDay); setPrintTo(latestDay); }
-      // Join current void annotations at presentation time. The list payload
-      // carries them; fall back to the per-session endpoint for older servers.
+    // The shared store owns the fetch/decrypt; deriving below picks the
+    // result up. Reloading (button, backfill submit) is a refresh there.
+    await shared.refresh();
+  }
+
+  // Derive this tab's view from the shared dataset whenever it (re)loads,
+  // so switching Sessions <-> History never re-pulls or re-decrypts.
+  React.useEffect(() => {
+    if (!shared.loaded) return;
+    const valid = shared.loaded;
+    let cancelled = false;
+    setSessions(valid);
+    setLayouts(shared.layouts);
+    setStatus(shared.status);
+    setAuditByCell({});
+    // Default the day graph to the UTC day of the newest loaded session.
+    const latestDay = valid
+      .map(({ record }) => utcDayKey(record.hourSlot))
+      .filter((day): day is string => day !== null)
+      .sort()
+      .pop();
+    if (latestDay) { setGraphDay(latestDay); setTableDay(latestDay); setPrintFrom(latestDay); setPrintTo(latestDay); }
+    // Join current void annotations at presentation time. The list payload
+    // carries them; fall back to the per-session endpoint for older servers.
+    void (async () => {
       const initialVoids: Record<string, VoidAnnotation[]> = {};
+      const needsFallback = valid.some(({ record }) => !Array.isArray(record.voids));
+      const token = needsFallback ? await getApiToken().catch(() => null) : null;
       await Promise.all(valid.map(async ({ record }) => {
         if (Array.isArray(record.voids)) { initialVoids[record.id] = record.voids; return; }
+        if (!token) { initialVoids[record.id] = []; return; }
         try {
           const voidsResponse = await fetch(`/api/sessions/${record.id}/cells/voids`, { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' });
           const voidsResult = await voidsResponse.json() as { voids?: VoidAnnotation[] };
           initialVoids[record.id] = voidsResponse.ok && Array.isArray(voidsResult.voids) ? voidsResult.voids : [];
         } catch { initialVoids[record.id] = []; }
       }));
-      setVoidsBySession(initialVoids);
-      // Layouts are fetched and decrypted here, on the manager device
-      // only; failure degrades to row numbers without hiding sessions.
-      let layoutNote = '';
-      try {
-        const loadedLayouts = await fetchDecryptedLayouts(makeApi(token), { privateKeyPem, managerIdentityId });
-        setLayouts(loadedLayouts.layouts);
-        if (loadedLayouts.failed > 0) {
-          layoutNote = ' ' + loadedLayouts.failed + ' layout version(s) could not be decrypted.';
-        }
-      } catch {
-        layoutNote = ' Layouts could not be loaded, so rows are shown by number only.';
-      }
-      const failed = result.sessions.length - valid.length;
-      setStatus((result.sessions.length === 0 ? 'No sessions stored yet.' :
-        failed === 0 ? valid.length + ' encrypted session' + (valid.length === 1 ? '' : 's') + ' decrypted.' :
-        valid.length + ' of ' + result.sessions.length + ' sessions decrypted. ' + failed + ' could not be decrypted; encrypted sessions remain stored.') + layoutNote);
-    } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not decrypt stored sessions.'); }
-    finally { setLoading(false); }
-  }
+      if (!cancelled) setVoidsBySession(initialVoids);
+    })();
+    return () => { cancelled = true; };
+    // shared.status is read at derive time (set together with loaded).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shared.loaded, shared.layouts]);
 
   async function setCellVoid(sessionId: string, row: number, field: ReadingField, voided: boolean) {
     const key = `${sessionId}:${cellKey(row, field)}`;
@@ -166,11 +148,10 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       });
       const result = await response.json() as { error?: string; changedByEmail?: string; changedAt?: string };
       if (!response.ok) throw new Error(result.error ?? 'Could not update the void state.');
-      setVoidsBySession(previous => {
-        const current = (previous[sessionId] ?? []).filter(item => !(item.row === row && item.field === field));
-        if (voided) current.push({ row, field, voided: true, updatedByEmail: result.changedByEmail ?? null, updatedAt: result.changedAt ?? null });
-        return { ...previous, [sessionId]: current };
-      });
+      const current = (voidsBySession[sessionId] ?? []).filter(item => !(item.row === row && item.field === field));
+      if (voided) current.push({ row, field, voided: true, updatedByEmail: result.changedByEmail ?? null, updatedAt: result.changedAt ?? null });
+      setVoidsBySession(previous => ({ ...previous, [sessionId]: current }));
+      shared.updateRecordVoids(sessionId, current);
       setStatus(voided ? `Row ${row} ${field} voided. It is now excluded from summaries.` : `Row ${row} ${field} restored. It counts in summaries again.`);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Could not update the void state.';
@@ -191,24 +172,6 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       setAuditByCell(previous => ({ ...previous, [key]: result.history ?? [] }));
     } catch (error) { setStatus(error instanceof Error ? error.message : 'Could not load the audit history.'); }
     finally { setBusyCell(''); }
-  }
-
-  function makeApi(token: string): RewrapApi {
-    return {
-      async request<T>(path: string, init?: RequestInit): Promise<T> {
-        const response = await fetch(path, {
-          ...init,
-          headers: { Authorization: 'Bearer ' + token, ...(init?.headers ?? {}) },
-          cache: 'no-store',
-        });
-        const result = await response.json() as { error?: string; operation?: unknown };
-        if (!response.ok) throw new Error(result.error ?? 'Request failed.');
-        // The readings router wraps operations as { operation }; the
-        // rewrap client expects the bare summary (issue #144 adapter fix).
-        if (result.operation !== undefined && !(result as { state?: unknown }).state) return result.operation as T;
-        return result as T;
-      },
-    };
   }
 
   function exportDecrypted(format: 'csv' | 'json') {
@@ -271,51 +234,38 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
     setPrintLoading(true);
     setPrintStatus('');
     try {
-      const token = await getApiToken();
-      if (!token) throw new Error('Your sign-in has expired.');
-      const response = await fetch(historySessionsPath(range, managerIdentityId), {
-        headers: { Authorization: 'Bearer ' + token },
-        cache: 'no-store',
+      // Print range derives from the shared full-window dataset; only a
+      // token is needed for the older-server per-session voids fallback.
+      const refreshed = shared.loaded
+        ? { sessions: shared.loaded, layouts: shared.layouts }
+        : await shared.refresh();
+      const inRange = refreshed.sessions.filter(({ record }) => {
+        const ms = Date.parse(record.hourSlot);
+        return ms >= range.fromMs && ms < range.toMs;
       });
-      const result = await response.json() as { sessions?: EncryptedSessionRecord[]; error?: string };
-      if (!response.ok || !Array.isArray(result.sessions)) throw new Error(result.error ?? 'Could not load encrypted sessions for the range.');
-      const decrypted = await decryptInChunks(result.sessions, async record => {
-        const payload = await decryptSession(record.envelope, privateKeyPem, managerIdentityId ? { managerIdentityId } : undefined);
-        return isSessionPayload(payload) && payload.hourSlot === record.hourSlot ? { record, payload } : null;
-      });
-      const valid = decrypted.filter((item): item is { record: EncryptedSessionRecord; payload: SessionPayload } => item !== null);
-      const inputs = await Promise.all(valid.map(async ({ record, payload }) => {
+      const needsToken = inRange.some(({ record }) => !Array.isArray(record.voids));
+      const token = needsToken ? await getApiToken() : null;
+      const inputs = await Promise.all(inRange.map(async ({ record, payload }) => {
         let voids: VoidAnnotation[] | undefined = record.voids;
         if (!Array.isArray(voids)) {
-          try {
-            const voidsResponse = await fetch(`/api/sessions/${record.id}/cells/voids`, { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' });
-            const voidsResult = await voidsResponse.json() as { voids?: VoidAnnotation[] };
-            voids = voidsResponse.ok && Array.isArray(voidsResult.voids) ? voidsResult.voids : [];
-          } catch { voids = []; }
+          if (!token) {
+            voids = [];
+          } else {
+            try {
+              const voidsResponse = await fetch(`/api/sessions/${record.id}/cells/voids`, { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' });
+              const voidsResult = await voidsResponse.json() as { voids?: VoidAnnotation[] };
+              voids = voidsResponse.ok && Array.isArray(voidsResult.voids) ? voidsResult.voids : [];
+            } catch { voids = []; }
+          }
         }
         return { sessionId: record.id, hourSlot: record.hourSlot, payload, voids: voidKeySet(voids) };
       }));
-      let effectiveLayouts = layouts;
-      let layoutNote = '';
-      if (effectiveLayouts.length === 0) {
-        try {
-          const loadedLayouts = await fetchDecryptedLayouts(makeApi(token), { privateKeyPem, managerIdentityId });
-          effectiveLayouts = loadedLayouts.layouts;
-          setLayouts(loadedLayouts.layouts);
-          if (loadedLayouts.failed > 0) layoutNote = ' ' + loadedLayouts.failed + ' layout version(s) could not be decrypted.';
-        } catch {
-          layoutNote = ' Layouts could not be loaded, so rows are shown by number only.';
-        }
-      }
-      const grids = buildDayGrids(inputs, effectiveLayouts, { fromDay: printFrom, toDay: printTo });
+      const grids = buildDayGrids(inputs, refreshed.layouts, { fromDay: printFrom, toDay: printTo });
       setPrintGrids(grids);
       setPrintRangeKey(`${printFrom}/${printTo}`);
-      const failed = result.sessions.length - valid.length;
       setPrintStatus(
-        (valid.length + ' of ' + result.sessions.length + ' sessions decrypted in range. ' +
-          grids.length + ' day' + (grids.length === 1 ? '' : 's') + ' ready to print or export.' +
-          (failed > 0 ? ' ' + failed + ' could not be decrypted; those cells show as not recorded.' : '')) +
-        layoutNote +
+        (inputs.length + ' sessions decrypted in range. ' +
+          grids.length + ' day' + (grids.length === 1 ? '' : 's') + ' ready to print or export.') +
         (clamped.clamped ? ' Range limited to 7 days inside the retained history.' : ''),
       );
     } catch (error) {
