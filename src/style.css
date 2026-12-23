@@ -1179,6 +1179,65 @@ button[type="submit"]:hover:not(:disabled) {
   gap: 0.65rem;
 }
 
+.load-progress {
+  display: block;
+  width: 12rem;
+  height: 0.4rem;
+  margin-top: 0.3rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 0.2rem;
+  overflow: hidden;
+  background: #fff;
+}
+
+.load-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--brand);
+}
+
+.backfill-section {
+  margin-top: 1rem;
+}
+
+.day-graph-note {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.export-dropdown {
+  position: relative;
+}
+
+.export-dropdown summary {
+  cursor: pointer;
+  padding: 0.45rem 0.8rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 0.4rem;
+  background: #fff;
+  font-weight: 600;
+}
+
+.export-menu {
+  position: absolute;
+  top: calc(100% + 0.3rem);
+  left: 0;
+  z-index: 20;
+  display: grid;
+  min-width: 8rem;
+  padding: 0.3rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 0.4rem;
+  background: #fff;
+  box-shadow: 0 0.5rem 1.5rem rgb(16 24 40 / 0.18);
+}
+
+.export-menu button {
+  border: none;
+  background: transparent;
+  text-align: left;
+}
+
 .history-chart {
   width: 100%;
   height: auto;
@@ -1569,6 +1628,52 @@ button[type="submit"]:hover:not(:disabled) {
   color: var(--danger);
   font-weight: 700;
   background: var(--danger-soft);
+}
+
+.manager-grid-cell-stack {
+  display: flex;
+  gap: 2px;
+  padding: 2px;
+}
+
+.manager-grid-table .manager-grid-cell-stack .manager-grid-cell {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 1.55rem;
+  padding: 0.12rem 0.3rem;
+  border-radius: 0.25rem;
+  font-size: 0.82rem;
+  white-space: nowrap;
+}
+
+.manager-grid-table .manager-grid-cell-temp {
+  color: #0f766e;
+  font-weight: 600;
+}
+
+.manager-grid-table .manager-grid-cell-product {
+  color: #92400e;
+  font-weight: 600;
+}
+
+.manager-grid-table .manager-grid-cell.is-voided {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.manager-grid-popup-pair {
+  display: flex;
+  gap: 1rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.manager-grid-popup-pair .is-temp {
+  color: #0f766e;
+}
+
+.manager-grid-popup-pair .is-product {
+  color: #92400e;
 }
 
 .manager-grid-popup {

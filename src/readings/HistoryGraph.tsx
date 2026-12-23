@@ -4,7 +4,6 @@ import {
   HISTORY_RETENTION_DAYS,
   buildRowSeries,
   clampHistoryRange,
-  dateRangeToMs,
   formatUtcDateInput,
   historyRetentionStartMs,
   rankRowSeries,
@@ -16,6 +15,7 @@ import {
   type GraphSession,
   type RowSeries,
 } from './history-graph';
+import { formatLocalDateTime, localDateRangeToMs, localDayKey } from './day-graph';
 import { resolveRowDoor } from './layouts';
 import { unitTypeForDoor, type DoorIdResolver, type UnitTypesConfig } from './unit-types';
 import { useSharedSessions, type SharedSessions } from './shared-sessions';
@@ -31,19 +31,18 @@ const MINI_PAD = { left: 30, right: 8, top: 8, bottom: 18 };
 const TEMP_COLOR = '#0f766e';
 const PRODUCT_COLOR = '#b45309';
 const THRESHOLD_COLOR = '#b42318';
-const DAY_MS = 24 * 60 * 60 * 1000;
 
-function utcTodayMs(): number {
-  const now = new Date();
-  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+function localDayLabel(ms: number): string {
+  return localDayKey(new Date(ms).toISOString()) ?? formatUtcDateInput(ms);
 }
 
-/** Preset ending today (UTC) spanning the given number of days. */
+/** Preset ending today (local) spanning the given number of days. */
 function presetDates(days: number): { from: string; to: string } {
-  const toMs = utcTodayMs();
+  const today = new Date();
+  const from = new Date(today.getFullYear(), today.getMonth(), today.getDate() - (days - 1));
   return {
-    from: formatUtcDateInput(toMs - (days - 1) * DAY_MS),
-    to: formatUtcDateInput(toMs),
+    from: localDayKey(from.toISOString()) ?? formatUtcDateInput(from.getTime()),
+    to: localDayKey(today.toISOString()) ?? formatUtcDateInput(today.getTime()),
   };
 }
 
@@ -210,7 +209,7 @@ function HistoryDetailChart({ series, thresholds, range }: {
   const baselineY = CHART_HEIGHT - PAD.bottom - 7;
   const cursorTemp = cursorMs !== null ? tempByTime.get(cursorMs) : undefined;
   const cursorProduct = cursorMs !== null ? productByTime.get(cursorMs) : undefined;
-  const cursorLabel = cursorMs !== null ? `${formatUtcDateInput(cursorMs)} ${new Date(cursorMs).toISOString().slice(11, 16)}` : '';
+  const cursorLabel = cursorMs !== null ? formatLocalDateTime(cursorMs) : '';
   const cursorLabelX = cursorMs !== null
     ? Math.min(Math.max(x(cursorMs), PAD.left + 46), CHART_WIDTH - PAD.right - 46)
     : 0;
@@ -249,7 +248,7 @@ function HistoryDetailChart({ series, thresholds, range }: {
         if (!hasMissingBetween) return null;
         return (
           <g key={`${keyPrefix}-missed-${index}`}>
-            <title>{`${label} missed — no recording between ${formatUtcDateInput(previous.tMs)} ${new Date(previous.tMs).toISOString().slice(11, 16)} and ${formatUtcDateInput(next.tMs)} ${new Date(next.tMs).toISOString().slice(11, 16)}`}</title>
+            <title>{`${label} missed — no recording between ${formatLocalDateTime(previous.tMs)} and ${formatLocalDateTime(next.tMs)}`}</title>
             <line x1={x(previous.tMs)} y1={y(previous.value as number)} x2={x(next.tMs)} y2={y(next.value as number)} stroke="#98a2b3" strokeWidth={1.4} strokeDasharray="2 4" strokeLinecap="round" />
             <line x1={x(previous.tMs)} y1={y(previous.value as number)} x2={x(next.tMs)} y2={y(next.value as number)} stroke="transparent" strokeWidth={12} />
           </g>
@@ -274,7 +273,7 @@ function HistoryDetailChart({ series, thresholds, range }: {
         className="history-chart"
         viewBox={`0 0 ${CHART_WIDTH} ${CHART_HEIGHT}`}
         role="img"
-        aria-label={`History graph for row ${series.rowNumber} from ${formatUtcDateInput(range.fromMs)} to ${formatUtcDateInput(range.toMs)}. Click or drag to snap a cursor to the nearest record.`}
+        aria-label={`History graph for row ${series.rowNumber} from ${localDayLabel(range.fromMs)} to ${localDayLabel(range.toMs)}. Click or drag to snap a cursor to the nearest record.`}
         style={{ cursor: 'crosshair', touchAction: 'none', userSelect: 'none', WebkitUserSelect: 'none' }}
         onPointerDown={onChartPointer}
         onPointerMove={onChartPointer}
@@ -324,12 +323,12 @@ function HistoryDetailChart({ series, thresholds, range }: {
         )}
         <text x={4} y={PAD.top + 4} fontSize={11} fill="#536178">{bounds.max.toFixed(1)} °C</text>
         <text x={4} y={CHART_HEIGHT - PAD.bottom + 4} fontSize={11} fill="#536178">{bounds.min.toFixed(1)} °C</text>
-        <text x={PAD.left} y={CHART_HEIGHT - 8} fontSize={11} fill="#536178">{formatUtcDateInput(range.fromMs)}</text>
-        <text x={CHART_WIDTH - PAD.right} y={CHART_HEIGHT - 8} fontSize={11} fill="#536178" textAnchor="end">{formatUtcDateInput(range.toMs - 1)}</text>
+        <text x={PAD.left} y={CHART_HEIGHT - 8} fontSize={11} fill="#536178">{localDayLabel(range.fromMs)}</text>
+        <text x={CHART_WIDTH - PAD.right} y={CHART_HEIGHT - 8} fontSize={11} fill="#536178" textAnchor="end">{localDayLabel(range.toMs - 1)}</text>
       </svg>
       {cursorMs !== null && (
         <p className="history-cursor-readout" role="status">
-          {`${cursorLabel} UTC · Unit: ${describePoint(cursorTemp)} · Product: ${describePoint(cursorProduct)}`}
+          {`${cursorLabel} · Unit: ${describePoint(cursorTemp)} · Product: ${describePoint(cursorProduct)}`}
         </p>
       )}
     </div>
@@ -354,7 +353,7 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
   const [activePreset, setActivePreset] = React.useState<number | null>(7);
   const [appliedRange, setAppliedRange] = React.useState(() => {
     const preset = presetDates(7);
-    const requested = dateRangeToMs(preset.from, preset.to);
+    const requested = localDateRangeToMs(preset.from, preset.to);
     return requested
       ? clampHistoryRange(requested.fromMs, requested.toMs, Date.now())
       : { fromMs: historyRetentionStartMs(Date.now()), toMs: Date.now(), clamped: false };
@@ -417,7 +416,7 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
   const hasSwingRanked = ranked.some(rank => rank.worstMargin === null && rank.span !== null);
 
   function applyRange(from: string, to: string): boolean {
-    const requested = dateRangeToMs(from, to);
+    const requested = localDateRangeToMs(from, to);
     if (!requested) {
       setRangeError('Choose a valid date range with the from date on or before the to date.');
       return false;
@@ -493,7 +492,7 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
       {rangedSessions.length > 0 && selectedSeries && (
         <>
           <p>
-            {`${crossedCount} of 50 rows crossed an upper limit in this range (${mode} view, ${formatUtcDateInput(appliedRange.fromMs)} to ${formatUtcDateInput(appliedRange.toMs - 1)}).`}
+            {`${crossedCount} of 50 rows crossed an upper limit in this range (${mode} view, ${localDayLabel(appliedRange.fromMs)} to ${localDayLabel(appliedRange.toMs - 1)}).`}
             {' '}
             {fieldSummary('Unit', selectedSeries.temp, mode)}
             {' · '}

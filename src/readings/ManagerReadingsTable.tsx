@@ -10,6 +10,7 @@ import {
 } from './voiding';
 import { countOutOfRangeReadings, highlightForRow, type DoorIdResolver, type UnitTypesConfig } from './unit-types';
 import { selectionRectangle, shouldStartCellDrag, type CellCoordinate } from './manager-readings-table';
+import { localDayKey } from './day-graph';
 
 export type ManagerTableSession = {
   record: {
@@ -27,10 +28,8 @@ export type ManagerTableSession = {
 
 type Props = {
   sessions: ManagerTableSession[];
-  field: ReadingField;
   day: string;
   onDayChange: (day: string) => void;
-  onFieldChange: (field: ReadingField) => void;
   voidsBySession: Record<string, VoidAnnotation[]>;
   auditByCell: Record<string, VoidAuditEntry[]>;
   busyCell: string;
@@ -51,7 +50,7 @@ export function ManagerReadingsTable(props: Props) {
   const gesture = React.useRef<{ pointerId: number; start: CellCoordinate; x: number; y: number; dragging: boolean; additive: boolean } | null>(null);
   const scrollRef = React.useRef<HTMLDivElement>(null);
 
-  const sessions = React.useMemo(() => props.sessions.filter(session => session.record.hourSlot.slice(0, 10) === props.day).sort((a, b) =>
+  const sessions = React.useMemo(() => props.sessions.filter(session => localDayKey(session.record.hourSlot) === props.day).sort((a, b) =>
     a.record.hourSlot.localeCompare(b.record.hourSlot) || a.record.id.localeCompare(b.record.id),
   ), [props.sessions, props.day]);
 
@@ -87,17 +86,19 @@ export function ManagerReadingsTable(props: Props) {
   };
   const daySummary = sessions.reduce((summary, { record, payload }) => {
     const voids = voidSet(record.id);
-    const fieldSummary = summarizeSession(payload, voids)[props.field];
+    const both = summarizeSession(payload, voids);
     return {
-      total: summary.total + (fieldSummary.average ?? 0) * fieldSummary.counted,
-      counted: summary.counted + fieldSummary.counted,
-      voided: summary.voided + fieldSummary.voidedValues,
-      empty: summary.empty + fieldSummary.empty,
+      tempTotal: summary.tempTotal + (both.temp.average ?? 0) * both.temp.counted,
+      tempCounted: summary.tempCounted + both.temp.counted,
+      productTotal: summary.productTotal + (both.product.average ?? 0) * both.product.counted,
+      productCounted: summary.productCounted + both.product.counted,
+      voided: summary.voided + both.temp.voidedValues + both.product.voidedValues,
+      empty: summary.empty + both.temp.empty + both.product.empty,
       outOfRange: summary.outOfRange + (props.unitTypesConfig
         ? countOutOfRangeReadings(payload, props.unitTypesConfig, props.resolveDoorId ?? (() => undefined), voids)
         : 0),
     };
-  }, { total: 0, counted: 0, voided: 0, empty: 0, outOfRange: 0 });
+  }, { tempTotal: 0, tempCounted: 0, productTotal: 0, productCounted: 0, voided: 0, empty: 0, outOfRange: 0 });
   const selectedFinalizedCells = selectedItems.filter(item =>
     item.session.record.recordingStatus === 'finalized',
   );
@@ -116,10 +117,18 @@ export function ManagerReadingsTable(props: Props) {
     const next = new Set<string>();
     for (const { row, column } of selectionRectangle(start, end)) {
       const session = columns[column]?.session;
-      if (session) next.add(cellId(session.record.id, row, props.field));
+      if (session) {
+        next.add(cellId(session.record.id, row, 'temp'));
+        next.add(cellId(session.record.id, row, 'product'));
+      }
     }
     setSelected(next);
     setPopup(null);
+  }
+
+  function fieldAt(clientX: number, clientY: number): ReadingField | null {
+    const field = document.elementFromPoint(clientX, clientY)?.closest<HTMLElement>('[data-field]')?.dataset.field;
+    return field === 'temp' || field === 'product' ? field : null;
   }
 
   function showCellPopup(key: string) {
@@ -172,12 +181,17 @@ export function ManagerReadingsTable(props: Props) {
     if (!current.dragging && end) {
       const session = columns[end.column]?.session;
       if (session) {
-        const key = cellId(session.record.id, end.row, props.field);
+        const hitField = fieldAt(event.clientX, event.clientY);
+        const keys = hitField
+          ? [cellId(session.record.id, end.row, hitField)]
+          : [cellId(session.record.id, end.row, 'temp'), cellId(session.record.id, end.row, 'product')];
         const next = current.additive ? new Set(selected) : new Set<string>();
-        if (current.additive && next.has(key)) next.delete(key);
-        else next.add(key);
+        for (const key of keys) {
+          if (current.additive && next.has(key)) next.delete(key);
+          else next.add(key);
+        }
         setSelected(next);
-        if (next.size === 1 && next.has(key)) showCellPopup(key);
+        if (keys.length === 1 && next.size === 1 && next.has(keys[0])) showCellPopup(keys[0]);
         else setPopup(null);
       }
     } else if (end) {
@@ -202,7 +216,7 @@ export function ManagerReadingsTable(props: Props) {
   const popupSession = popup ? selectedItems.find(item => item.key === popup.key)?.session : undefined;
   const popupItem = popup ? selectedItems.find(item => item.key === popup.key) : undefined;
   const popupRow = popupItem?.session.payload.rows.find(row => row.number === popupItem.row);
-  const popupCell = popupRow?.[props.field];
+  const popupCell = popupItem ? popupRow?.[popupItem.field] : undefined;
   const popupVoided = popupItem ? isVoided(voidSet(popupItem.session.record.id), popupItem.row, popupItem.field) : false;
   const popupAuditKey = popupItem ? `${popupItem.session.record.id}:${cellKey(popupItem.row, popupItem.field)}` : '';
   const popupAudit = popupItem ? props.auditByCell[popupAuditKey] : undefined;
@@ -210,7 +224,7 @@ export function ManagerReadingsTable(props: Props) {
   React.useEffect(() => {
     setSelected(new Set());
     setPopup(null);
-  }, [props.day, props.field, props.sessions]);
+  }, [props.day, props.sessions]);
 
   React.useEffect(() => {
     if (popupItem) void props.onAudit(popupItem.session.record.id, popupItem.row, popupItem.field);
@@ -223,18 +237,13 @@ export function ManagerReadingsTable(props: Props) {
           Day
           <input type="date" value={props.day} onChange={event => { setSelected(new Set()); setPopup(null); props.onDayChange(event.target.value); }} />
         </label>
-        <label>
-          Measurement
-          <select value={props.field} onChange={event => { setSelected(new Set()); setPopup(null); props.onFieldChange(event.target.value as ReadingField); }}>
-            <option value="temp">Unit temperature</option>
-            <option value="product">Product temperature</option>
-          </select>
-        </label>
-        <span className="manager-grid-hint">Click to select · Ctrl/Cmd-click to add · Drag to select a rectangle</span>
+        <span className="manager-grid-hint">Teal = unit · Amber = product · Click a value to select it · Ctrl/Cmd-click to add · Drag to select a rectangle (both values)</span>
       </div>
       <p className="manager-grid-summary">
-        {props.field === 'temp' ? 'Unit temperature' : 'Product temperature'} · Average: {daySummary.counted ? (daySummary.total / daySummary.counted).toFixed(1) + ' °C' : 'no counted readings'}
-        {' · '}{daySummary.counted} counted · {daySummary.voided} voided excluded · {daySummary.empty} empty
+        {`Unit average: ${daySummary.tempCounted ? (daySummary.tempTotal / daySummary.tempCounted).toFixed(1) + ' °C' : 'no counted readings'}`}
+        {' · '}
+        {`Product average: ${daySummary.productCounted ? (daySummary.productTotal / daySummary.productCounted).toFixed(1) + ' °C' : 'no counted readings'}`}
+        {' · '}{daySummary.tempCounted + daySummary.productCounted} counted · {daySummary.voided} voided excluded · {daySummary.empty} empty
         {props.unitTypesConfig ? ` · ${daySummary.outOfRange} out of range` : ''}
       </p>
       <div className="manager-grid-toolbar" role="toolbar" aria-label="Selected cell actions">
@@ -276,37 +285,45 @@ export function ManagerReadingsTable(props: Props) {
                   }
                   const { record, payload } = session;
                   const row = payload.rows.find(item => item.number === rowNumber);
-                  const cell = row?.[props.field];
-                  const voided = isVoided(voidSet(record.id), rowNumber, props.field);
-                  const key = cellId(record.id, rowNumber, props.field);
-                  const isSelected = selected.has(key);
-                  const value = cell?.state === 'value' ? `${cell.value?.toFixed(1)}°` : cell?.state === 'empty' ? 'Empty' : '';
-                  const outOfRange = props.unitTypesConfig && cell
-                    ? highlightForRow(props.unitTypesConfig, props.resolveDoorId ?? (() => undefined), rowNumber, payload.hourSlot, props.field, cell, voided) === 'out-of-range'
-                    : false;
                   return (
                     <td key={record.id} data-table-row={rowNumber} data-table-column={column}>
-                      <button
-                        ref={element => { if (element) cellElements.current.set(key, element); else cellElements.current.delete(key); }}
-                        type="button"
-                        className={['manager-grid-cell', voided ? 'is-voided' : '', isSelected ? 'is-selected' : '', outOfRange ? 'is-out-of-range' : ''].filter(Boolean).join(' ')}
-                        data-table-row={rowNumber}
-                        data-table-column={column}
-                        aria-label={`Row ${rowNumber}, ${new Date(record.hourSlot).toLocaleString()}, ${props.field}, ${value || 'not recorded'}${voided ? ', voided' : ''}`}
-                        aria-pressed={isSelected}
-                        title={voided ? 'Voided · excluded from calculations' : cell?.state === 'empty' ? 'Explicitly marked empty' : undefined}
-                        onClick={event => {
-                          if (event.detail !== 0) return;
-                          const next = event.ctrlKey || event.metaKey ? new Set(selected) : new Set<string>();
-                          if (next.has(key)) next.delete(key);
-                          else next.add(key);
-                          setSelected(next);
-                          if (next.size === 1 && next.has(key)) showCellPopup(key);
-                          else setPopup(null);
-                        }}
-                      >
-                        {value}
-                      </button>
+                      <div className="manager-grid-cell-stack">
+                        {(['temp', 'product'] as const).map(field => {
+                          const cell = row?.[field];
+                          const voided = isVoided(voidSet(record.id), rowNumber, field);
+                          const key = cellId(record.id, rowNumber, field);
+                          const isSelected = selected.has(key);
+                          const value = cell?.state === 'value' ? `${cell.value?.toFixed(1)}°` : cell?.state === 'empty' ? 'Empty' : '—';
+                          const outOfRange = props.unitTypesConfig && cell
+                            ? highlightForRow(props.unitTypesConfig, props.resolveDoorId ?? (() => undefined), rowNumber, payload.hourSlot, field, cell, voided) === 'out-of-range'
+                            : false;
+                          return (
+                            <button
+                              key={field}
+                              ref={element => { if (element) cellElements.current.set(key, element); else cellElements.current.delete(key); }}
+                              type="button"
+                              className={['manager-grid-cell', field === 'temp' ? 'manager-grid-cell-temp' : 'manager-grid-cell-product', voided ? 'is-voided' : '', isSelected ? 'is-selected' : '', outOfRange ? 'is-out-of-range' : ''].filter(Boolean).join(' ')}
+                              data-table-row={rowNumber}
+                              data-table-column={column}
+                              data-field={field}
+                              aria-label={`Row ${rowNumber}, ${new Date(record.hourSlot).toLocaleString()}, ${field}, ${cell?.state === 'value' || cell?.state === 'empty' ? value : 'not recorded'}${voided ? ', voided' : ''}`}
+                              aria-pressed={isSelected}
+                              title={voided ? 'Voided · excluded from calculations' : cell?.state === 'empty' ? 'Explicitly marked empty' : undefined}
+                              onClick={event => {
+                                if (event.detail !== 0) return;
+                                const next = event.ctrlKey || event.metaKey ? new Set(selected) : new Set<string>();
+                                if (next.has(key)) next.delete(key);
+                                else next.add(key);
+                                setSelected(next);
+                                if (next.size === 1 && next.has(key)) showCellPopup(key);
+                                else setPopup(null);
+                              }}
+                            >
+                              {value}
+                            </button>
+                          );
+                        })}
+                      </div>
                     </td>
                   );
                 })}
@@ -323,8 +340,14 @@ export function ManagerReadingsTable(props: Props) {
             <button type="button" onClick={() => setPopup(null)} aria-label="Close details">×</button>
           </div>
           <div className="manager-grid-popup-value">{popupCell.state === 'value' ? `${popupCell.value?.toFixed(1)} °C` : popupCell.state === 'empty' ? 'Empty' : 'Not recorded'}</div>
+          {popupRow && (
+            <div className="manager-grid-popup-pair">
+              <span className="is-temp">{`Unit: ${popupRow.temp.state === 'value' ? `${popupRow.temp.value?.toFixed(1)} °C` : popupRow.temp.state === 'empty' ? 'Empty' : 'Not recorded'}`}</span>
+              <span className="is-product">{`Product: ${popupRow.product.state === 'value' ? `${popupRow.product.value?.toFixed(1)} °C` : popupRow.product.state === 'empty' ? 'Empty' : 'Not recorded'}`}</span>
+            </div>
+          )}
           <dl>
-            <div><dt>Measurement</dt><dd>{props.field === 'temp' ? 'Unit temperature' : 'Product temperature'}</dd></div>
+            <div><dt>Measurement</dt><dd>{popupItem.field === 'temp' ? 'Unit temperature' : 'Product temperature'}</dd></div>
             <div><dt>Recorded at</dt><dd>{popupCell.history.at(-1)?.recordedAt ? new Date(popupCell.history.at(-1)!.recordedAt).toLocaleString() : 'No reading recorded'}</dd></div>
             <div><dt>Recorder</dt><dd>{popupSession.record.accountId}</dd></div>
             <div><dt>Device</dt><dd>{popupSession.record.deviceId}</dd></div>
