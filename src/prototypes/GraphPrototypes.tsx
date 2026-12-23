@@ -141,10 +141,10 @@ function DetailChart({ doorSlice, slice }: { doorSlice: PrototypeDoorSlice; slic
         ))}
         {tempRuns.map((run, index) => run.length === 1
           ? <circle key={`temp-single-${index}`} cx={xFor(run[0].tMs, slice.fromMs, slice.toMs, DETAIL_WIDTH, DETAIL_PAD)} cy={yFor(run[0].value as number, bounds, DETAIL_HEIGHT, DETAIL_PAD)} r={2.5} fill={TEMP_COLOR} />
-          : <polyline key={`temp-run-${index}`} fill="none" stroke={TEMP_COLOR} strokeWidth={2} strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, DETAIL_WIDTH, DETAIL_PAD, DETAIL_HEIGHT)[0]} />)}
+          : <polyline key={`temp-run-${index}`} fill="none" stroke={TEMP_COLOR} strokeWidth={1.2} strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, DETAIL_WIDTH, DETAIL_PAD, DETAIL_HEIGHT)[0]} />)}
         {productRuns.map((run, index) => run.length === 1
           ? <circle key={`product-single-${index}`} cx={xFor(run[0].tMs, slice.fromMs, slice.toMs, DETAIL_WIDTH, DETAIL_PAD)} cy={yFor(run[0].value as number, bounds, DETAIL_HEIGHT, DETAIL_PAD)} r={2.5} fill={PRODUCT_COLOR} />
-          : <polyline key={`product-run-${index}`} fill="none" stroke={PRODUCT_COLOR} strokeWidth={2} strokeDasharray="5 3" strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, DETAIL_WIDTH, DETAIL_PAD, DETAIL_HEIGHT)[0]} />)}
+          : <polyline key={`product-run-${index}`} fill="none" stroke={PRODUCT_COLOR} strokeWidth={1.2} strokeDasharray="5 3" strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, DETAIL_WIDTH, DETAIL_PAD, DETAIL_HEIGHT)[0]} />)}
         {markers(doorSlice.temp, TEMP_COLOR, 'Unit temp', 'temp')}
         {markers(doorSlice.product, PRODUCT_COLOR, 'Product temp', 'product')}
         {excursionDots(doorSlice.temp, doorSlice.door.thresholdTemp, 'temp')}
@@ -289,10 +289,10 @@ function MiniChart({ doorSlice, slice }: { doorSlice: PrototypeDoorSlice; slice:
       <line x1={MINI_PAD.left} x2={MINI_WIDTH - MINI_PAD.right} y1={yFor(doorSlice.door.thresholdTemp, bounds, MINI_HEIGHT, MINI_PAD)} y2={yFor(doorSlice.door.thresholdTemp, bounds, MINI_HEIGHT, MINI_PAD)} stroke={THRESHOLD_COLOR} strokeWidth={1} strokeDasharray="4 3" opacity={0.6} />
       {tempRuns.map((run, index) => run.length === 1
         ? <circle key={`mini-temp-${index}`} cx={xFor(run[0].tMs, slice.fromMs, slice.toMs, MINI_WIDTH, MINI_PAD)} cy={yFor(run[0].value as number, bounds, MINI_HEIGHT, MINI_PAD)} r={1.8} fill={TEMP_COLOR} />
-        : <polyline key={`mini-temp-run-${index}`} fill="none" stroke={TEMP_COLOR} strokeWidth={1.6} strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, MINI_WIDTH, MINI_PAD, MINI_HEIGHT)[0]} />)}
+        : <polyline key={`mini-temp-run-${index}`} fill="none" stroke={TEMP_COLOR} strokeWidth={1} strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, MINI_WIDTH, MINI_PAD, MINI_HEIGHT)[0]} />)}
       {productRuns.map((run, index) => run.length === 1
         ? <circle key={`mini-product-${index}`} cx={xFor(run[0].tMs, slice.fromMs, slice.toMs, MINI_WIDTH, MINI_PAD)} cy={yFor(run[0].value as number, bounds, MINI_HEIGHT, MINI_PAD)} r={1.8} fill={PRODUCT_COLOR} />
-        : <polyline key={`mini-product-run-${index}`} fill="none" stroke={PRODUCT_COLOR} strokeWidth={1.6} strokeDasharray="4 3" strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, MINI_WIDTH, MINI_PAD, MINI_HEIGHT)[0]} />)}
+        : <polyline key={`mini-product-run-${index}`} fill="none" stroke={PRODUCT_COLOR} strokeWidth={1} strokeDasharray="4 3" strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, MINI_WIDTH, MINI_PAD, MINI_HEIGHT)[0]} />)}
       <text x={2} y={MINI_PAD.top + 3} fontSize={9} fill="#536178">{bounds.max.toFixed(0)}°</text>
       <text x={2} y={MINI_HEIGHT - MINI_PAD.bottom + 3} fontSize={9} fill="#536178">{bounds.min.toFixed(0)}°</text>
     </svg>
@@ -396,7 +396,7 @@ function OverviewDetailView({
         <svg className="proto-chart" viewBox={`0 0 ${OVERVIEW_WIDTH} ${OVERVIEW_HEIGHT}`} role="img" aria-label={`Fleet overview band for unit temperature over ${slice.days} days with excursion markers`}>
           <rect x={OVERVIEW_PAD.left} y={OVERVIEW_PAD.top} width={OVERVIEW_WIDTH - OVERVIEW_PAD.left - OVERVIEW_PAD.right} height={OVERVIEW_HEIGHT - OVERVIEW_PAD.top - OVERVIEW_PAD.bottom} fill="#f7f8fa" stroke="#dce2e8" />
           <polygon points={bandPoints} fill="#16758a" opacity={0.22} />
-          {meanPoints && <polyline fill="none" stroke="#16758a" strokeWidth={2} strokeLinejoin="round" points={meanPoints} />}
+          {meanPoints && <polyline fill="none" stroke="#16758a" strokeWidth={1.2} strokeLinejoin="round" points={meanPoints} />}
           {[-14, 7].map(threshold => (
             <line key={threshold} x1={OVERVIEW_PAD.left} x2={OVERVIEW_WIDTH - OVERVIEW_PAD.right} y1={yFor(threshold, bounds, OVERVIEW_HEIGHT, OVERVIEW_PAD)} y2={yFor(threshold, bounds, OVERVIEW_HEIGHT, OVERVIEW_PAD)} stroke={THRESHOLD_COLOR} strokeWidth={1.2} strokeDasharray="6 4" />
           ))}
@@ -508,10 +508,10 @@ function MultiRowLineView({
                 <g key={doorSlice.door.rowNumber}>
                   {tempRuns.map((run, index) => run.length === 1
                     ? <circle key={`multi-temp-single-${index}`} cx={xFor(run[0].tMs, slice.fromMs, slice.toMs, DETAIL_WIDTH, DETAIL_PAD)} cy={yFor(run[0].value as number, bounds, DETAIL_HEIGHT, DETAIL_PAD)} r={2.5} fill={color} />
-                    : <polyline key={`multi-temp-run-${index}`} fill="none" stroke={color} strokeWidth={2} strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, DETAIL_WIDTH, DETAIL_PAD, DETAIL_HEIGHT)[0]} />)}
+                    : <polyline key={`multi-temp-run-${index}`} fill="none" stroke={color} strokeWidth={1.2} strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, DETAIL_WIDTH, DETAIL_PAD, DETAIL_HEIGHT)[0]} />)}
                   {productRuns.map((run, index) => run.length === 1
                     ? <circle key={`multi-product-single-${index}`} cx={xFor(run[0].tMs, slice.fromMs, slice.toMs, DETAIL_WIDTH, DETAIL_PAD)} cy={yFor(run[0].value as number, bounds, DETAIL_HEIGHT, DETAIL_PAD)} r={2.5} fill={color} />
-                    : <polyline key={`multi-product-run-${index}`} fill="none" stroke={color} strokeWidth={1.6} strokeDasharray="5 3" strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, DETAIL_WIDTH, DETAIL_PAD, DETAIL_HEIGHT)[0]} />)}
+                    : <polyline key={`multi-product-run-${index}`} fill="none" stroke={color} strokeWidth={1} strokeDasharray="5 3" strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, DETAIL_WIDTH, DETAIL_PAD, DETAIL_HEIGHT)[0]} />)}
                 </g>
               );
             })}
@@ -560,16 +560,24 @@ function RankedMiniChart({ doorSlice, slice }: { doorSlice: PrototypeDoorSlice; 
       <line x1={MINI_PAD.left} x2={MINI_WIDTH - MINI_PAD.right} y1={y(doorSlice.door.thresholdProduct)} y2={y(doorSlice.door.thresholdProduct)} stroke={PRODUCT_COLOR} strokeWidth={1.4} strokeDasharray="2 3" strokeLinecap="round" opacity={0.75} />
       {tempRuns.map((run, index) => run.length === 1
         ? <circle key={`rmini-temp-${index}`} cx={x(run[0].tMs)} cy={y(run[0].value as number)} r={2.2} fill={TEMP_COLOR} />
-        : <polyline key={`rmini-temp-run-${index}`} fill="none" stroke={TEMP_COLOR} strokeWidth={1.6} strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, MINI_WIDTH, MINI_PAD, MINI_HEIGHT)[0]} />)}
+        : <polyline key={`rmini-temp-run-${index}`} fill="none" stroke={TEMP_COLOR} strokeWidth={1} strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, MINI_WIDTH, MINI_PAD, MINI_HEIGHT)[0]} />)}
       {productRuns.map((run, index) => run.length === 1
         ? <circle key={`rmini-product-${index}`} cx={x(run[0].tMs)} cy={y(run[0].value as number)} r={2.2} fill={PRODUCT_COLOR} />
-        : <polyline key={`rmini-product-run-${index}`} fill="none" stroke={PRODUCT_COLOR} strokeWidth={1.6} strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, MINI_WIDTH, MINI_PAD, MINI_HEIGHT)[0]} />)}
+        : <polyline key={`rmini-product-run-${index}`} fill="none" stroke={PRODUCT_COLOR} strokeWidth={1} strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, MINI_WIDTH, MINI_PAD, MINI_HEIGHT)[0]} />)}
       {excursionDots(doorSlice.temp, doorSlice.door.thresholdTemp, 'temp')}
       {excursionDots(doorSlice.product, doorSlice.door.thresholdProduct, 'product')}
       <text x={2} y={MINI_PAD.top + 3} fontSize={9} fill="#536178">{bounds.max.toFixed(0)}°</text>
       <text x={2} y={MINI_HEIGHT - MINI_PAD.bottom + 3} fontSize={9} fill="#536178">{bounds.min.toFixed(0)}°</text>
     </svg>
   );
+}
+
+function describeCursorPoint(point: PrototypePoint | undefined): string {
+  if (!point) return 'no record';
+  if (point.kind === 'value' && point.value !== null) return `${point.value.toFixed(1)} °C`;
+  if (point.kind === 'voided') return `${point.value?.toFixed(1)} °C (voided)`;
+  if (point.kind === 'empty') return 'empty';
+  return 'missed';
 }
 
 function marginLabel(worstMargin: number | null): string {
@@ -705,10 +713,44 @@ function RankedDetailChart({ doorSlice, slice }: { doorSlice: PrototypeDoorSlice
   const tempRuns = React.useMemo(() => splitCountedRuns(downsamplePoints(doorSlice.temp, 360)), [doorSlice]);
   const productRuns = React.useMemo(() => splitCountedRuns(downsamplePoints(doorSlice.product, 360)), [doorSlice]);
   const summary = React.useMemo(() => summarizeDoor(doorSlice), [doorSlice]);
+  const [cursorMs, setCursorMs] = React.useState<number | null>(null);
+  const tempByTime = React.useMemo(() => new Map(doorSlice.temp.map(point => [point.tMs, point])), [doorSlice]);
+  const productByTime = React.useMemo(() => new Map(doorSlice.product.map(point => [point.tMs, point])), [doorSlice]);
+  const recordTimes = React.useMemo(() => {
+    const times = new Set<number>();
+    for (const point of doorSlice.temp) times.add(point.tMs);
+    for (const point of doorSlice.product) times.add(point.tMs);
+    return [...times].sort((a, b) => a - b);
+  }, [doorSlice]);
   if (!bounds) return <p>No numeric readings for {doorSlice.door.label} in this range.</p>;
   const x = (tMs: number) => xFor(tMs, slice.fromMs, slice.toMs, DETAIL_WIDTH, DETAIL_PAD);
   const y = (value: number) => yFor(value, bounds, DETAIL_HEIGHT, DETAIL_PAD);
   const baselineY = DETAIL_HEIGHT - DETAIL_PAD.bottom - 7;
+  const cursorTemp = cursorMs !== null ? tempByTime.get(cursorMs) : undefined;
+  const cursorProduct = cursorMs !== null ? productByTime.get(cursorMs) : undefined;
+  const cursorLabel = cursorMs !== null ? `${formatDay(cursorMs)} ${new Date(cursorMs).toISOString().slice(11, 16)}` : '';
+  const cursorLabelX = cursorMs !== null
+    ? Math.min(Math.max(x(cursorMs), DETAIL_PAD.left + 46), DETAIL_WIDTH - DETAIL_PAD.right - 46)
+    : 0;
+
+  const onChartPointer = (event: React.PointerEvent<SVGSVGElement>) => {
+    if (event.type === 'pointermove' && event.buttons !== 1) return;
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (!rect.width || recordTimes.length === 0) return;
+    const svgX = (event.clientX - rect.left) * (DETAIL_WIDTH / rect.width);
+    const plotWidth = DETAIL_WIDTH - DETAIL_PAD.left - DETAIL_PAD.right;
+    const clampedX = Math.min(Math.max(svgX, DETAIL_PAD.left), DETAIL_PAD.left + plotWidth);
+    const targetMs = slice.fromMs + ((clampedX - DETAIL_PAD.left) / plotWidth) * (slice.toMs - slice.fromMs);
+    let low = 0;
+    let high = recordTimes.length - 1;
+    while (low < high) {
+      const mid = Math.floor((low + high) / 2);
+      if (recordTimes[mid] < targetMs) low = mid + 1; else high = mid;
+    }
+    const after = recordTimes[low];
+    const before = recordTimes[Math.max(0, low - 1)];
+    setCursorMs(Math.abs(after - targetMs) < Math.abs(targetMs - before) ? after : before);
+  };
 
   const renderField = (runs: PrototypePoint[][], threshold: number, color: string, fieldKey: string, label: string) => (
     <g key={fieldKey}>
@@ -717,7 +759,7 @@ function RankedDetailChart({ doorSlice, slice }: { doorSlice: PrototypeDoorSlice
       ))}
       {runs.map((run, index) => run.length === 1
         ? <circle key={`${fieldKey}-single-${index}`} cx={x(run[0].tMs)} cy={y(run[0].value as number)} r={3.5} fill={color}><title>{`${label} single reading surrounded by empty/missed`}</title></circle>
-        : <polyline key={`${fieldKey}-run-${index}`} fill="none" stroke={color} strokeWidth={2.2} strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, DETAIL_WIDTH, DETAIL_PAD, DETAIL_HEIGHT)[0]} />)}
+        : <polyline key={`${fieldKey}-run-${index}`} fill="none" stroke={color} strokeWidth={1.3} strokeLinejoin="round" points={polylinePoints([run], slice.fromMs, slice.toMs, bounds, DETAIL_WIDTH, DETAIL_PAD, DETAIL_HEIGHT)[0]} />)}
       {runs.slice(1).map((run, index) => {
         const previous = runs[index][runs[index].length - 1];
         const next = run[0];
@@ -745,7 +787,7 @@ function RankedDetailChart({ doorSlice, slice }: { doorSlice: PrototypeDoorSlice
 
   return (
     <div>
-      <svg className="proto-chart" viewBox={`0 0 ${DETAIL_WIDTH} ${DETAIL_HEIGHT}`} role="img" aria-label={`Ranked detail for ${doorSlice.door.label}: solid unit and product lines, red shading above thresholds, over ${slice.days} days`}>
+      <svg className="proto-chart" viewBox={`0 0 ${DETAIL_WIDTH} ${DETAIL_HEIGHT}`} role="img" aria-label={`Ranked detail for ${doorSlice.door.label}: solid unit and product lines, red shading above thresholds, over ${slice.days} days. Click or drag to snap a cursor to the nearest record.`} style={{ cursor: 'crosshair', touchAction: 'none' }} onPointerDown={onChartPointer} onPointerMove={onChartPointer}>
         <rect x={DETAIL_PAD.left} y={DETAIL_PAD.top} width={DETAIL_WIDTH - DETAIL_PAD.left - DETAIL_PAD.right} height={DETAIL_HEIGHT - DETAIL_PAD.top - DETAIL_PAD.bottom} fill="#f7f8fa" stroke="#dce2e8" />
         {renderField(tempRuns, doorSlice.door.thresholdTemp, TEMP_COLOR, 'temp', 'Unit temp')}
         {renderField(productRuns, doorSlice.door.thresholdProduct, PRODUCT_COLOR, 'product', 'Product temp')}
@@ -760,11 +802,27 @@ function RankedDetailChart({ doorSlice, slice }: { doorSlice: PrototypeDoorSlice
         ))}
         {markers(doorSlice.temp, TEMP_COLOR, 'Unit temp', 'temp')}
         {markers(doorSlice.product, PRODUCT_COLOR, 'Product temp', 'product')}
+        {cursorMs !== null && (
+          <g pointerEvents="none">
+            <line x1={x(cursorMs)} x2={x(cursorMs)} y1={DETAIL_PAD.top} y2={DETAIL_HEIGHT - DETAIL_PAD.bottom} stroke="#344054" strokeWidth={1.2} strokeDasharray="5 3" />
+            <text x={cursorLabelX} y={DETAIL_PAD.top - 4} fontSize={11} fontWeight={600} fill="#1d2939" textAnchor="middle">{cursorLabel}</text>
+            {([{ point: cursorTemp, color: TEMP_COLOR }, { point: cursorProduct, color: PRODUCT_COLOR }]).map(({ point, color }, index) => {
+              if (!point || (point.value === null && point.kind !== 'empty')) return null;
+              const cy = point.kind === 'empty' ? baselineY : y(point.value as number);
+              return <circle key={index} cx={x(cursorMs)} cy={cy} r={4.5} fill={color} stroke="#fff" strokeWidth={1.5} opacity={point.kind === 'voided' ? 0.35 : 1} />;
+            })}
+          </g>
+        )}
         <text x={4} y={DETAIL_PAD.top + 4} fontSize={11} fill="#536178">{`${bounds.max.toFixed(1)} °C`}</text>
         <text x={4} y={DETAIL_HEIGHT - DETAIL_PAD.bottom + 4} fontSize={11} fill="#536178">{`${bounds.min.toFixed(1)} °C`}</text>
         <text x={DETAIL_PAD.left} y={DETAIL_HEIGHT - 8} fontSize={11} fill="#536178">{formatDay(slice.fromMs)}</text>
         <text x={DETAIL_WIDTH - DETAIL_PAD.right} y={DETAIL_HEIGHT - 8} fontSize={11} fill="#536178" textAnchor="end">{formatDay(slice.toMs - 1)}</text>
       </svg>
+      {cursorMs !== null && (
+        <p className="proto-cursor-readout" role="status">
+          {`${cursorLabel} UTC · Unit: ${describeCursorPoint(cursorTemp)} · Product: ${describeCursorPoint(cursorProduct)}`}
+        </p>
+      )}
       <p className="proto-detail-summary">
         {`${doorSlice.door.label} · ${doorSlice.door.housingLabel} · ${doorSlice.door.unitTypeId === 'fake-freezer' ? 'Freezer' : 'Chiller'} · `}
         {`Unit: ${summary.temp.counted} counted, ${summary.temp.excursions} above ${doorSlice.door.thresholdTemp} °C, ${summary.temp.voided} voided, ${summary.temp.empty} empty, ${summary.temp.missing} missed · `}
@@ -773,7 +831,7 @@ function RankedDetailChart({ doorSlice, slice }: { doorSlice: PrototypeDoorSlice
       <p className="proto-legend">
         <span><span className="proto-swatch" style={{ background: TEMP_COLOR }} /> Unit temp (solid)</span>{' '}
         <span><span className="proto-swatch" style={{ background: PRODUCT_COLOR }} /> Product temp (solid)</span>{' '}
-        Dotted lines in matching colours = limits; red shading = above the limit. Solid dots on the baseline = empty. Faded dots = voided (excluded). Dotted grey links across gaps = missed (hover).
+        Dotted lines in matching colours = limits; red shading = above the limit. Solid dots on the baseline = empty. Faded dots = voided (excluded). Dotted grey links across gaps = missed (hover). Click or drag the chart to snap a cursor to the nearest record.
       </p>
     </div>
   );
