@@ -8,9 +8,10 @@
 // (housing bands + door rows) per page with the hour header repeated.
 // At 11pt a landscape page fits PRINT_MAX_HOUR_SLOTS hour slots without
 // clipping, so longer days (at most 15 slots) print in two halves:
-// the first slots, then the remainder. Voided readings are faded;
-// empty readings are crossed out. Backfill provenance is never shown
-// in print/export.
+// the first slots, then the remainder. Voided readings sit on a grey
+// cell; empty readings are crossed out. Doors with nothing entered in
+// the printed slots are omitted, as is the band row for doors with no
+// known housing. Backfill provenance is never shown in print/export.
 import {
   PROD_SUBCOLUMN_LABEL,
   UNIT_SUBCOLUMN_LABEL,
@@ -28,7 +29,7 @@ export const PRINT_MAX_HOUR_SLOTS = 12;
 export type PrintHourHalf = 'first' | 'second';
 
 const PRINT_LEGEND =
-  'unit = temp · prod = product · crossed-out = empty · — = not recorded · faded = voided';
+  'unit = temp · prod = product · crossed-out = empty · — = not recorded · grey cell = voided';
 
 function escapeHtml(value: string): string {
   return value
@@ -65,7 +66,6 @@ h1 { margin: 0 0 1mm; font-size: 13pt; letter-spacing: -0.01em; }
 .legend { margin: 0 0 3mm; color: #667085; }
 table { width: 100%; border-collapse: collapse; table-layout: fixed; font-variant-numeric: tabular-nums; }
 th, td { border: 1px solid #d0d7de; padding: 1px; text-align: center; overflow: hidden; white-space: nowrap; }
-.door-col { width: 6.5rem; }
 .housing-band th { background: #0f766e; color: #fff; text-align: left; font-weight: 700; padding: 2px 4px; }
 .hour-head { background: #eef2f5; font-weight: 700; }
 .sub-temp { background: #e6f4f1; color: #0f766e; font-weight: 700; }
@@ -75,12 +75,12 @@ th, td { border: 1px solid #d0d7de; padding: 1px; text-align: center; overflow: 
 .cell-temp { color: #0f766e; font-weight: 600; }
 .cell-product { color: #92400e; font-weight: 600; }
 .is-empty { background-image: linear-gradient(to bottom right, transparent calc(50% - 0.5px), #98a2b3 calc(50% - 0.5px), #98a2b3 calc(50% + 0.5px), transparent calc(50% + 0.5px)), linear-gradient(to top right, transparent calc(50% - 0.5px), #98a2b3 calc(50% - 0.5px), #98a2b3 calc(50% + 0.5px), transparent calc(50% + 0.5px)); }
-.is-voided { color: #98a2b3; font-weight: 400; }
-.is-empty.is-voided { background-image: linear-gradient(to bottom right, transparent calc(50% - 0.5px), #d0d7de calc(50% - 0.5px), #d0d7de calc(50% + 0.5px), transparent calc(50% + 0.5px)), linear-gradient(to top right, transparent calc(50% - 0.5px), #d0d7de calc(50% - 0.5px), #d0d7de calc(50% + 0.5px), transparent calc(50% + 0.5px)); }
+.is-voided { background-color: #d0d7de; }
+.is-empty.is-voided { background-image: linear-gradient(to bottom right, transparent calc(50% - 0.5px), #98a2b3 calc(50% - 0.5px), #98a2b3 calc(50% + 0.5px), transparent calc(50% + 0.5px)), linear-gradient(to top right, transparent calc(50% - 0.5px), #98a2b3 calc(50% - 0.5px), #98a2b3 calc(50% + 0.5px), transparent calc(50% + 0.5px)); }
 .is-missing { color: #c3ccd4; }
 `;
 
-/** Print cell text: the number, a blank (crossed-out) empty, or `—` missing. Voids are shown by fading only. */
+/** Print cell text: the number, a blank (crossed-out) empty, or `—` missing. Voids are shown by the grey cell background only. */
 function printCellText(cell: DayGridCell): string {
   if (cell.kind === 'missing') return '—';
   if (cell.kind === 'empty') return '';
@@ -94,6 +94,24 @@ function cellHtml(cell: DayGridCell, fieldClass: 'cell-temp' | 'cell-product'): 
 
 function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
   const slots = printHourSlots(grid, hourHalf);
+  const slotSet = new Set(slots);
+  // Doors with nothing entered in the printed slots are not rendered;
+  // a housing whose doors all drop out renders no band row either.
+  const renderedSections = grid.sections
+    .map(section => ({
+      ...section,
+      doors: section.doors.filter(door =>
+        door.hours.some(hour =>
+          slotSet.has(hour.hourSlot) &&
+          (hour.temp.kind !== 'missing' || hour.product.kind !== 'missing'))),
+    }))
+    .filter(section => section.doors.length > 0);
+  // Door column sized to the longest rendered label (plus padding),
+  // instead of a fixed width that dwarfs short labels like "Door 1".
+  const longestDoorLabel = renderedSections
+    .flatMap(section => section.doors)
+    .reduce((max, door) => Math.max(max, door.doorLabel.length), 0);
+  const doorColumnWidth = `${Math.min(20, Math.max(6, longestDoorLabel + 2))}ch`;
   const columnCount = 1 + slots.length * 2;
   const headHours = slots
     .map(slot => `<th class="hour-head" colspan="2">${escapeHtml(dayGridHourLabel(slot))}</th>`)
@@ -101,10 +119,14 @@ function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
   const headSubs = slots
     .map(() => `<th class="sub-temp">${escapeHtml(UNIT_SUBCOLUMN_LABEL)}</th><th class="sub-product">${escapeHtml(PROD_SUBCOLUMN_LABEL)}</th>`)
     .join('');
-  const cols = `<colgroup><col class="door-col">${slots.map(() => '<col><col>').join('')}</colgroup>`;
+  const cols = `<colgroup><col class="door-col" style="width:${doorColumnWidth}">${slots.map(() => '<col><col>').join('')}</colgroup>`;
   const head = `<thead><tr><th rowspan="2">Door</th>${headHours}</tr>\n<tr>${headSubs}</tr></thead>`;
-  const bodyRows = grid.sections.flatMap(section => {
-    const band = `<tr class="housing-band"><th colspan="${columnCount}">${escapeHtml(section.housingLabel ?? 'Unassigned')}</th></tr>`;
+  const bodyRows = renderedSections.flatMap(section => {
+    // No band row for doors with no known housing (previously the
+    // literal "Unassigned" row).
+    const band = section.housingLabel !== null
+      ? [`<tr class="housing-band"><th colspan="${columnCount}">${escapeHtml(section.housingLabel)}</th></tr>`]
+      : [];
     const doorRows = section.doors.map((door, doorIndex) => {
       const hourBySlot = new Map(door.hours.map(hour => [hour.hourSlot, hour]));
       const cells = slots.map(slot => {
@@ -116,7 +138,7 @@ function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
       const endClass = doorIndex === section.doors.length - 1 ? ' class="section-end"' : '';
       return `<tr${endClass}><th class="door-label" scope="row">${escapeHtml(door.doorLabel)}</th>${cells}</tr>`;
     });
-    return [band, ...doorRows];
+    return [...band, ...doorRows];
   });
   // One table per printed page: at most PRINT_ROWS_PER_PAGE grid rows,
   // with the hour header repeated on every page of the day.

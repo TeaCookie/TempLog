@@ -144,7 +144,8 @@ test('print document renders housing bands, faded voids and crossed-out empties,
   assert.ok(html.includes('Door &lt;A&gt;'), 'door label escaped');
   assert.ok(!html.includes('Door <A>'), 'raw door label absent');
   assert.ok(html.includes('is-voided'), 'voided styling present');
-  assert.ok(!html.includes('line-through'), 'voids are faded, not crossed out');
+  assert.ok(html.includes('background-color: #d0d7de'), 'voided cells get a grey background');
+  assert.ok(!html.includes('line-through'), 'voids are not crossed out');
   assert.ok(!html.includes('†'), 'no voided dagger suffix in print');
   assert.ok(html.includes('-16.4'), 'voided number still prints');
   assert.ok(html.includes('is-empty'), 'empty styling present');
@@ -153,6 +154,7 @@ test('print document renders housing bands, faded voids and crossed-out empties,
   assert.ok(!html.includes('>Housing<'), 'no housing column header');
   assert.ok(!html.includes('Initials'), 'no initials row in print');
   assert.ok(html.includes('class="door-col"'), 'door column has a fixed width class');
+  assert.ok(html.includes('width:10ch'), 'door column sized to longest label (Door <A> = 8 chars + 2)');
   assert.ok(html.includes('unit = temp'), 'legend present');
   assert.ok(html.includes('crossed-out = empty'), 'legend explains crossed-out empties');
 });
@@ -173,7 +175,12 @@ test('print document paginates a day at 25 grid rows per page with repeated head
   };
   const slot = localDayHourSlots(DAY)[12];
   const grids = buildDayGrids([
-    session('s1', slot, [{ number: 1, temp: [valueAt(-16, slot)], product: [] }]),
+    // Every door entered, so none are dropped as not-entered rows.
+    session('s1', slot, Array.from({ length: 30 }, (_, index) => ({
+      number: index + 1,
+      temp: [valueAt(-16, slot)],
+      product: [] as CellChange[],
+    }))),
   ], [manyDoors], { fromDay: DAY, toDay: DAY }, { nowMs: NOW });
   // 1 housing band + 30 door rows = 31 rows -> pages of 25 and 6.
   const html = buildPrintDocumentHtml(grids);
@@ -186,4 +193,37 @@ test('print document paginates a day at 25 grid rows per page with repeated head
   assert.equal(count(pages[1], 'door-label'), 6, 'second page holds remaining 6 doors');
   assert.equal(count(html, 'class="hour-head"'), 2, 'hour header repeated once per page (single slot)');
   assert.equal(count(html, '<h1>'), 1, 'day title only on the first page');
+});
+
+test('print document omits not-entered doors and the unassigned band row', () => {
+  const layoutWithOrphan: LayoutVersion = {
+    version: 1,
+    layoutVersion: 1,
+    effectiveFrom: '2026-12-01T00:00:00.000Z',
+    housings: [{ housingId: 'h1', label: 'Freezer' }],
+    doors: [
+      { doorId: 'door-a', label: 'Entered Door', housingId: 'h1' },
+      { doorId: 'door-b', label: 'Missing Door', housingId: 'h1' },
+      { doorId: 'door-c', label: 'Orphan Door', housingId: 'ghost-housing' },
+    ],
+    rowToDoor: [
+      { row: 1, doorId: 'door-a' },
+      { row: 2, doorId: 'door-b' },
+      { row: 3, doorId: 'door-c' },
+    ],
+  };
+  const slot = localDayHourSlots(DAY)[12];
+  const grids = buildDayGrids([
+    session('s1', slot, [
+      { number: 1, temp: [valueAt(-16, slot)], product: [] },
+      { number: 3, temp: [valueAt(-15, slot)], product: [] },
+    ]),
+  ], [layoutWithOrphan], { fromDay: DAY, toDay: DAY }, { nowMs: NOW });
+
+  const html = buildPrintDocumentHtml(grids);
+  assert.ok(html.includes('Entered Door'), 'entered door renders');
+  assert.ok(html.includes('Orphan Door'), 'door without a known housing still renders');
+  assert.ok(html.includes('Freezer'), 'known housing band renders');
+  assert.ok(!html.includes('Missing Door'), 'door with nothing entered is omitted');
+  assert.ok(!html.includes('Unassigned'), 'no unassigned band row');
 });
