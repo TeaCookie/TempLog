@@ -15,6 +15,7 @@
     "manager:access": "tsx server/provision-manager.ts",
     "admin:restore-purge": "tsx server/restore-purge.ts",
     "seed:mock": "tsx scripts/seed-mock-data.ts",
+    "seed:previous-month": "tsx scripts/seed-previous-month.ts",
     "mock:seed": "tsx scripts/mock-seed.ts",
     "mock:appoint": "tsx scripts/mock-seed.ts appoint",
     "mock:sync-auth": "tsx scripts/mock-auth-sync.ts",
