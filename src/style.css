@@ -1166,6 +1166,12 @@ button[type="submit"]:hover:not(:disabled) {
   border-color: var(--accent);
 }
 
+.history-presets button.history-preset-active {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #fff;
+}
+
 .history-load-row {
   display: flex;
   flex-wrap: wrap;

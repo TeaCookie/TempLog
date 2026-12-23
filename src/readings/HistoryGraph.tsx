@@ -351,6 +351,7 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
   const [fromDate, setFromDate] = React.useState(() => presetDates(7).from);
   const [toDate, setToDate] = React.useState(() => presetDates(7).to);
   const [rangeError, setRangeError] = React.useState('');
+  const [activePreset, setActivePreset] = React.useState<number | null>(7);
   const [appliedRange, setAppliedRange] = React.useState(() => {
     const preset = presetDates(7);
     const requested = dateRangeToMs(preset.from, preset.to);
@@ -431,6 +432,7 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
     const preset = presetDates(days);
     setFromDate(preset.from);
     setToDate(preset.to);
+    setActivePreset(days);
     if (applyRange(preset.from, preset.to) && !shared.loaded) void shared.ensureLoaded();
   }
 
@@ -457,11 +459,11 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
         </fieldset>
         <label htmlFor="history-from">
           From
-          <input id="history-from" type="date" value={fromDate} max={toDate} onChange={(event) => setFromDate(event.target.value)} />
+          <input id="history-from" type="date" value={fromDate} max={toDate} onChange={(event) => { setFromDate(event.target.value); setActivePreset(null); }} />
         </label>
         <label htmlFor="history-to">
           To
-          <input id="history-to" type="date" value={toDate} min={fromDate} onChange={(event) => setToDate(event.target.value)} />
+          <input id="history-to" type="date" value={toDate} min={fromDate} onChange={(event) => { setToDate(event.target.value); setActivePreset(null); }} />
         </label>
       </div>
       <div className="history-presets" aria-label="Date range presets">
@@ -470,6 +472,8 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
             key={days}
             type="button"
             disabled={shared.loading}
+            aria-pressed={activePreset === days}
+            className={activePreset === days ? 'history-preset-active' : ''}
             onClick={() => applyPreset(days)}
           >
             {label}
