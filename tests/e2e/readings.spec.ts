@@ -307,7 +307,6 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     // semantics), so only -15.4 (after Clear) and -14.4 (draft overwrite) remain.
     await expect(details.locator('.manager-grid-history p')).toHaveCount(2);
 
-    await freshPage.getByLabel('Measurement').selectOption('product');
     const productCell = freshPage.getByRole('button', { name: /Row 1, .*product, Empty/i });
     await expect(productCell).toBeVisible();
     await productCell.click();

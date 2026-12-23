@@ -71,7 +71,6 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const [backfillOpen, setBackfillOpen] = React.useState(false);
   const [layouts, setLayouts] = React.useState<LayoutVersion[]>([]);
   const [view, setView] = React.useState<'exact' | 'hourly'>('exact');
-  const [tableField, setTableField] = React.useState<ReadingField>('temp');
   const [hourlyRow, setHourlyRow] = React.useState(1);
   const [printFrom, setPrintFrom] = React.useState(() => localDayKey(new Date().toISOString()) ?? '');
   const [printTo, setPrintTo] = React.useState(() => localDayKey(new Date().toISOString()) ?? '');
@@ -450,10 +449,8 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       {view === 'exact' && (
         <ManagerReadingsTable
           sessions={sessions}
-          field={tableField}
           day={tableDay}
           onDayChange={setTableDay}
-          onFieldChange={setTableField}
           voidsBySession={voidsBySession}
           auditByCell={auditByCell}
           busyCell={busyCell}

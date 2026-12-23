@@ -1630,6 +1630,49 @@ button[type="submit"]:hover:not(:disabled) {
   background: var(--danger-soft);
 }
 
+.manager-grid-cell-stack {
+  display: grid;
+  gap: 2px;
+  padding: 2px;
+}
+
+.manager-grid-table .manager-grid-cell-stack .manager-grid-cell {
+  min-height: 1.55rem;
+  padding: 0.12rem 0.3rem;
+  border-radius: 0.25rem;
+  font-size: 0.82rem;
+}
+
+.manager-grid-table .manager-grid-cell-temp {
+  color: #0f766e;
+  font-weight: 600;
+}
+
+.manager-grid-table .manager-grid-cell-product {
+  color: #92400e;
+  font-weight: 600;
+}
+
+.manager-grid-table .manager-grid-cell.is-voided {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.manager-grid-popup-pair {
+  display: flex;
+  gap: 1rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.manager-grid-popup-pair .is-temp {
+  color: #0f766e;
+}
+
+.manager-grid-popup-pair .is-product {
+  color: #92400e;
+}
+
 .manager-grid-popup {
   position: fixed;
   z-index: 20;
