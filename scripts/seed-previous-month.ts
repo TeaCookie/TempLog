@@ -246,7 +246,8 @@ async function main(): Promise<void> {
     const now = new Date();
     const { startDayMs, endDayMs } = previousMonthWindow(now);
     const plan = buildPreviousMonthPlan(now);
-    const deviceId = uuidFromLabel('seed-previous-month-device');
+    // Attributed as the recorder account's own device uploads (stable per account).
+    const deviceId = uuidFromLabel(`seed-device:${accountUid}`);
 
     if (replace) {
       const deleted = await pool.query(
