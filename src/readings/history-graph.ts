@@ -303,6 +303,75 @@ export function splitCountedRuns(points: readonly GraphPoint[]): GraphPoint[][] 
   return runs;
 }
 
+export type RowRank = {
+  rowNumber: number;
+  /** Counted points strictly above their field upper limit, both fields combined. */
+  excursions: number;
+  /** Highest counted value minus its upper limit across both fields (negative = never crossed); null when nothing counted or no limit applies. */
+  worstMargin: number | null;
+  /** Biggest counted min-to-max swing across both fields in range; null when nothing counted. Fallback ranking signal when no limit applies. */
+  span: number | null;
+  crossed: boolean;
+};
+
+/**
+ * Rank rows by attention needed against per-field upper limits: any row
+ * that actually crossed a limit outranks every row that never crossed,
+ * however close the latter ran. Within the crossed tier, excursion
+ * count then worst margin decide; within the clean tier, closest
+ * approach first. Rows with no applicable limit (null margin) rank
+ * below limited rows by their biggest min-to-max swing in range, so an
+ * unconfigured fleet still ranks by most extreme behaviour instead of
+ * falling back to row order. `thresholdMaxFor` resolves the upper
+ * limit per point, so layout or unit-type changes mid-range are
+ * honoured per hour slot.
+ */
+export function rankRowSeries(
+  allSeries: readonly RowSeries[],
+  thresholdMaxFor: (rowNumber: number, field: ReadingField, hourSlotMs: number) => number | null,
+): RowRank[] {
+  const ranks = allSeries.map(series => {
+    let excursions = 0;
+    let worstMargin: number | null = null;
+    let minValue: number | null = null;
+    let maxValue: number | null = null;
+    const fields = [
+      { series: series.temp, field: 'temp' as ReadingField },
+      { series: series.product, field: 'product' as ReadingField },
+    ];
+    for (const { series: fieldSeries, field } of fields) {
+      for (const point of fieldSeries.points) {
+        if (point.kind !== 'value' || point.value === null) continue;
+        if (minValue === null || point.value < minValue) minValue = point.value;
+        if (maxValue === null || point.value > maxValue) maxValue = point.value;
+        const threshold = thresholdMaxFor(series.rowNumber, field, point.hourSlotMs);
+        if (threshold === null) continue;
+        const margin = point.value - threshold;
+        if (worstMargin === null || margin > worstMargin) worstMargin = margin;
+        if (margin > 0) excursions += 1;
+      }
+    }
+    return {
+      rowNumber: series.rowNumber,
+      excursions,
+      worstMargin,
+      span: minValue !== null && maxValue !== null ? maxValue - minValue : null,
+      crossed: excursions > 0,
+    };
+  });
+  return ranks.sort((a, b) => {
+    if (a.crossed !== b.crossed) return a.crossed ? -1 : 1;
+    if (a.crossed && a.excursions !== b.excursions) return b.excursions - a.excursions;
+    const aMargin = a.worstMargin ?? -Infinity;
+    const bMargin = b.worstMargin ?? -Infinity;
+    if (aMargin !== bMargin) return bMargin - aMargin;
+    const aSpan = a.span ?? -Infinity;
+    const bSpan = b.span ?? -Infinity;
+    if (aSpan !== bSpan) return bSpan - aSpan;
+    return a.rowNumber - b.rowNumber;
+  });
+}
+
 /** Value bounds over every numeric point (voided included so faded markers stay on scale). */
 export function seriesValueBounds(...seriesList: readonly FieldSeries[]): { min: number; max: number } | null {
   let min = Infinity;

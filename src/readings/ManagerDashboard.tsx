@@ -7,6 +7,7 @@ import { HistoryGraph } from './HistoryGraph';
 import { ManagerRecorders } from './ManagerRecorders';
 import { UnitTypesAdmin } from './UnitTypesAdmin';
 import type { UnitTypesConfig } from './unit-types';
+import { useSharedSessions } from './shared-sessions';
 
 const MANAGER_PAGES = [
   { id: 'sessions', label: 'Sessions' },
@@ -44,6 +45,9 @@ export function ManagerDashboard(props: {
   onManagerDirectoryChanged?: () => Promise<void> | void;
 }) {
   const [page, setPage] = React.useState<ManagerPageId>(() => pageFromHash());
+  // One full-window decrypted dataset shared by the Sessions and
+  // History tabs for the dashboard's lifetime (no re-pull on tab switch).
+  const sharedSessions = useSharedSessions(props.privateKeyPem, props.managerIdentityId);
 
   React.useEffect(() => {
     const onHashChange = () => setPage(pageFromHash());
@@ -77,10 +81,11 @@ export function ManagerDashboard(props: {
             privateKeyPem={props.privateKeyPem}
             managerIdentityId={props.managerIdentityId}
             unitTypesConfig={props.unitTypesConfig}
+            sharedSessions={sharedSessions}
           />
         )}
         {page === 'history' && (
-          <HistoryGraph privateKeyPem={props.privateKeyPem} managerIdentityId={props.managerIdentityId} />
+          <HistoryGraph privateKeyPem={props.privateKeyPem} managerIdentityId={props.managerIdentityId} unitTypesConfig={props.unitTypesConfig} sharedSessions={sharedSessions} />
         )}
         {page === 'layouts' && (
           <AdminLayouts privateKeyPem={props.privateKeyPem} managerIdentityId={props.managerIdentityId} />

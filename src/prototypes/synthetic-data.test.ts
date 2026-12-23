@@ -17,6 +17,7 @@ import {
   isPrototypePresetDays,
   overviewBucketHours,
   overviewBuckets,
+  rankDoors,
   seriesBounds,
   sliceDataset,
   splitCountedRuns,
@@ -273,10 +274,10 @@ test('temperatureColor maps cold to hot deterministically and clamps out-of-rang
   assert.match(temperatureColor(5, 0, 10), /^rgb\(\d+, \d+, \d+\)$/);
 });
 
-test('all four variant notes exist and price implementation against history-graph logic', () => {
+test('all five variant notes exist and price implementation against history-graph logic', () => {
   assert.deepEqual(
     PROTOTYPE_VARIANTS.map(variant => variant.id),
-    ['heatmap', 'small-multiples', 'overview-detail', 'multi-row-line'],
+    ['heatmap', 'small-multiples', 'overview-detail', 'ranked-overview', 'multi-row-line'],
   );
   for (const variant of PROTOTYPE_VARIANTS) {
     assert.ok(variant.title.length > 0);
@@ -285,6 +286,28 @@ test('all four variant notes exist and price implementation against history-grap
     assert.match(variant.implementationCost, /history-graph\.ts/);
     assert.match(variant.implementationCost, /exact\/hourly|hourly/);
   }
+});
+
+test('rankDoors: any crossed door outranks a never-crossed door that ran closer; closest approach breaks clean ties', () => {
+  const door = (rowNumber: number, tempValues: number[], thresholds = { temp: 7, product: 9 }) => ({
+    door: {
+      rowNumber, doorId: `door-${rowNumber}`, label: `D-${rowNumber}`,
+      housingId: 'h1', housingLabel: 'H1', unitTypeId: 'fake-chiller',
+      thresholdTemp: thresholds.temp, thresholdProduct: thresholds.product,
+    },
+    temp: tempValues.map((value, index) => point('value', value, Date.UTC(2026, 11, 1) + index * PROTOTYPE_HOUR_MS)),
+    product: [],
+  });
+  const crossedOnce = door(1, [7.1]); // +0.1 over, once
+  const alwaysClose = door(2, [6.9, 6.95, 6.99]); // never crossed, closest -0.01
+  const farCool = door(3, [0, 1]);
+  const ranked = rankDoors([farCool, alwaysClose, crossedOnce]);
+  assert.deepEqual(ranked.map(rank => rank.doorSlice.door.rowNumber), [1, 2, 3]);
+  assert.equal(ranked[0].crossed, true);
+  assert.equal(ranked[0].excursions, 1);
+  assert.ok(Math.abs((ranked[0].worstMargin as number) - 0.1) < 1e-9);
+  assert.equal(ranked[1].crossed, false);
+  assert.ok(Math.abs((ranked[1].worstMargin as number) + 0.01) < 1e-9);
 });
 
 test('prototype routing matches only /prototypes and its children', () => {

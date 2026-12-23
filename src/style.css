@@ -1166,12 +1166,108 @@ button[type="submit"]:hover:not(:disabled) {
   border-color: var(--accent);
 }
 
+.history-presets button.history-preset-active {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: #fff;
+}
+
+.history-load-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.65rem;
+}
+
 .history-chart {
   width: 100%;
   height: auto;
   background: #fff;
   border: 1px solid var(--line);
   border-radius: 0.4rem;
+}
+
+.history-ranked-top {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  gap: 0.6rem;
+  margin-bottom: 1.25rem;
+}
+
+.history-mini-card {
+  display: grid;
+  gap: 0.3rem;
+  justify-items: stretch;
+  text-align: left;
+  padding: 0.6rem;
+}
+
+.history-mini-card-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.history-mini-title {
+  font-weight: 700;
+  font-size: 0.9rem;
+}
+
+.history-mini-chart {
+  width: 100%;
+  height: auto;
+}
+
+.history-ranked-meta {
+  font-weight: 400;
+  font-size: 0.82rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.history-ranked-list {
+  margin: 0;
+  padding-left: 1.2rem;
+  max-height: 17rem;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  background: #fff;
+}
+
+.history-ranked-list li {
+  border-bottom: 1px solid var(--line);
+}
+
+.history-ranked-list li:last-child {
+  border-bottom: none;
+}
+
+.history-ranked-row {
+  display: grid;
+  grid-template-columns: 3rem 1fr 8rem 11rem;
+  gap: 0.6rem;
+  align-items: center;
+  width: 100%;
+  padding: 0.35rem 0.4rem;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+
+.history-ranked-row-selected {
+  background: var(--accent-soft);
+}
+
+.history-ranked-row-selected .history-ranked-row {
+  font-weight: 700;
+}
+
+.history-cursor-readout {
+  font-weight: 600;
+  color: #1d2939;
+  font-variant-numeric: tabular-nums;
 }
 
 .history-legend .history-swatch {
@@ -1979,4 +2075,71 @@ button[type="submit"]:hover:not(:disabled) {
   padding-left: 1.2rem;
   line-height: 1.55;
   font-size: 0.9rem;
+}
+
+/* Ranked overview variant (5th prototype): full-width desktop layout,
+   top-six selectors across the top, compact full ranking below detail. */
+.proto-main-wide {
+  width: calc(100% - 2rem);
+  max-width: none;
+}
+
+.proto-ranked-top {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  gap: 0.6rem;
+  margin-bottom: 1.25rem;
+}
+
+.proto-ranked-meta {
+  font-weight: 400;
+  font-size: 0.82rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.proto-ranked-list {
+  margin: 0;
+  padding-left: 1.2rem;
+  max-height: 17rem;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  background: #fff;
+}
+
+.proto-ranked-list li {
+  border-bottom: 1px solid var(--line);
+}
+
+.proto-ranked-list li:last-child {
+  border-bottom: none;
+}
+
+.proto-ranked-row {
+  display: grid;
+  grid-template-columns: 3rem 8rem 1fr 8rem 11rem;
+  gap: 0.6rem;
+  align-items: center;
+  width: 100%;
+  padding: 0.35rem 0.4rem;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+
+.proto-ranked-row-selected {
+  background: var(--accent-soft);
+}
+
+.proto-ranked-row-selected .proto-ranked-row {
+  font-weight: 700;
+}
+
+.proto-cursor-readout {
+  font-weight: 600;
+  color: #1d2939;
+  font-variant-numeric: tabular-nums;
 }

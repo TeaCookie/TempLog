@@ -377,6 +377,50 @@ export function summarizeDoor(doorSlice: PrototypeDoorSlice): PrototypeDoorSumma
   };
 }
 
+export type PrototypeDoorRank = {
+  doorSlice: PrototypeDoorSlice;
+  /** Counted points strictly above their field threshold, both fields combined. */
+  excursions: number;
+  /** Highest counted value minus its threshold across both fields (negative = never crossed); null when nothing counted. */
+  worstMargin: number | null;
+  crossed: boolean;
+};
+
+/**
+ * Rank doors by attention needed: any door that actually crossed its
+ * threshold outranks every door that never crossed, however close the
+ * latter ran (the crossing multiplier tier). Within the crossed tier,
+ * more excursions first, then the worst (largest) margin; within the
+ * clean tier, closest approach to a threshold first.
+ */
+export function rankDoors(doors: readonly PrototypeDoorSlice[]): PrototypeDoorRank[] {
+  const ranks = doors.map(doorSlice => {
+    let excursions = 0;
+    let worstMargin: number | null = null;
+    const fields = [
+      { points: doorSlice.temp, threshold: doorSlice.door.thresholdTemp },
+      { points: doorSlice.product, threshold: doorSlice.door.thresholdProduct },
+    ];
+    for (const { points, threshold } of fields) {
+      for (const point of points) {
+        if (!isCountedValue(point)) continue;
+        const margin = (point.value as number) - threshold;
+        if (worstMargin === null || margin > worstMargin) worstMargin = margin;
+        if (margin > 0) excursions += 1;
+      }
+    }
+    return { doorSlice, excursions, worstMargin, crossed: excursions > 0 };
+  });
+  return ranks.sort((a, b) => {
+    if (a.crossed !== b.crossed) return a.crossed ? -1 : 1;
+    if (a.crossed && a.excursions !== b.excursions) return b.excursions - a.excursions;
+    const aMargin = a.worstMargin ?? -Infinity;
+    const bMargin = b.worstMargin ?? -Infinity;
+    if (aMargin !== bMargin) return bMargin - aMargin;
+    return a.doorSlice.door.rowNumber - b.doorSlice.door.rowNumber;
+  });
+}
+
 /** Split counted points into drawable runs, breaking at gaps/empties/voided. */
 export function splitCountedRuns(points: readonly PrototypePoint[]): PrototypePoint[][] {
   const runs: PrototypePoint[][] = [];
@@ -587,7 +631,7 @@ export function temperatureColor(value: number, min: number, max: number): strin
   return `rgb(${channels[0]}, ${channels[1]}, ${channels[2]})`;
 }
 
-export type PrototypeVariantId = 'heatmap' | 'small-multiples' | 'overview-detail' | 'multi-row-line';
+export type PrototypeVariantId = 'heatmap' | 'small-multiples' | 'overview-detail' | 'multi-row-line' | 'ranked-overview';
 
 export type PrototypeVariantNote = {
   id: PrototypeVariantId;
@@ -624,6 +668,13 @@ export const PROTOTYPE_VARIANTS: PrototypeVariantNote[] = [
     strengths: 'Answers “where and when is trouble?” first: the fleet band and excursion markers surface anomalies across all 50 doors at any preset, then the detail panel keeps the familiar paired-line inspection for one door.',
     weaknesses: 'The band mixes unit types with very different temperatures, so the overview needs careful labelling; the detail panel still shows one door at a time until the owner clicks through.',
     implementationCost: 'Medium. Needs one new cross-door bucket aggregation (min/max/mean + excursion counts) over the hourly RowSeries that history-graph.ts already builds per door; the detail panel is the current line chart reused as-is.',
+  },
+  {
+    id: 'ranked-overview',
+    title: 'Ranked overview + detail (attention first)',
+    strengths: 'Answers “which doors need attention first?” instead of averaging the fleet into a straight line: doors that actually crossed a threshold always outrank doors that merely ran close, then closest approach breaks ties. The top six ranked doors sit across the top as mini-chart selectors, so the current worst offenders are one click from full detail, and changing the 1–90 day preset re-ranks for long-horizon historical investigation.',
+    weaknesses: 'The ranking is only as honest as the thresholds and the crossing multiplier: a door can top the list on one marginal excursion while a chronically near-limit door waits below it. Top-six curation hides the rest of the fleet unless the full ranked list is kept alongside.',
+    implementationCost: 'Medium. Reuses the hourly RowSeries per door from history-graph.ts (exact/hourly views unchanged) plus one ranking aggregation over counted margins and the restyled detail rendering; no change to decryption or series logic.',
   },
   {
     id: 'multi-row-line',
