@@ -80,7 +80,7 @@ export function ManagerDashboard(props: {
           />
         )}
         {page === 'history' && (
-          <HistoryGraph privateKeyPem={props.privateKeyPem} managerIdentityId={props.managerIdentityId} />
+          <HistoryGraph privateKeyPem={props.privateKeyPem} managerIdentityId={props.managerIdentityId} unitTypesConfig={props.unitTypesConfig} />
         )}
         {page === 'layouts' && (
           <AdminLayouts privateKeyPem={props.privateKeyPem} managerIdentityId={props.managerIdentityId} />

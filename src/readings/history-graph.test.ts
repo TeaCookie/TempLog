@@ -11,6 +11,7 @@ import {
   historyRetentionStartMs,
   historySessionsPath,
   parseUtcDateInput,
+  rankRowSeries,
   seriesValueBounds,
   splitCountedRuns,
   type GraphPoint,
@@ -54,6 +55,32 @@ function graphSession(hourSlot: string, payload: SessionPayload, voidedCells: Ar
     voids: voidKeySet(voidedCells.map(([row, field]) => ({ row, field }))),
   };
 }
+
+test('rankRowSeries: a row that crossed once outranks a row that ran closer but never crossed', () => {
+  const at = (hour: number) => new Date(Date.UTC(2026, 11, 1, hour)).toISOString();
+  const sessions = [
+    graphSession('2026-12-01T00:00:00.000Z', payloadFor('2026-12-01T00:00:00.000Z', new Map([
+      [1, { temp: valueCell(7.1, at(0)) }],
+      [2, { temp: valueCell(6.9, at(0)) }],
+      [3, { temp: valueCell(0, at(0)) }],
+    ]))),
+    graphSession('2026-12-01T01:00:00.000Z', payloadFor('2026-12-01T01:00:00.000Z', new Map([
+      [2, { temp: valueCell(6.99, at(1)) }],
+      [3, { temp: valueCell(1, at(1)) }],
+    ]))),
+  ];
+  const allSeries = [1, 2, 3].map(row => buildRowSeries(sessions, row, 'exact'));
+  const ranked = rankRowSeries(allSeries, (rowNumber, field) => (
+    field === 'temp' && (rowNumber === 1 || rowNumber === 2) ? 7 : null
+  ));
+  assert.deepEqual(ranked.map(rank => rank.rowNumber), [1, 2, 3]);
+  assert.equal(ranked[0].crossed, true);
+  assert.equal(ranked[0].excursions, 1);
+  assert.ok(Math.abs((ranked[0].worstMargin as number) - 0.1) < 1e-9);
+  assert.equal(ranked[1].crossed, false);
+  assert.ok(Math.abs((ranked[1].worstMargin as number) + 0.01) < 1e-9);
+  assert.equal(ranked[2].worstMargin, null);
+});
 
 test('history ranges clamp to the 90-day retention window', () => {
   const cutoff = historyRetentionStartMs(NOW);
