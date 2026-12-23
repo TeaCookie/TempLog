@@ -143,8 +143,8 @@ test('print document renders section names, faded voids and crossed-out empties,
   assert.ok(!html.includes('section-label'), 'no separate section column');
   assert.ok(html.includes('section-name-cell is-named'), 'named section gets an outside bracket cell');
   assert.ok(html.includes('border-left: 3px solid #0f766e'), 'bracket spine and arms are thick teal');
-  assert.ok(html.includes('>Section 1</span>'), 'row 1 falls in hardcoded Section 1 (rows 1-3)');
-  assert.ok(!html.includes('>Freezer</span>'), 'layout housing name is overridden by hardcoded ranges');
+  assert.ok(html.includes('>Freezer</span>'), 'layout housing name renders as the section name');
+  assert.ok(!html.includes('>Section 1</span>'), 'hardcoded sections are commented out');
   assert.ok(html.includes('.door-head { text-align: right'), 'Door header right-aligned with the labels');
   assert.ok(html.includes('text-align: right'), 'door labels are right-aligned');
   assert.ok(html.includes('<span>Door</span>'), 'rotated Door header present');
@@ -190,9 +190,9 @@ test('print document paginates a day at 30 rows per page with repeated headers a
       product: [] as CellChange[],
     }))),
   ], [manyDoors], { fromDay: DAY, toDay: DAY }, { nowMs: NOW });
-  // 30 door rows: the last page reserves 2 row-heights for the
-  // assignee row, so pages hold 28 doors + 2 doors and the bracket
-  // cell is re-emitted for the Section 3 continuation segment.
+  // 30 door rows under one layout housing: the last page reserves 2
+  // row-heights for the assignee row, so pages hold 28 doors + 2
+  // doors and the bracket cell is re-emitted for the continuation.
   const html = buildPrintDocumentHtml(grids);
   const pages = html.split('<section class="day-page">').slice(1);
   assert.equal(pages.length, 2, 'day splits over two printed pages');
@@ -201,13 +201,11 @@ test('print document paginates a day at 30 rows per page with repeated headers a
   assert.equal(count(pages[1], '<tr'), 2 + 1 + 2, 'second page: 2 door rows + assignee row + 2 header rows');
   assert.equal(count(pages[0], 'door-label'), 28, 'first page holds 28 doors');
   assert.equal(count(pages[1], 'door-label'), 2, 'second page holds 2 doors (assignee is a separate table)');
-  // Hardcoded ranges within rows 1-30: S1 rows1-3 (3), S2 rows4-20 (17),
-  // S3 rows21-30 (page0 segment 8, page1 continuation 2).
-  assert.ok(html.includes('>Section 1</span>') && html.includes('rowspan="3"'), 'Section 1 spans rows 1-3');
-  assert.ok(html.includes('>Section 2</span>') && html.includes('rowspan="17"'), 'Section 2 spans rows 4-20');
-  assert.equal(count(html, 'section-name-cell is-named" rowspan="8"'), 1, 'Section 3 first segment spans 8 rows');
-  assert.equal(count(html, 'section-name-cell is-named" rowspan="2"'), 1, 'Section 3 continuation spans 2 rows');
-  assert.equal(count(html, 'section-name-cell is-named'), 4, 'named bracket cell re-emitted per segment (S3 splits across pages)');
+  // One layout housing spans all 30 doors: page segments of 28 and 2.
+  assert.ok(html.includes('>Freezer</span>') && html.includes('rowspan="28"'), 'layout housing spans the first page segment');
+  assert.ok(!html.includes('>Section 1</span>'), 'hardcoded sections are commented out');
+  assert.equal(count(html, 'section-name-cell is-named" rowspan="2"'), 1, 'continuation segment spans 2 rows');
+  assert.equal(count(html, 'section-name-cell is-named'), 2, 'named bracket cell re-emitted per segment');
   assert.ok(html.includes('<table class="assignee-table">'), 'assignee sign-off is a separate table');
   assert.ok(html.includes('>Assignee</th>'), 'assignee sign-off row labelled');
   assert.equal(count(html, 'class="assignee-cell"'), 1, 'one empty assignee cell per printed slot');
@@ -244,10 +242,10 @@ test('print document omits not-entered doors and the unassigned band row', () =>
   const html = buildPrintDocumentHtml(grids);
   assert.ok(html.includes('Entered Door'), 'entered door renders');
   assert.ok(html.includes('Orphan Door'), 'door without a known housing still renders');
-  assert.ok(html.includes('>Section 1</span>'), 'rows 1 and 3 both fall in hardcoded Section 1');
-  assert.ok(!html.includes('>Freezer</span>'), 'layout housing name overridden by hardcoded ranges');
+  assert.ok(html.includes('>Freezer</span>'), 'layout housing name renders for its door');
+  assert.ok(!html.includes('>Section 1</span>'), 'hardcoded sections are commented out');
   assert.ok(!html.includes('Missing Door'), 'door with nothing entered is omitted');
   assert.ok(!html.includes('Unassigned'), 'no unassigned band row');
   assert.equal(html.split('section-name-cell is-named').length - 1, 1,
-    'both rendered doors share the single Section 1 name');
+    'only the Freezer segment is named (orphan segment stays unnamed)');
 });

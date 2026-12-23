@@ -42,14 +42,18 @@ export type PrintHourHalf = 'first' | 'second';
 /**
  * TEMPORARY hardcoded print sections by recorder row range, so the
  * range/divider rendering can be reviewed against real data ahead of
- * the layout rework. Remove once layouts store sections as
+ * the layout rework. Commented out while testing the layout-derived
+ * sections; re-enable by uncommenting and restoring the range-name
+ * grouping in daySectionHtml. Remove once layouts store sections as
  * name + row range (+ unit type, unused by print).
  */
+/*
 const TEMPORARY_PRINT_SECTIONS = [
   { name: 'Section 1', fromRow: 1, toRow: 3 },
   { name: 'Section 2', fromRow: 4, toRow: 20 },
   { name: 'Section 3', fromRow: 21, toRow: 40 },
 ] as const;
+*/
 
 const PRINT_LEGEND =
   'unit = temp · prod = product · crossed-out = empty · — = not recorded · grey cell = voided';
@@ -157,16 +161,14 @@ function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
           (hour.temp.kind !== 'missing' || hour.product.kind !== 'missing'))),
     }))
     .filter(section => section.doors.length > 0);
-  // TEMPORARY: regroup rendered doors into the hardcoded row-range
-  // sections above (consecutive doors in the same range form one
-  // section; rows outside every range stay unnamed). Remove with
-  // TEMPORARY_PRINT_SECTIONS once layouts store sections directly.
+  // Sections come from the layout housings (the hardcoded row-range
+  // sections above are commented out for this test). Consecutive
+  // doors under the same housing form one print section; doors with
+  // no known housing stay unnamed.
   const printSections: Array<{ housingLabel: string | null; doors: DayGridDoor[] }> = [];
   for (const section of renderedSections) {
     for (const door of section.doors) {
-      const name = door.row === null
-        ? null
-        : TEMPORARY_PRINT_SECTIONS.find(range => door.row !== null && door.row >= range.fromRow && door.row <= range.toRow)?.name ?? null;
+      const name = section.housingLabel;
       const last = printSections[printSections.length - 1];
       if (last && last.housingLabel === name) last.doors.push(door);
       else printSections.push({ housingLabel: name, doors: [door] });
