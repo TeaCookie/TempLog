@@ -41,6 +41,7 @@ import {
   type DayGridDay,
 } from './day-grid';
 import { localDateRangeToMs } from './day-graph';
+import { buildPrintDocumentHtml } from './print-document';
 import { PrintDayGrids } from './DayGridPrint';
 import {
   clampHistoryRange,
@@ -219,6 +220,10 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       setPrintStatus('Choose a valid day range with the from date on or before the to date.');
       return;
     }
+    // Open the print window synchronously in the click gesture so popup
+    // blockers allow it; the generated document is written once ready.
+    const popup = format === 'pdf' ? window.open('', '_blank') : null;
+    let popupWritten = false;
     setPrintLoading(true);
     setPrintStatus('');
     try {
@@ -252,6 +257,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       const inputs = await inputsForRange(refreshed.sessions, requested);
       const grids = buildDayGrids(inputs, refreshed.layouts, { fromDay: printFrom, toDay: printTo });
       if (grids.length === 0) {
+        popup?.close();
         setPrintStatus('No days in this range to export. Pick another range or load sessions first.');
         return;
       }
@@ -262,10 +268,20 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       } else {
         setPrintGrids(grids);
         setPrintRangeKey(`${printFrom}/${printTo}`);
-        setPrintStatus(`${grids.length} day${grids.length === 1 ? '' : 's'} ready â€” choose Save as PDF in the print dialog.`);
-        window.setTimeout(() => window.print(), 60);
+        const html = buildPrintDocumentHtml(grids);
+        if (popup) {
+          popup.document.open();
+          popup.document.write(html);
+          popup.document.close();
+          popupWritten = true;
+          setPrintStatus(grids.length + ' day(s) ready - print dialog opened; choose Save as PDF there.');
+        } else {
+          downloadExport(html, 'templog-readings-' + printFrom + '-to-' + printTo + '.html', 'text/html;charset=utf-8');
+          setPrintStatus('Pop-up blocked - downloaded the print document as HTML instead; open it and print to PDF.');
+        }
       }
     } catch (error) {
+      if (popup && !popupWritten) popup.close();
       setPrintStatus(error instanceof Error ? error.message : 'Could not export the selected range.');
     } finally { setPrintLoading(false); }
   }
