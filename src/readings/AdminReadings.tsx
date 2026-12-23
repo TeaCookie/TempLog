@@ -1,4 +1,4 @@
-import React from 'react';
+﻿import React from 'react';
 import { getApiToken } from '../auth';
 import { ManagerReadingsTable } from './ManagerReadingsTable';
 import {
@@ -10,9 +10,6 @@ import {
   type VoidAuditEntry,
 } from './voiding';
 import {
-  buildDayGraphReadings,
-  dayGraphBounds,
-  dayGraphFieldPoints,
   localDayKey,
 } from './day-graph';
 import {
@@ -70,10 +67,8 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const [status, setStatus] = React.useState('');
   const loading = shared.loading;
   const [rewrapping, setRewrapping] = React.useState(false);
-  const [graphDay, setGraphDay] = React.useState(() => localDayKey(new Date().toISOString()) ?? '');
   const [tableDay, setTableDay] = React.useState(() => localDayKey(new Date().toISOString()) ?? '');
   const [backfillOpen, setBackfillOpen] = React.useState(false);
-  const [graphRow, setGraphRow] = React.useState(1);
   const [layouts, setLayouts] = React.useState<LayoutVersion[]>([]);
   const [view, setView] = React.useState<'exact' | 'hourly'>('exact');
   const [tableField, setTableField] = React.useState<ReadingField>('temp');
@@ -110,7 +105,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       .filter((day): day is string => day !== null)
       .sort()
       .pop();
-    if (latestDay) { setGraphDay(latestDay); setTableDay(latestDay); setPrintFrom(latestDay); setPrintTo(latestDay); }
+    if (latestDay) { setTableDay(latestDay); setPrintFrom(latestDay); setPrintTo(latestDay); }
     // Join current void annotations at presentation time. The list payload
     // carries them; fall back to the per-session endpoint for older servers.
     void (async () => {
@@ -268,7 +263,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       } else {
         setPrintGrids(grids);
         setPrintRangeKey(`${printFrom}/${printTo}`);
-        setPrintStatus(`${grids.length} day${grids.length === 1 ? '' : 's'} ready — choose Save as PDF in the print dialog.`);
+        setPrintStatus(`${grids.length} day${grids.length === 1 ? '' : 's'} ready â€” choose Save as PDF in the print dialog.`);
         window.setTimeout(() => window.print(), 60);
       }
     } catch (error) {
@@ -357,44 +352,6 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
     } finally { setRewrapping(false); }
   }
 
-  const graphPoints = React.useMemo(() => buildDayGraphReadings(
-    sessions.map(({ record, payload }) => ({
-      sessionId: record.id,
-      accountId: record.accountId,
-      hourSlot: record.hourSlot,
-      payload,
-      voids: voidsBySession[record.id] ?? record.voids,
-    })),
-    { day: graphDay, row: graphRow },
-  ), [sessions, voidsBySession, graphDay, graphRow]);
-  const graphBounds = dayGraphBounds(graphPoints);
-  const graphWidth = 640;
-  const graphHeight = 240;
-  const graphPad = { left: 48, right: 16, top: 16, bottom: 32 };
-  const paddedBounds = React.useMemo(() => {
-    if (!graphBounds) return null;
-    const timeSpan = graphBounds.maxTimeMs - graphBounds.minTimeMs;
-    const valueSpan = graphBounds.maxValue - graphBounds.minValue;
-    const timePad = timeSpan > 0 ? timeSpan * 0.02 : 30 * 60 * 1000;
-    const valuePad = valueSpan > 0 ? valueSpan * 0.1 : 1;
-    return {
-      minTimeMs: graphBounds.minTimeMs - timePad,
-      maxTimeMs: graphBounds.maxTimeMs + timePad,
-      minValue: graphBounds.minValue - valuePad,
-      maxValue: graphBounds.maxValue + valuePad,
-    };
-  }, [graphBounds]);
-  function projectGraphPoint(point: { timeMs: number; value: number | null }) {
-    if (!paddedBounds || point.value === null) return null;
-    const x = graphPad.left + (point.timeMs - paddedBounds.minTimeMs) / (paddedBounds.maxTimeMs - paddedBounds.minTimeMs) * (graphWidth - graphPad.left - graphPad.right);
-    const y = graphPad.top + (1 - (point.value - paddedBounds.minValue) / (paddedBounds.maxValue - paddedBounds.minValue)) * (graphHeight - graphPad.top - graphPad.bottom);
-    return { x, y };
-  }
-  const graphLine = (field: ReadingField) => dayGraphFieldPoints(graphPoints, field)
-    .filter(point => point.kind === 'value')
-    .map(point => { const projected = projectGraphPoint(point); return projected ? `${projected.x},${projected.y}` : ''; })
-    .filter(Boolean)
-    .join(' ');
   const hourlyInputs: HourlySessionInput[] = sessions.map(({ record, payload }) => ({
     sessionId: record.id,
     hourSlot: record.hourSlot,
@@ -468,13 +425,13 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
           </details>
         </div>
         {printGrids.length > 0 && activePrintGrids.length === 0 && (
-          <p>Range changed — load the print range again to update the preview grids.</p>
+          <p>Range changed â€” load the print range again to update the preview grids.</p>
         )}
         <p role="status">{printStatus}</p>
       </section>
       {managerIdentityId && (
         <button type="button" disabled={rewrapping} onClick={() => void rewrapForAllManagers()}>
-          {rewrapping ? 'Rewrapping…' : 'Rewrap retained sessions for all current managers (owner)'}
+          {rewrapping ? 'Rewrappingâ€¦' : 'Rewrap retained sessions for all current managers (owner)'}
         </button>
       )}
       <p>
@@ -488,82 +445,8 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
         </select>
       </p>
       <p role="status">{status}</p>
-      <section className="day-graph" aria-label="Day graph for chosen row">
-        <h3>Day graph for chosen row (exact view)</h3>
-        <p>Temp and product lines for one row over one local day. Exact view shows every reading, including readings from two recorders in the same hour. Voided readings stay visible but faded and excluded; empty product is distinct from missed.</p>
-        <div className="day-graph-controls">
-          <label htmlFor="day-graph-day">Day</label>
-          <input
-            id="day-graph-day"
-            type="date"
-            value={graphDay}
-            onChange={event => setGraphDay(event.target.value)}
-          />
-          <label htmlFor="day-graph-row">Row</label>
-          <select
-            id="day-graph-row"
-            value={graphRow}
-            onChange={event => setGraphRow(Number(event.target.value))}
-          >
-            {Array.from({ length: 50 }, (_, index) => (
-              <option key={index + 1} value={index + 1}>{index + 1}</option>
-            ))}
-          </select>
-        </div>
-        {sessions.length === 0 ? (
-          <p>Load sessions to see the day graph.</p>
-        ) : graphPoints.length === 0 ? (
-          <p>No readings for row {graphRow} on {graphDay}.</p>
-        ) : (
-          <>
-            <p>
-              Temp ({dayGraphFieldPoints(graphPoints, 'temp').length} readings) · Product ({dayGraphFieldPoints(graphPoints, 'product').length} readings) · {new Set(graphPoints.map(point => point.accountId)).size} recorder(s)
-            </p>
-            {paddedBounds && (
-              <svg className="day-graph-svg" viewBox={`0 0 ${graphWidth} ${graphHeight}`} role="img" aria-label={`Day graph for row ${graphRow} on ${graphDay}`}>
-                {graphLine('temp') && <polyline points={graphLine('temp')} fill="none" stroke="#b91c1c" strokeWidth="2" />}
-                {graphLine('product') && <polyline points={graphLine('product')} fill="none" stroke="#1d4ed8" strokeWidth="2" strokeDasharray="6 3" />}
-                {graphPoints.map((point, index) => {
-                  const label = `${point.field === 'temp' ? 'Temp' : 'Product'} ${point.kind === 'value' ? `${point.value} °C` : 'Empty'} at ${new Date(point.recordedAt).toLocaleString()} from ${point.accountId}${point.voided ? ' (void, excluded)' : ''}`;
-                  if (point.kind === 'empty') {
-                    const x = graphPad.left + (point.timeMs - paddedBounds.minTimeMs) / (paddedBounds.maxTimeMs - paddedBounds.minTimeMs) * (graphWidth - graphPad.left - graphPad.right);
-                    return (
-                      <g key={`${point.sessionId}:${point.field}:${point.recordedAt}:${index}`} opacity={point.voided ? 0.45 : 1}>
-                        <title>{label}</title>
-                        <path d={`M ${x - 5} ${graphHeight - graphPad.bottom - 5} L ${x + 5} ${graphHeight - graphPad.bottom + 5} M ${x + 5} ${graphHeight - graphPad.bottom - 5} L ${x - 5} ${graphHeight - graphPad.bottom + 5}`} stroke={point.field === 'temp' ? '#b91c1c' : '#1d4ed8'} strokeWidth="2" />
-                      </g>
-                    );
-                  }
-                  const projected = projectGraphPoint(point);
-                  if (!projected) return null;
-                  return (
-                    <circle
-                      key={`${point.sessionId}:${point.field}:${point.recordedAt}:${index}`}
-                      cx={projected.x}
-                      cy={projected.y}
-                      r="4"
-                      fill={point.field === 'temp' ? '#b91c1c' : '#1d4ed8'}
-                      fillOpacity={point.voided ? 0.25 : 1}
-                      stroke={point.field === 'temp' ? '#b91c1c' : '#1d4ed8'}
-                      strokeWidth={point.voided ? 2 : 0}
-                      opacity={point.voided ? 0.45 : 1}
-                    >
-                      <title>{label}</title>
-                    </circle>
-                  );
-                })}
-              </svg>
-            )}
-            <ul aria-label="Exact readings for chosen row">
-              {graphPoints.map((point, index) => (
-                <li key={`${point.sessionId}:${point.field}:${point.recordedAt}:${index}`} style={point.voided ? { opacity: 0.45 } : undefined}>
-                  {new Date(point.recordedAt).toLocaleString()} · {point.field === 'temp' ? 'Temp' : 'Product'}: {point.kind === 'value' ? `${point.value} °C` : 'Empty'} · {point.accountId}{point.voided ? ' (void, excluded)' : ''}
-                </li>
-              ))}
-            </ul>
-          </>
-        )}
-      </section>
+      {/* Day graph removed for now; per-row graphs live on the History graph tab. */}
+      <p className="day-graph-note">Day graph removed for now — use the History graph tab for per-row graphs over a range.</p>
       {view === 'exact' && (
         <ManagerReadingsTable
           sessions={sessions}
@@ -582,7 +465,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       )}
       {view === 'hourly' && (
         <section aria-label="Hourly view">
-          <h3>Hourly view — row {hourlyRow}</h3>
+          <h3>Hourly view â€” row {hourlyRow}</h3>
           <p>Latest reading per hour. Empty means the cooler was marked empty; Gap (missed) means no reading was recorded for that hour. Highlighted hours were backfilled from paper by a manager.</p>
           {hourlySeries.length === 0 ? (
             <p>No sessions loaded yet. Load sessions to see the hourly view.</p>
@@ -591,10 +474,10 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
               {hourlySeries.map(row => (
                 <li key={row.hourSlot} data-hour-slot={row.hourSlot} className={row.backfilled ? 'hourly-backfilled' : undefined}>
                   {new Date(row.hourSlot).toLocaleString()}
-                  {' · '}Temp: <span data-kind={row.temp.kind} className={row.temp.kind === 'gap' ? 'hourly-gap' : undefined} style={hourlyPointStyle(row.temp)}>{formatHourlyPoint(row.temp)}</span>
-                  {' · '}Product: <span data-kind={row.product.kind} className={row.product.kind === 'gap' ? 'hourly-gap' : undefined} style={hourlyPointStyle(row.product)}>{formatHourlyPoint(row.product)}</span>
+                  {' Â· '}Temp: <span data-kind={row.temp.kind} className={row.temp.kind === 'gap' ? 'hourly-gap' : undefined} style={hourlyPointStyle(row.temp)}>{formatHourlyPoint(row.temp)}</span>
+                  {' Â· '}Product: <span data-kind={row.product.kind} className={row.product.kind === 'gap' ? 'hourly-gap' : undefined} style={hourlyPointStyle(row.product)}>{formatHourlyPoint(row.product)}</span>
                   {row.backfilled && (
-                    <span data-backfill="true"> · {row.backfill ? formatBackfillProvenance(row.backfill) : 'Backfilled from paper'}</span>
+                    <span data-backfill="true"> Â· {row.backfill ? formatBackfillProvenance(row.backfill) : 'Backfilled from paper'}</span>
                   )}
                 </li>
               ))}
