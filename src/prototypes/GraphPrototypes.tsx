@@ -787,7 +787,7 @@ function RankedDetailChart({ doorSlice, slice }: { doorSlice: PrototypeDoorSlice
 
   return (
     <div>
-      <svg className="proto-chart" viewBox={`0 0 ${DETAIL_WIDTH} ${DETAIL_HEIGHT}`} role="img" aria-label={`Ranked detail for ${doorSlice.door.label}: solid unit and product lines, red shading above thresholds, over ${slice.days} days. Click or drag to snap a cursor to the nearest record.`} style={{ cursor: 'crosshair', touchAction: 'none' }} onPointerDown={onChartPointer} onPointerMove={onChartPointer}>
+      <svg className="proto-chart" viewBox={`0 0 ${DETAIL_WIDTH} ${DETAIL_HEIGHT}`} role="img" aria-label={`Ranked detail for ${doorSlice.door.label}: solid unit and product lines, red shading above thresholds, over ${slice.days} days. Click or drag to snap a cursor to the nearest record.`} style={{ cursor: 'crosshair', touchAction: 'none', userSelect: 'none', WebkitUserSelect: 'none' }} onPointerDown={onChartPointer} onPointerMove={onChartPointer}>
         <rect x={DETAIL_PAD.left} y={DETAIL_PAD.top} width={DETAIL_WIDTH - DETAIL_PAD.left - DETAIL_PAD.right} height={DETAIL_HEIGHT - DETAIL_PAD.top - DETAIL_PAD.bottom} fill="#f7f8fa" stroke="#dce2e8" />
         {renderField(tempRuns, doorSlice.door.thresholdTemp, TEMP_COLOR, 'temp', 'Unit temp')}
         {renderField(productRuns, doorSlice.door.thresholdProduct, PRODUCT_COLOR, 'product', 'Product temp')}
@@ -806,10 +806,28 @@ function RankedDetailChart({ doorSlice, slice }: { doorSlice: PrototypeDoorSlice
           <g pointerEvents="none">
             <line x1={x(cursorMs)} x2={x(cursorMs)} y1={DETAIL_PAD.top} y2={DETAIL_HEIGHT - DETAIL_PAD.bottom} stroke="#344054" strokeWidth={1.2} strokeDasharray="5 3" />
             <text x={cursorLabelX} y={DETAIL_PAD.top - 4} fontSize={11} fontWeight={600} fill="#1d2939" textAnchor="middle">{cursorLabel}</text>
-            {([{ point: cursorTemp, color: TEMP_COLOR }, { point: cursorProduct, color: PRODUCT_COLOR }]).map(({ point, color }, index) => {
+            {([{ point: cursorTemp, color: TEMP_COLOR, name: 'Unit' }, { point: cursorProduct, color: PRODUCT_COLOR, name: 'Product' }]).map(({ point, color, name }, index) => {
               if (!point || (point.value === null && point.kind !== 'empty')) return null;
               const cy = point.kind === 'empty' ? baselineY : y(point.value as number);
-              return <circle key={index} cx={x(cursorMs)} cy={cy} r={4.5} fill={color} stroke="#fff" strokeWidth={1.5} opacity={point.kind === 'voided' ? 0.35 : 1} />;
+              const cx = x(cursorMs);
+              const labelOnRight = cx < DETAIL_PAD.left + 140;
+              return (
+                <g key={index}>
+                  <circle cx={cx} cy={cy} r={4.5} fill={color} stroke="#fff" strokeWidth={1.5} opacity={point.kind === 'voided' ? 0.35 : 1} />
+                  <text
+                    x={labelOnRight ? cx + 9 : cx - 9}
+                    y={cy}
+                    fontSize={11}
+                    fontWeight={600}
+                    fill={color}
+                    textAnchor={labelOnRight ? 'start' : 'end'}
+                    dominantBaseline="middle"
+                    stroke="#fff"
+                    strokeWidth={3}
+                    paintOrder="stroke"
+                  >{`${name}: ${describeCursorPoint(point)}`}</text>
+                </g>
+              );
             })}
           </g>
         )}
