@@ -425,8 +425,8 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
   const crossedCount = ranked.filter(rank => rank.crossed).length;
   const hasSwingRanked = ranked.some(rank => rank.worstMargin === null && rank.span !== null);
 
-  async function loadGraph() {
-    const requested = dateRangeToMs(fromDate, toDate);
+  async function loadGraph(override?: { from: string; to: string }) {
+    const requested = dateRangeToMs(override?.from ?? fromDate, override?.to ?? toDate);
     if (!requested) {
       setStatus('Choose a valid date range with the from date on or before the to date.');
       return;
@@ -533,14 +533,16 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
         </label>
       </div>
       <div className="history-presets" aria-label="Date range presets">
-        {([[1, '1 day'], [7, '7 days'], [30, '30 days'], [90, '90 days']] as Array<[number, string]>).map(([days, label]) => (
+        {([[1, '1 day'], [7, '7 days'], [14, '14 days'], [30, '30 days'], [90, '90 days']] as Array<[number, string]>).map(([days, label]) => (
           <button
             key={days}
             type="button"
+            disabled={loading}
             onClick={() => {
               const preset = presetDates(days);
               setFromDate(preset.from);
               setToDate(preset.to);
+              void loadGraph(preset);
             }}
           >
             {label}
