@@ -4,14 +4,16 @@
 // `@media print` CSS unhiding of in-page DOM tables: the app page is
 // never printed. Hour columns compact to the first-to-last session
 // hours of each day (PR #161); labels are local time. Each day prints
-// at a fixed 11pt over as many pages as its rows need, 25 grid rows
-// (housing bands + door rows) per page with the hour header repeated.
-// At 11pt a landscape page fits PRINT_MAX_HOUR_SLOTS hour slots without
-// clipping, so longer days (at most 15 slots) print in two halves:
-// the first slots, then the remainder. Voided readings sit on a grey
-// cell; empty readings are crossed out. Doors with nothing entered in
-// the printed slots are omitted, as is the band row for doors with no
-// known housing. Backfill provenance is never shown in print/export.
+// at a fixed 11pt over as many pages as its rows need, 25 door rows
+// per page with the hour header repeated. At 11pt a landscape page
+// fits PRINT_MAX_HOUR_SLOTS hour slots without clipping, so longer
+// days (at most 15 slots) print in two halves: the first slots, then
+// the remainder. The grid follows the layout: housing (section) names
+// run vertically in a narrow left strip spanning their doors, under a
+// rotated "Door" header — space reserved ahead of the layout-system
+// rework. Voided readings sit on a grey cell; empty readings are
+// crossed out. Doors with nothing entered in the printed slots are
+// omitted. Backfill provenance is never shown in print/export.
 import {
   PROD_SUBCOLUMN_LABEL,
   UNIT_SUBCOLUMN_LABEL,
@@ -20,7 +22,7 @@ import {
   type DayGridDay,
 } from './day-grid.js';
 
-/** Grid rows (housing bands + door rows) printed on each page of a day. */
+/** Door rows printed on each page of a day. */
 export const PRINT_ROWS_PER_PAGE = 25;
 
 /** Hour slots that fit one landscape page at 11pt without clipping readings. */
@@ -66,7 +68,10 @@ h1 { margin: 0 0 1mm; font-size: 13pt; letter-spacing: -0.01em; }
 .legend { margin: 0 0 3mm; color: #667085; }
 table { width: 100%; border-collapse: collapse; table-layout: fixed; font-variant-numeric: tabular-nums; }
 th, td { border: 1px solid #d0d7de; padding: 1px; text-align: center; overflow: hidden; white-space: nowrap; }
-.housing-band th { background: #0f766e; color: #fff; text-align: left; font-weight: 700; padding: 2px 4px; }
+.section-col { width: 1.75em; }
+.section-head { background: #0f766e; }
+.section-label { background: #0f766e; color: #fff; font-weight: 700; padding: 2px 1px; }
+.door-head span, .section-label span { display: inline-block; writing-mode: vertical-rl; transform: rotate(180deg); }
 .hour-head { background: #eef2f5; font-weight: 700; }
 .sub-temp { background: #e6f4f1; color: #0f766e; font-weight: 700; }
 .sub-product { background: #fdf3e3; color: #92400e; font-weight: 700; }
@@ -96,7 +101,7 @@ function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
   const slots = printHourSlots(grid, hourHalf);
   const slotSet = new Set(slots);
   // Doors with nothing entered in the printed slots are not rendered;
-  // a housing whose doors all drop out renders no band row either.
+  // a housing whose doors all drop out renders no section segment either.
   const renderedSections = grid.sections
     .map(section => ({
       ...section,
@@ -112,39 +117,57 @@ function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
     .flatMap(section => section.doors)
     .reduce((max, door) => Math.max(max, door.doorLabel.length), 0);
   const doorColumnWidth = `${Math.min(20, Math.max(6, longestDoorLabel + 2))}ch`;
-  const columnCount = 1 + slots.length * 2;
   const headHours = slots
     .map(slot => `<th class="hour-head" colspan="2">${escapeHtml(dayGridHourLabel(slot))}</th>`)
     .join('');
   const headSubs = slots
     .map(() => `<th class="sub-temp">${escapeHtml(UNIT_SUBCOLUMN_LABEL)}</th><th class="sub-product">${escapeHtml(PROD_SUBCOLUMN_LABEL)}</th>`)
     .join('');
-  const cols = `<colgroup><col class="door-col" style="width:${doorColumnWidth}">${slots.map(() => '<col><col>').join('')}</colgroup>`;
-  const head = `<thead><tr><th rowspan="2">Door</th>${headHours}</tr>\n<tr>${headSubs}</tr></thead>`;
-  const bodyRows = renderedSections.flatMap(section => {
-    // No band row for doors with no known housing (previously the
-    // literal "Unassigned" row).
-    const band = section.housingLabel !== null
-      ? [`<tr class="housing-band"><th colspan="${columnCount}">${escapeHtml(section.housingLabel)}</th></tr>`]
-      : [];
-    const doorRows = section.doors.map((door, doorIndex) => {
-      const hourBySlot = new Map(door.hours.map(hour => [hour.hourSlot, hour]));
-      const cells = slots.map(slot => {
-        const hour = hourBySlot.get(slot);
-        return hour
-          ? `${cellHtml(hour.temp, 'cell-temp')}${cellHtml(hour.product, 'cell-product')}`
-          : '<td class="cell cell-temp is-missing">—</td><td class="cell cell-product is-missing">—</td>';
-      }).join('');
-      const endClass = doorIndex === section.doors.length - 1 ? ' class="section-end"' : '';
-      return `<tr${endClass}><th class="door-label" scope="row">${escapeHtml(door.doorLabel)}</th>${cells}</tr>`;
-    });
-    return [...band, ...doorRows];
-  });
-  // One table per printed page: at most PRINT_ROWS_PER_PAGE grid rows,
+  const cols = `<colgroup><col class="section-col"><col class="door-col" style="width:${doorColumnWidth}">${slots.map(() => '<col><col>').join('')}</colgroup>`;
+  const head = `<thead><tr><th class="section-head" rowspan="2"></th><th class="door-head" rowspan="2"><span>Door</span></th>${headHours}</tr>\n<tr>${headSubs}</tr></thead>`;
+  // Flatten rendered doors with their section so pages can break
+  // mid-section; the vertical section cell is re-emitted for the
+  // segment of a section that starts each page. Doors with no known
+  // housing get a blank section cell instead of an "Unassigned" row.
+  const flatDoors = renderedSections.flatMap(section =>
+    section.doors.map((door, doorIndex) => ({
+      section,
+      door,
+      isLastOfSection: doorIndex === section.doors.length - 1,
+    })));
+  const doorRowHtml = (
+    entry: (typeof flatDoors)[number],
+    sectionCellHtml: string,
+  ): string => {
+    const { door } = entry;
+    const hourBySlot = new Map(door.hours.map(hour => [hour.hourSlot, hour]));
+    const cells = slots.map(slot => {
+      const hour = hourBySlot.get(slot);
+      return hour
+        ? `${cellHtml(hour.temp, 'cell-temp')}${cellHtml(hour.product, 'cell-product')}`
+        : '<td class="cell cell-temp is-missing">—</td><td class="cell cell-product is-missing">—</td>';
+    }).join('');
+    const endClass = entry.isLastOfSection ? ' class="section-end"' : '';
+    return `<tr${endClass}>${sectionCellHtml}<th class="door-label" scope="row">${escapeHtml(door.doorLabel)}</th>${cells}</tr>`;
+  };
+  // One table per printed page: at most PRINT_ROWS_PER_PAGE door rows,
   // with the hour header repeated on every page of the day.
   const pages: string[][] = [];
-  for (let start = 0; start < bodyRows.length; start += PRINT_ROWS_PER_PAGE) {
-    pages.push(bodyRows.slice(start, start + PRINT_ROWS_PER_PAGE));
+  for (let start = 0; start < flatDoors.length; start += PRINT_ROWS_PER_PAGE) {
+    const pageDoors = flatDoors.slice(start, start + PRINT_ROWS_PER_PAGE);
+    pages.push(pageDoors.map((entry, index) => {
+      const segmentStart = index === 0 || pageDoors[index - 1].section !== entry.section;
+      let sectionCellHtml = '';
+      if (segmentStart) {
+        let segmentLength = 1;
+        while (index + segmentLength < pageDoors.length &&
+          pageDoors[index + segmentLength].section === entry.section) {
+          segmentLength += 1;
+        }
+        sectionCellHtml = `<td class="section-label" rowspan="${segmentLength}"><span>${escapeHtml(entry.section.housingLabel ?? '')}</span></td>`;
+      }
+      return doorRowHtml(entry, sectionCellHtml);
+    }));
   }
   if (pages.length === 0) pages.push([]);
   return pages.map((pageRows, pageIndex) => `<section class="day-page">

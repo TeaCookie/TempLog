@@ -139,8 +139,11 @@ test('print document is standalone with tight print styling and theme colours', 
 test('print document renders housing bands, faded voids and crossed-out empties, and escapes labels', () => {
   const { grids } = gridsWithSessions();
   const html = buildPrintDocumentHtml(grids);
-  assert.ok(html.includes('housing-band'), 'housing band row present');
-  assert.ok(html.includes('Freezer'), 'housing label present');
+  assert.ok(!html.includes('housing-band'), 'no full-width housing band rows');
+  assert.ok(html.includes('section-label'), 'vertical section strip present');
+  assert.ok(html.includes('<span>Freezer</span>'), 'housing name runs vertically in the left strip');
+  assert.ok(html.includes('<span>Door</span>'), 'rotated Door header present');
+  assert.ok(html.includes('writing-mode: vertical-rl'), 'vertical text styling present');
   assert.ok(html.includes('Door &lt;A&gt;'), 'door label escaped');
   assert.ok(!html.includes('Door <A>'), 'raw door label absent');
   assert.ok(html.includes('is-voided'), 'voided styling present');
@@ -182,15 +185,18 @@ test('print document paginates a day at 25 grid rows per page with repeated head
       product: [] as CellChange[],
     }))),
   ], [manyDoors], { fromDay: DAY, toDay: DAY }, { nowMs: NOW });
-  // 1 housing band + 30 door rows = 31 rows -> pages of 25 and 6.
+  // 30 door rows -> pages of 25 and 5; the section strip cell is
+  // re-emitted for the continuation segment on the second page.
   const html = buildPrintDocumentHtml(grids);
   const pages = html.split('<section class="day-page">').slice(1);
   assert.equal(pages.length, 2, 'day splits over two printed pages');
   const count = (text: string, needle: string) => text.split(needle).length - 1;
-  assert.equal(count(pages[0], '<tr'), 25 + 2, 'first page: 25 grid rows + 2 header rows');
-  assert.equal(count(pages[1], '<tr'), 6 + 2, 'second page: 6 grid rows + 2 header rows');
-  assert.equal(count(pages[0], 'door-label'), 24, 'first page holds band + 24 doors');
-  assert.equal(count(pages[1], 'door-label'), 6, 'second page holds remaining 6 doors');
+  assert.equal(count(pages[0], '<tr'), 25 + 2, 'first page: 25 door rows + 2 header rows');
+  assert.equal(count(pages[1], '<tr'), 5 + 2, 'second page: 5 door rows + 2 header rows');
+  assert.equal(count(pages[0], 'door-label'), 25, 'first page holds 25 doors');
+  assert.equal(count(pages[1], 'door-label'), 5, 'second page holds remaining 5 doors');
+  assert.ok(html.includes('rowspan="25"'), 'section strip spans the first page segment');
+  assert.ok(html.includes('rowspan="5"'), 'section strip continues on the second page');
   assert.equal(count(html, 'class="hour-head"'), 2, 'hour header repeated once per page (single slot)');
   assert.equal(count(html, '<h1>'), 1, 'day title only on the first page');
 });
@@ -226,4 +232,6 @@ test('print document omits not-entered doors and the unassigned band row', () =>
   assert.ok(html.includes('Freezer'), 'known housing band renders');
   assert.ok(!html.includes('Missing Door'), 'door with nothing entered is omitted');
   assert.ok(!html.includes('Unassigned'), 'no unassigned band row');
+  assert.equal(html.split('class="section-label"').length - 1, 2,
+    'one strip segment per rendered section (orphan segment is blank)');
 });
