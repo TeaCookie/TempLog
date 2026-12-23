@@ -109,9 +109,11 @@ function describePoint(point: GraphPoint | undefined): string {
   return 'missed';
 }
 
-function marginLabel(worstMargin: number | null): string {
-  if (worstMargin === null) return 'no limit';
-  return worstMargin > 0 ? `worst +${worstMargin.toFixed(1)}° over` : `closest ${worstMargin.toFixed(1)}° under`;
+function marginLabel(rank: { worstMargin: number | null; span: number | null }): string {
+  if (rank.worstMargin !== null) {
+    return rank.worstMargin > 0 ? `worst +${rank.worstMargin.toFixed(1)}° over` : `closest ${rank.worstMargin.toFixed(1)}° under`;
+  }
+  return rank.span !== null ? `swing ${rank.span.toFixed(1)}°` : 'no readings';
 }
 
 /** Stride-downsample drawable runs for mini charts (keeps run endpoints). */
@@ -420,8 +422,8 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
   }, [appliedRange, thresholdMaxFor]);
   const selectedRow = pickedRow ?? topSix[0]?.rowNumber ?? 1;
   const selectedSeries = allSeries.find(series => series.rowNumber === selectedRow) ?? null;
-  const hasAnyThreshold = ranked.some(rank => rank.worstMargin !== null);
   const crossedCount = ranked.filter(rank => rank.crossed).length;
+  const hasSwingRanked = ranked.some(rank => rank.worstMargin === null && rank.span !== null);
 
   async function loadGraph() {
     const requested = dateRangeToMs(fromDate, toDate);
@@ -508,7 +510,7 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
   return (
     <section className="history-graph" aria-labelledby="history-graph-title">
       <h3 id="history-graph-title">History graph</h3>
-      <p>Rows are ranked by attention needed across the chosen range: any row that crossed an upper limit outranks every row that never crossed. Sessions are fetched encrypted for this range only and decrypted in this browser.</p>
+      <p>Rows are ranked by attention needed across the chosen range: any row that crossed an upper limit outranks every row that never crossed, and rows without a configured limit rank by their biggest min-to-max swing. Sessions are fetched encrypted for this range only and decrypted in this browser.</p>
       <div className="history-controls">
         <fieldset className="history-mode">
           <legend>View</legend>
@@ -560,8 +562,8 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
             {' · '}
             {fieldSummary('Product', selectedSeries.product, mode)}
           </p>
-          {!hasAnyThreshold && (
-            <p>No upper limits are configured for these rows, so ranking falls back to row order. Set unit-type limits on the Unit types page and assign doors on the Layouts page to rank by threshold pressure.</p>
+          {hasSwingRanked && (
+            <p>Rows without a configured upper limit are ranked by their biggest min-to-max swing in this range.</p>
           )}
           <div className="history-ranked-top" role="group" aria-label="Top ranked rows">
             {topSix.map((rank, index) => {
@@ -574,12 +576,12 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
                   type="button"
                   className={`history-mini-card${isSelected ? ' history-mini-card-selected' : ''}`}
                   aria-pressed={isSelected}
-                  aria-label={`Rank ${index + 1}: ${doorLabel(rank.rowNumber)}, ${rank.excursions} points above limit, ${marginLabel(rank.worstMargin)}. Show detail.`}
+                  aria-label={`Rank ${index + 1}: ${doorLabel(rank.rowNumber)}, ${rank.excursions} points above limit, ${marginLabel(rank)}. Show detail.`}
                   onClick={() => setPickedRow(rank.rowNumber)}
                 >
                   <span className="history-mini-title">
                     {`#${index + 1} ${doorLabel(rank.rowNumber)}`}
-                    <span className="history-ranked-meta">{` · ${rank.excursions} over · ${marginLabel(rank.worstMargin)}`}</span>
+                    <span className="history-ranked-meta">{` · ${rank.excursions} over · ${marginLabel(rank)}`}</span>
                   </span>
                   <HistoryMiniChart series={series} thresholds={thresholdsForRow(rank.rowNumber)} range={appliedRange} />
                 </button>
@@ -605,7 +607,7 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
                   <span>{`#${index + 1}`}</span>
                   <span>{doorLabel(rank.rowNumber)}</span>
                   <span>{rank.crossed ? `${rank.excursions} over` : 'never crossed'}</span>
-                  <span>{marginLabel(rank.worstMargin)}</span>
+                  <span>{marginLabel(rank)}</span>
                 </button>
               </li>
             ))}

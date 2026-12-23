@@ -80,6 +80,27 @@ test('rankRowSeries: a row that crossed once outranks a row that ran closer but 
   assert.equal(ranked[1].crossed, false);
   assert.ok(Math.abs((ranked[1].worstMargin as number) + 0.01) < 1e-9);
   assert.equal(ranked[2].worstMargin, null);
+  assert.equal(ranked[2].span, 1);
+});
+
+test('rankRowSeries: with no limits anywhere, rows rank by biggest min-to-max swing', () => {
+  const at = (hour: number) => new Date(Date.UTC(2026, 11, 1, hour)).toISOString();
+  const sessions = [
+    graphSession('2026-12-01T00:00:00.000Z', payloadFor('2026-12-01T00:00:00.000Z', new Map([
+      [1, { temp: valueCell(0, at(0)) }],
+      [2, { temp: valueCell(5, at(0)) }],
+      [3, { temp: valueCell(0, at(0)) }],
+    ]))),
+    graphSession('2026-12-01T01:00:00.000Z', payloadFor('2026-12-01T01:00:00.000Z', new Map([
+      [1, { temp: valueCell(10, at(1)) }],
+      [2, { temp: valueCell(6, at(1)) }],
+      [3, { temp: valueCell(9, at(1)) }],
+    ]))),
+  ];
+  const allSeries = [3, 2, 1].map(row => buildRowSeries(sessions, row, 'exact'));
+  const ranked = rankRowSeries(allSeries, () => null);
+  assert.deepEqual(ranked.map(rank => rank.rowNumber), [1, 3, 2]);
+  assert.deepEqual(ranked.map(rank => rank.span), [10, 9, 1]);
 });
 
 test('history ranges clamp to the 90-day retention window', () => {
