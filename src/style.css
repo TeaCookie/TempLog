@@ -1980,3 +1980,63 @@ button[type="submit"]:hover:not(:disabled) {
   line-height: 1.55;
   font-size: 0.9rem;
 }
+
+/* Ranked overview variant (5th prototype): full-width desktop layout,
+   top-six selectors across the top, compact full ranking below detail. */
+.proto-main-wide {
+  width: calc(100% - 2rem);
+  max-width: none;
+}
+
+.proto-ranked-top {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(15rem, 1fr));
+  gap: 0.6rem;
+}
+
+.proto-ranked-meta {
+  font-weight: 400;
+  font-size: 0.82rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.proto-ranked-list {
+  margin: 0;
+  padding-left: 1.2rem;
+  max-height: 17rem;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 0.4rem;
+  background: #fff;
+}
+
+.proto-ranked-list li {
+  border-bottom: 1px solid var(--line);
+}
+
+.proto-ranked-list li:last-child {
+  border-bottom: none;
+}
+
+.proto-ranked-row {
+  display: grid;
+  grid-template-columns: 3rem 8rem 1fr 8rem 11rem;
+  gap: 0.6rem;
+  align-items: center;
+  width: 100%;
+  padding: 0.35rem 0.4rem;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+  font-variant-numeric: tabular-nums;
+}
+
+.proto-ranked-row-selected {
+  background: var(--accent-soft);
+}
+
+.proto-ranked-row-selected .proto-ranked-row {
+  font-weight: 700;
+}
