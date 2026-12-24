@@ -8,7 +8,6 @@ import {
   downloadExport,
   exportFilename,
   readingsToCsv,
-  resolveDoorId,
   type ExportSessionInput,
 } from './data-export.js';
 import type { SessionCell, SessionPayload } from './voiding.js';
@@ -29,28 +28,25 @@ function notRecordedCell(): SessionCell {
   return { state: 'not-recorded', history: [] };
 }
 
-type RowOverride = { temp?: SessionCell; product?: SessionCell; doorId?: string };
+type RowOverride = { temp?: SessionCell; product?: SessionCell };
 
 function makePayload(overrides: Record<number, RowOverride> = {}, hourSlot = SLOT): SessionPayload {
   const rows = Array.from({ length: 50 }, (_, index) => {
     const row = overrides[index + 1] ?? {};
-    const base = {
+    return {
       number: index + 1,
       temp: row.temp ?? notRecordedCell(),
       product: row.product ?? notRecordedCell(),
     };
-    return row.doorId ? { ...base, doorId: row.doorId } : base;
   });
-  // SessionPayload rows gain an optional doorId from #28 layouts; the
-  // export reads it structurally when present.
-  return { version: 1, hourSlot, rows } as SessionPayload;
+  return { version: 1, hourSlot, rows };
 }
 
 function sessionInput(overrides: Record<number, RowOverride> = {}, extra: Partial<ExportSessionInput> = {}): ExportSessionInput {
   return { sessionId: 'session-1', payload: makePayload(overrides), ...extra };
 }
 
-test('export includes values, times, rows and doors', () => {
+test('export includes values, times and rows', () => {
   const input = sessionInput({
     1: { temp: valueCell(-16.4, T1), product: emptyCell(T2) },
     2: { temp: valueCell(4, T2) },
@@ -59,7 +55,6 @@ test('export includes values, times, rows and doors', () => {
   const temp1 = readings.find(r => r.row === 1 && r.field === 'temp');
   assert.equal(temp1?.value, -16.4);
   assert.equal(temp1?.recordedAt, T1);
-  assert.equal(temp1?.doorId, '1');
   assert.equal(temp1?.hourSlot, SLOT);
   assert.equal(temp1?.sessionId, 'session-1');
   assert.equal(temp1?.counted, true);
@@ -71,27 +66,21 @@ test('export includes values, times, rows and doors', () => {
   assert.equal(product1?.counted, false);
 
   const csv = buildCsvExport([input]);
-  assert.match(csv, /^hourSlot,sessionId,row,doorId,field,state,value,recordedAt,voided,counted,isCurrent\r\n/);
+  assert.match(csv, /^hourSlot,sessionId,row,field,state,value,recordedAt,voided,counted,isCurrent\r\n/);
   assert.ok(csv.includes(`-16.4,${T1},false,true,true`));
-  assert.ok(csv.includes(`${SLOT},session-1,2,2,temp,value,4,${T2},false,true,true`));
+  assert.ok(csv.includes(`${SLOT},session-1,2,temp,value,4,${T2},false,true,true`));
 });
 
-test('doors resolve from payload doorId, then mapping, then row number', () => {
-  assert.equal(resolveDoorId(3), '3');
-  assert.equal(resolveDoorId(3, { 3: 'door-c' }), 'door-c');
-  assert.equal(resolveDoorId(3, new Map([[3, 'door-c']])), 'door-c');
-  assert.equal(resolveDoorId(3, row => `door-${row}`), 'door-3');
-  assert.equal(resolveDoorId(3, { 3: 'door-c' }, 'door-payload'), 'door-payload');
-
+test('readings are row-number based with no door label fields (#168)', () => {
   const input = sessionInput({
-    1: { temp: valueCell(1, T1), doorId: 'door-a' },
+    1: { temp: valueCell(1, T1) },
     2: { temp: valueCell(2, T1) },
-    3: { temp: valueCell(3, T1) },
   });
-  const readings = buildExportReadings([input], { doors: { 1: 'mapped-a', 2: 'door-b' } });
-  assert.equal(readings.find(r => r.row === 1)?.doorId, 'door-a');
-  assert.equal(readings.find(r => r.row === 2)?.doorId, 'door-b');
-  assert.equal(readings.find(r => r.row === 3)?.doorId, '3');
+  const readings = buildExportReadings([input]);
+  const row1 = readings.find(r => r.row === 1 && r.field === 'temp');
+  assert.equal(row1?.value, 1);
+  assert.equal('doorId' in row1!, false);
+  assert.equal('doorId' in buildJsonExportObject([input], { exportedAt: T1 }).sessions[0].rows[0], false);
 });
 
 test('voided readings stay in the export flagged and uncounted; restored readings count', () => {
@@ -159,27 +148,27 @@ test('readings sort by hour slot, row and time regardless of input order', () =>
   assert.deepEqual(readings.map(r => r.sessionId), ['a', 'b']);
 });
 
-test('CSV escapes door IDs containing commas and quotes', () => {
-  const input = sessionInput({ 1: { temp: valueCell(5, T1) } });
-  const csv = buildCsvExport([input], { doors: { 1: 'door,"x"' }, includeNotRecorded: false });
+test('CSV escapes session IDs containing commas and quotes', () => {
+  const input = sessionInput({ 1: { temp: valueCell(5, T1) } }, { sessionId: 'sess,"x"' });
+  const csv = buildCsvExport([input], { includeNotRecorded: false });
   const line = csv.split('\r\n').find(l => l.includes('temp,value'));
-  assert.ok(line?.includes('"door,""x"""'));
-  assert.equal(readingsToCsv([]), 'hourSlot,sessionId,row,doorId,field,state,value,recordedAt,voided,counted,isCurrent\r\n');
+  assert.ok(line?.includes('"sess,""x"""'));
+  assert.equal(readingsToCsv([]), 'hourSlot,sessionId,row,field,state,value,recordedAt,voided,counted,isCurrent\r\n');
 });
 
-test('JSON export carries sessions, rows, doors, values and times', () => {
+test('JSON export carries sessions, rows, values and times', () => {
   const input = sessionInput({ 1: { temp: valueCell(-3.5, T1), product: emptyCell(T2) } });
-  const text = buildJsonExport([input], { exportedAt: T2, doors: { 1: 'door-freezer-1' } });
+  const text = buildJsonExport([input], { exportedAt: T2 });
   const parsed = JSON.parse(text) as ReturnType<typeof buildJsonExportObject>;
   assert.equal(parsed.version, 1);
   assert.equal(parsed.format, 'templog-export');
   assert.equal(parsed.exportedAt, T2);
   assert.equal(parsed.sessions[0].hourSlot, SLOT);
-  assert.equal(parsed.sessions[0].rows[0].doorId, 'door-freezer-1');
+  assert.equal(parsed.sessions[0].rows[0].number, 1);
   assert.equal(parsed.sessions[0].rows[0].temp.value, -3.5);
   assert.equal(parsed.sessions[0].rows[0].temp.recordedAt, T1);
   assert.equal(parsed.sessions[0].rows[0].product.state, 'empty');
-  assert.equal(parsed.readings.find(r => r.row === 1 && r.field === 'temp')?.doorId, 'door-freezer-1');
+  assert.equal(parsed.readings.find(r => r.row === 1 && r.field === 'temp')?.value, -3.5);
 });
 
 test('empty export is a header-only CSV and empty JSON sessions', () => {

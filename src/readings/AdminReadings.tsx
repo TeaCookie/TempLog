@@ -24,11 +24,7 @@ import {
 } from './data-export';
 import { formatBackfillProvenance } from './backfill';
 import { ManagerBackfillForm } from './ManagerBackfillForm';
-import { resolveRowDoor, type LayoutVersion } from './layouts';
-import {
-  type DoorIdResolver,
-  type UnitTypesConfig,
-} from './unit-types';
+import type { LayoutVersion } from './layouts';
 import {
   buildHourlySeries,
   formatHourlyPoint,
@@ -50,13 +46,10 @@ import { useSharedSessions, type SessionListRecord, type SharedSessions } from '
 
 type EncryptedSessionRecord = SessionListRecord;
 
-export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfig, resolveDoorId, sharedSessions }: {
+export function AdminReadings({ privateKeyPem, managerIdentityId, sharedSessions }: {
   privateKeyPem: string;
   managerIdentityId?: string;
-  /** Decrypted private unit types + limits (#29); highlighting also needs the #28 door resolver. */
-  unitTypesConfig?: UnitTypesConfig | null;
-  resolveDoorId?: DoorIdResolver;
-  /** Dashboard-owned shared dataset (Sessions + History tabs); falls back to a private store standalone. */
+  /** Dashboard-owned shared dataset (Sessions + History tabs, incl. layouts); falls back to a private store standalone. */
   sharedSessions?: SharedSessions;
 }) {
   const ownShared = useSharedSessions(privateKeyPem, managerIdentityId);
@@ -78,10 +71,6 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const [printLoading, setPrintLoading] = React.useState(false);
   const [printStatus, setPrintStatus] = React.useState('');
   const [printHalf, setPrintHalf] = React.useState<PrintHourHalf>('first');
-  // #29 highlighting resolves doors through the #28 layouts loaded below
-  // unless the caller supplied its own resolver.
-  const effectiveResolveDoorId: DoorIdResolver = resolveDoorId
-    ?? ((rowNumber, hourSlot) => resolveRowDoor(layouts, hourSlot, rowNumber)?.doorId ?? undefined);
   async function loadSessions() {
     // The shared store owns the fetch/decrypt; deriving below picks the
     // result up. Reloading (button, backfill submit) is a refresh there.
@@ -495,8 +484,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
           voidsBySession={voidsBySession}
           auditByCell={auditByCell}
           busyCell={busyCell}
-          unitTypesConfig={unitTypesConfig}
-          resolveDoorId={effectiveResolveDoorId}
+          layouts={layouts}
           onVoid={setCellVoid}
           onAudit={loadAuditHistory}
         />

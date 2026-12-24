@@ -1,14 +1,23 @@
 // Shared day-grid builder for print-by-day and Excel export (issue #146).
 //
 // Consumes already-decrypted sessions plus the effective layout per date
-// and produces one grid per day: housings in layout order, doors under
-// their housing, and the local day's hour slots split into unit (temp)
-// and prod (product) sub-columns side by side. Both the generated print
-// document and the Excel workbook render this model, so their grids
-// cannot drift. Days and labels are local; slots remain UTC-aligned
-// instants. Print additionally compacts a day to its first-to-last
-// session hours (see `sessionHourSlots`, from PR #161); Excel keeps the
-// full local day.
+// and produces one grid per day: sections in range order, recorder rows
+// under their section, and the local day's hour slots split into unit
+// (temp) and prod (product) sub-columns side by side. Both the generated
+// print document and the Excel workbook render this model, so their
+// grids cannot drift. Days and labels are local; slots remain
+// UTC-aligned instants. Print additionally compacts a day to its
+// first-to-last session hours (see `sessionHourSlots`, from PR #161);
+// Excel keeps the full local day.
+//
+// Row identity is the recorder row number in every layout version
+// (#168 sections): a row's cells always come from that row, and the
+// section grouping is the one in effect at the day's start (rows first
+// covered by a layout that becomes effective mid-day join under that
+// layout's section). Rows with data outside every section render in
+// an unnamed trailing group instead of being dropped; with no layout
+// at all, rows fall back to the recorder row numbers present in the
+// day's sessions.
 //
 // Same-hour conflicts mirror the hourly view (#26) exactly: the builder
 // reuses `buildHourlySeries`, so the latest `recordedAt` per cell wins
@@ -71,18 +80,17 @@ export type DayGridHour = {
   product: DayGridCell;
 };
 
-export type DayGridDoor = {
-  doorId: string | null;
-  doorLabel: string;
-  /** Representative recorder row (effective-layout row, or fallback row). */
-  row: number | null;
+/** One recorder row in a day grid; the row number is its identity and label. */
+export type DayGridRow = {
+  row: number;
+  rowLabel: string;
   hours: DayGridHour[];
 };
 
+/** Rows grouped under one layout section (null name = unnamed trailing group). */
 export type DayGridSection = {
-  housingId: string | null;
-  housingLabel: string | null;
-  doors: DayGridDoor[];
+  sectionName: string | null;
+  rows: DayGridRow[];
 };
 
 export type DayGridDay = {
@@ -179,12 +187,9 @@ function toDayGridCell(point: HourlyPoint | undefined): DayGridCell {
   };
 }
 
-type DoorDraft = {
-  doorId: string | null;
-  doorLabel: string;
-  housingId: string | null;
-  housingLabel: string | null;
-  row: number | null;
+type RowDraft = {
+  row: number;
+  sectionName: string | null;
   encounter: number;
 };
 
@@ -197,119 +202,85 @@ function buildDayGrid(
   const dayStartMs = parseLocalDateInput(day);
   const dayLayout = dayStartMs !== null
     ? layoutEffectiveAt(layouts, new Date(dayStartMs).toISOString())
-    : undefined;
+    : null;
 
-  const drafts = new Map<string, DoorDraft>();
+  const drafts = new Map<number, RowDraft>();
   let encounter = 0;
-  const addDoor = (draft: Omit<DoorDraft, 'encounter'>) => {
-    const key = draft.doorId ?? `row:${draft.row}`;
-    if (!drafts.has(key)) drafts.set(key, { ...draft, encounter: encounter++ });
+  const addRow = (row: number, sectionName: string | null) => {
+    if (!drafts.has(row)) drafts.set(row, { row, sectionName, encounter: encounter++ });
+  };
+  const addLayoutRows = (layout: LayoutVersion) => {
+    const ordered = [...layout.sections].sort((a, b) => a.fromRow - b.fromRow || a.toRow - b.toRow);
+    for (const section of ordered) {
+      for (let row = section.fromRow; row <= section.toRow; row += 1) {
+        addRow(row, section.name);
+      }
+    }
   };
 
-  if (dayLayout) {
-    const housingById = new Map(dayLayout.housings.map(h => [h.housingId, h]));
-    for (const door of dayLayout.doors) {
-      const mapping = dayLayout.rowToDoor.find(entry => entry.doorId === door.doorId);
-      if (!mapping) continue;
-      const housing = housingById.get(door.housingId);
-      addDoor({
-        doorId: door.doorId, doorLabel: door.label, row: mapping.row,
-        housingId: housing?.housingId ?? null, housingLabel: housing?.label ?? null,
-      });
-    }
-  }
-  // Doors that only become effective during this day (mid-day layout
+  if (dayLayout) addLayoutRows(dayLayout);
+  // Rows that only become sectioned during this day (mid-day layout
   // change) join the grid through the layout in effect at their hour.
   for (const slot of hourSlots) {
     const layout = layoutEffectiveAt(layouts, slot);
     if (!layout || layout === dayLayout) continue;
-    const housingById = new Map(layout.housings.map(h => [h.housingId, h]));
-    for (const mapping of layout.rowToDoor) {
-      const door = layout.doors.find(entry => entry.doorId === mapping.doorId);
-      if (!door) continue;
-      const housing = housingById.get(door.housingId);
-      addDoor({
-        doorId: door.doorId, doorLabel: door.label, row: mapping.row,
-        housingId: housing?.housingId ?? null, housingLabel: housing?.label ?? null,
-      });
-    }
+    addLayoutRows(layout);
   }
-  if (drafts.size === 0) {
-    const rows = new Set<number>();
-    for (const session of sessions) {
-      if (!hourSlots.includes(hourStartIso(session.hourSlot) ?? '')) continue;
-      for (const row of session.payload.rows) rows.add(row.number);
-    }
-    for (const row of [...rows].sort((a, b) => a - b)) {
-      addDoor({
-        doorId: null, doorLabel: String(row), row,
-        housingId: null, housingLabel: null,
-      });
-    }
+  // Rows with data in this day that no section covers join the unnamed
+  // trailing group (never silently dropped). With no layout at all this
+  // is exactly the row-number fallback: only rows present in sessions.
+  const dataRows = new Set<number>();
+  for (const session of sessions) {
+    if (!hourSlots.includes(hourStartIso(session.hourSlot) ?? '')) continue;
+    for (const row of session.payload.rows) dataRows.add(row.number);
   }
+  for (const row of [...dataRows].sort((a, b) => a - b)) addRow(row, null);
 
-  const rowForDoorHour = (draft: DoorDraft, hourSlot: string): number | null => {
-    if (draft.doorId === null) return draft.row;
-    const layout = layoutEffectiveAt(layouts, hourSlot);
-    const mapping = layout?.rowToDoor.find(entry => entry.doorId === draft.doorId);
-    return mapping?.row ?? draft.row;
-  };
-
-  const neededRows = new Set<number>();
-  for (const draft of drafts.values()) {
-    for (const slot of hourSlots) {
-      const row = rowForDoorHour(draft, slot);
-      if (row !== null) neededRows.add(row);
-    }
-  }
   const seriesByRow = new Map<number, ReturnType<typeof buildHourlySeries>>();
-  for (const row of neededRows) {
+  for (const row of drafts.keys()) {
     seriesByRow.set(row, buildHourlySeries(sessions, row, hourSlots));
   }
 
-  const sectionsByKey = new Map<string, DayGridSection & { encounter: number }>();
+  const daySectionOrder = new Map<string, number>();
+  if (dayLayout) {
+    [...dayLayout.sections]
+      .sort((a, b) => a.fromRow - b.fromRow || a.toRow - b.toRow)
+      .forEach((section, index) => {
+        if (!daySectionOrder.has(section.name)) daySectionOrder.set(section.name, index);
+      });
+  }
+  const sectionsByKey = new Map<string, DayGridSection & { encounter: number; order: number }>();
   for (const draft of drafts.values()) {
-    const key = draft.housingId ?? '';
+    const key = draft.sectionName ?? '';
     const section = sectionsByKey.get(key) ?? {
-      housingId: draft.housingId, housingLabel: draft.housingLabel,
-      doors: [], encounter: draft.encounter,
+      sectionName: draft.sectionName,
+      rows: [],
+      encounter: draft.encounter,
+      order: draft.sectionName !== null && daySectionOrder.has(draft.sectionName)
+        ? daySectionOrder.get(draft.sectionName) as number
+        : Number.MAX_SAFE_INTEGER,
     };
     if (!sectionsByKey.has(key)) sectionsByKey.set(key, section);
-    const hours: DayGridHour[] = hourSlots.map((hourSlot, index) => {
-      const row = rowForDoorHour(draft, hourSlot);
-      const locked = row !== null ? seriesByRow.get(row)?.[index] : undefined;
-      return {
-        hourSlot,
-        hour: new Date(hourSlot).getHours(),
-        label: dayGridHourLabel(hourSlot),
-        temp: toDayGridCell(locked?.temp),
-        product: toDayGridCell(locked?.product),
-      };
-    });
-    section.doors.push({
-      doorId: draft.doorId, doorLabel: draft.doorLabel, row: draft.row, hours,
-    });
+    const series = seriesByRow.get(draft.row);
+    const hours: DayGridHour[] = hourSlots.map((hourSlot, index) => ({
+      hourSlot,
+      hour: new Date(hourSlot).getHours(),
+      label: dayGridHourLabel(hourSlot),
+      temp: toDayGridCell(series?.[index]?.temp),
+      product: toDayGridCell(series?.[index]?.product),
+    }));
+    section.rows.push({ row: draft.row, rowLabel: String(draft.row), hours });
   }
 
-  const dayHousingOrder = new Map(
-    (dayLayout?.housings ?? []).map((housing, index) => [housing.housingId, index]),
-  );
   const sections = [...sectionsByKey.values()]
     .sort((a, b) => {
-      const aOrder = a.housingId !== null && dayHousingOrder.has(a.housingId)
-        ? dayHousingOrder.get(a.housingId) as number : Number.MAX_SAFE_INTEGER;
-      const bOrder = b.housingId !== null && dayHousingOrder.has(b.housingId)
-        ? dayHousingOrder.get(b.housingId) as number : Number.MAX_SAFE_INTEGER;
-      if (a.housingId === null) return 1;
-      if (b.housingId === null) return -1;
-      return aOrder !== bOrder ? aOrder - bOrder : a.encounter - b.encounter;
+      if (a.sectionName === null) return 1;
+      if (b.sectionName === null) return -1;
+      return a.order !== b.order ? a.order - b.order : a.encounter - b.encounter;
     })
     .map(section => ({
-      housingId: section.housingId,
-      housingLabel: section.housingLabel,
-      doors: [...section.doors].sort((a, b) =>
-        (a.row ?? Number.MAX_SAFE_INTEGER) - (b.row ?? Number.MAX_SAFE_INTEGER) ||
-        a.doorLabel.localeCompare(b.doorLabel)),
+      sectionName: section.sectionName,
+      rows: [...section.rows].sort((a, b) => a.row - b.row),
     }));
 
   const slotSet = new Set(hourSlots);
@@ -326,7 +297,7 @@ function buildDayGrid(
  * Build one print/Excel grid per day in the clamped range. Sessions
  * outside the range are ignored by the hourly merge; days with no
  * sessions still render (every cell missing) when a layout exists, and
- * render empty when neither layout nor sessions name any door.
+ * render empty when neither layout nor sessions name any row.
  */
 export function buildDayGrids(
   sessions: readonly DayGridSessionInput[],
@@ -337,4 +308,3 @@ export function buildDayGrids(
   const { days } = clampPrintDayRange(range.fromDay, range.toDay, options.nowMs ?? Date.now());
   return days.map(day => buildDayGrid(day, sessions, layouts));
 }
-

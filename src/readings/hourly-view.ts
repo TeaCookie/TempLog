@@ -140,7 +140,7 @@ function toPoint(candidate: Candidate | null, hourSlot: string): HourlyPoint {
 }
 
 /**
- * Hourly series for one row (door) across `hourSlots`: the latest reading
+ * Hourly series for one recorder row across `hourSlots`: the latest reading
  * per hour per field, with missed hours as gaps (`kind: 'gap'`). Omitting
  * `hourSlots` spans the earliest to latest input session inclusive, so
  * empty input yields no rows; pass an explicit axis (for example

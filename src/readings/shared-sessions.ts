@@ -6,8 +6,9 @@
 // re-decrypts. History range presets filter the loaded set locally;
 // Refresh re-runs the fetch (already-decrypted payloads come from the
 // cache, keyed by session id + snapshot version). Layouts load with
-// the same refresh so door resolution and unit-type thresholds stay
-// in step with the sessions they annotate.
+// the same refresh so section resolution and unit-type thresholds
+// (#168: types live inside layout versions) stay in step with the
+// sessions they annotate.
 import React from 'react';
 import { getApiToken } from '../auth';
 import { decryptSession, type EncryptedSession } from './session-crypto';

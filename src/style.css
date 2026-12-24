@@ -955,7 +955,6 @@ button[type="submit"]:hover:not(:disabled) {
 
 .admin-readings,
 .admin-layouts,
-.unit-types,
 .history-graph,
 .push-proof {
   display: grid;
@@ -970,8 +969,6 @@ button[type="submit"]:hover:not(:disabled) {
 .admin-readings h3,
 .admin-layouts h2,
 .admin-layouts h3,
-.unit-types h2,
-.unit-types h3,
 .history-graph h3,
 .push-proof h2 {
   margin: 0;
@@ -979,7 +976,6 @@ button[type="submit"]:hover:not(:disabled) {
 
 .admin-readings p,
 .admin-layouts p,
-.unit-types p,
 .history-graph p,
 .push-proof p {
   margin: 0;
@@ -1810,8 +1806,8 @@ button[type="submit"]:hover:not(:disabled) {
 }
 
 .print-day-grid .print-hour-head,
-.print-day-grid .print-housing-head,
-.print-day-grid .print-door-head {
+.print-day-grid .print-section-head,
+.print-day-grid .print-row-head {
   background: #eef2f5;
   font-weight: 700;
 }
@@ -1828,19 +1824,19 @@ button[type="submit"]:hover:not(:disabled) {
   font-weight: 700;
 }
 
-.print-day-grid .print-door-label {
+.print-day-grid .print-row-label {
   text-align: left;
   font-weight: 600;
   background: #f8fafc;
 }
 
-.print-day-grid .print-housing-label {
+.print-day-grid .print-section-label {
   background: #e6f4f1;
   font-weight: 700;
   vertical-align: middle;
 }
 
-.print-day-grid .print-housing-label span {
+.print-day-grid .print-section-label span {
   display: inline-block;
   writing-mode: vertical-rl;
   transform: rotate(180deg);

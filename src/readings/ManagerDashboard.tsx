@@ -5,15 +5,12 @@ import { AdminLayouts } from './AdminLayouts';
 import { AdminReadings } from './AdminReadings';
 import { HistoryGraph } from './HistoryGraph';
 import { ManagerRecorders } from './ManagerRecorders';
-import { UnitTypesAdmin } from './UnitTypesAdmin';
-import type { UnitTypesConfig } from './unit-types';
 import { useSharedSessions } from './shared-sessions';
 
 const MANAGER_PAGES = [
   { id: 'sessions', label: 'Sessions' },
   { id: 'history', label: 'History graph' },
   { id: 'layouts', label: 'Layouts' },
-  { id: 'unit-types', label: 'Unit types' },
   { id: 'recorders', label: 'Recorders' },
   { id: 'notifications', label: 'Notifications' },
   { id: 'key-security', label: 'Key & security' },
@@ -30,15 +27,14 @@ function pageFromHash(): ManagerPageId {
  * Manager shell (unlocked admin key required). Each tool lives on its own
  * page behind the left navigation instead of one stacked dashboard; the
  * page is mirrored in the URL hash (`#/sessions`, `#/layouts`, ...) so a
- * refresh or back button stays on the same tool. The key vault, unit-type
- * config state, and lock action are owned by AdminKeySetup and handed in
- * through these props.
+ * refresh or back button stays on the same tool. The key vault and lock
+ * action are owned by AdminKeySetup and handed in through these props;
+ * unit types live inside layout versions (#168), so sessions/history
+ * read limits from the shared layouts instead of a separate config.
  */
 export function ManagerDashboard(props: {
   privateKeyPem: string;
   managerIdentityId?: string;
-  unitTypesConfig: UnitTypesConfig | null;
-  onUnitTypesConfigChange: (config: UnitTypesConfig | null) => void;
   onLock: () => void;
   keyPage: React.ReactNode;
   /** Issue #144: republish the signed manager directory after a key reset or manager delete. */
@@ -80,21 +76,17 @@ export function ManagerDashboard(props: {
           <AdminReadings
             privateKeyPem={props.privateKeyPem}
             managerIdentityId={props.managerIdentityId}
-            unitTypesConfig={props.unitTypesConfig}
             sharedSessions={sharedSessions}
           />
         )}
         {page === 'history' && (
-          <HistoryGraph privateKeyPem={props.privateKeyPem} managerIdentityId={props.managerIdentityId} unitTypesConfig={props.unitTypesConfig} sharedSessions={sharedSessions} />
+          <HistoryGraph privateKeyPem={props.privateKeyPem} managerIdentityId={props.managerIdentityId} sharedSessions={sharedSessions} />
         )}
         {page === 'layouts' && (
-          <AdminLayouts privateKeyPem={props.privateKeyPem} managerIdentityId={props.managerIdentityId} />
-        )}
-        {page === 'unit-types' && (
-          <UnitTypesAdmin
+          <AdminLayouts
             privateKeyPem={props.privateKeyPem}
             managerIdentityId={props.managerIdentityId}
-            onConfigChange={props.onUnitTypesConfigChange}
+            onSaved={() => { void sharedSessions.refresh(); }}
           />
         )}
         {page === 'recorders' && <ManagerRecorders onManagerDirectoryChanged={props.onManagerDirectoryChanged} />}
