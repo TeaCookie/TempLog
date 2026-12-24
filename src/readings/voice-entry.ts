@@ -120,13 +120,24 @@ export type VoiceClassification =
   | { kind: 'reject'; transcript: string }
   | { kind: 'ignore' };
 
-/** Grammar used by the Vosk proof: number words only, plus `[unk]`. */
+/**
+ * Grammar used by the Vosk proof: number words only, plus `[unk]`.
+ * Deliberately excludes `forty`/`fifty`/`sixty` (issue #166): readings
+ * that low never occur in this deployment, and `forty` is acoustically
+ * close to `twenty`, so the decoder used to record forty-something for a
+ * spoken twenty-something. With those words out of the grammar Vosk
+ * cannot emit them by voice at all. The number parser still parses them
+ * for keypad/manual entry; only voice is restricted.
+ */
 export const VOICE_GRAMMAR_WORDS = [
   'zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine',
   'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen',
-  'seventeen', 'eighteen', 'nineteen', 'twenty', 'thirty', 'forty', 'fifty',
-  'sixty', 'point', 'negative', 'positive', '[unk]',
+  'seventeen', 'eighteen', 'nineteen', 'twenty', 'thirty',
+  'point', 'negative', 'positive', '[unk]',
 ] as const;
+
+/** Tens words excluded from the Vosk grammar above; see issue #166. */
+const VOICE_EXCLUDED_TENS_WORDS: ReadonlySet<string> = new Set(['forty', 'fifty', 'sixty']);
 
 export const VOSK_SCRIPT_URL = '/vendor/vosk.js';
 export const VOSK_MODEL_URL = '/vendor/vosk-model-small-en-us-0.15.tar.gz';
@@ -134,11 +145,18 @@ export const VOSK_MODEL_URL = '/vendor/vosk-model-small-en-us-0.15.tar.gz';
 /**
  * Classify one recognized (or typed) utterance. Empty input is silence and
  * is ignored; any other non-empty input that the number parser rejects is
- * a rejection the caller must acknowledge with sound and a flash.
+ * a rejection the caller must acknowledge with sound and a flash. An
+ * utterance containing an excluded tens word (`forty`/`fifty`/`sixty`,
+ * issue #166) is also a rejection — never a recorded forty-something by
+ * voice — even though the parser itself still parses those words for
+ * keypad/manual entry.
  */
 export function classifyVoiceWords(words: string, negativeOn: boolean): VoiceClassification {
   const transcript = words.trim();
   if (!transcript) return { kind: 'ignore' };
+  if (transcript.toLowerCase().split(/\s+/).some((token) => VOICE_EXCLUDED_TENS_WORDS.has(token))) {
+    return { kind: 'reject', transcript };
+  }
   const value = parseReading(transcript, negativeOn);
   if (value === null) return { kind: 'reject', transcript };
   return { kind: 'number', value, transcript };
