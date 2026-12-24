@@ -23,9 +23,8 @@ import type { LocalCells, LocalSessionState } from './local-session-store';
  * reset callbacks ReadingForm wires into `callbacksRef` (clear the draft
  * after a commit, reset focus after a Finish wipe).
  *
- * The ref mirrors exist so async voice saves queued in
- * use-reading-voice.ts always read the latest focus and toggles instead
- * of a stale render closure.
+ * The ref mirrors exist so voice saves in use-reading-voice.ts always
+ * read the latest focus and toggles instead of a stale render closure.
  */
 export interface ReadingEntrySession {
   cells: LocalCells;
@@ -52,7 +51,7 @@ export function useReadingEntry(session: ReadingEntrySession) {
   React.useEffect(() => { negativeRef.current = negative; }, [negative]);
   React.useEffect(() => { skipProductRef.current = skipProduct; }, [skipProduct]);
 
-  /** Focus a cell and mirror it synchronously for queued voice saves. */
+  /** Focus a cell and mirror it synchronously for voice saves. */
   function setFocusedAndRef(next: FocusedCell) {
     focusedRef.current = next;
     setFocused(next);
