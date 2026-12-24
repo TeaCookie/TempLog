@@ -149,7 +149,7 @@ export default async function workflow(host) {
       "Classify unblocked issues into: roots (foundations other issues build on; cap at " + maxRoots + "), stacked (depend on a root or another stacked issue's API/files), held (broad refactors of files that stacked issues also touch — these run last).",
       "For each root/stacked item return {issue, branch: 'issue-<N>-<slug>', baseIssue?: root issue number for stacked, contract: frozen API/file seams sibling agents must share (endpoint shapes, ack fields, file ownership, shared-table ownership)}. Keep contracts short and exact.",
       "Also list currently open PRs (gh pr list) so roots do not duplicate in-flight work; note any issue already covered by an open PR as unresolved instead of classifying it.",
-      "evidence: one line per classified issue with blocker proof. unresolved: anything ambiguous (missing Blocked-by, circular notes, PR overlap).",
+      "evidence: one line per classified issue with blocker proof, including negative confirmations (Blocked-by: none or every blocker CLOSED, no circular pair, no open-PR overlap). unresolved: ONLY genuine gaps that prevent classification — an item you could not classify, a blocker whose state you could not check, or an issue already covered by an open PR; return [] when there are none. Never put checked-and-clear confirmations, 'No ...' findings, or classification rationale (e.g. why an issue is held) in unresolved.",
     ].join("\n"),
     label: "inventory",
     schema: planSchema,
