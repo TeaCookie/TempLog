@@ -13,8 +13,10 @@ import {
 } from './local-session-store';
 import {
   conflictMessage,
+  createLatestOnlySyncRunner,
   draftAckAccepted,
   entryAllowed,
+  fetchWithTimeout,
   finalizeAckAccepted,
   httpSyncError,
   isEntryClosedAtDeadline,
@@ -25,11 +27,15 @@ import {
   serverFinalized,
   serverSessionOf,
   SYNC_DEBOUNCE_MS,
+  SYNC_FETCH_TIMEOUT_MS,
   SYNC_HEARTBEAT_MS,
   syncCompleteAckAccepted,
   syncDue,
+  withTimeout,
+  type FetchLike,
   type SessionAckBody,
 } from './session-sync';
+import { createCoalescingSaver } from './coalescing-saver';
 import { commitDecision, entryBlockMessage, needsSync, reconcileLoadedSession } from './recorder-session-state';
 import { cellsHaveEntries, emptyCells } from './reading-cells';
 import type { KeyTrustStatus } from './use-admin-key-trust';
@@ -41,7 +47,10 @@ import type { KeyTrustStatus } from './use-admin-key-trust';
  * contract: loading/resuming the encrypted local session, reconciling it
  * with the server, online creation, local-first commits, debounced draft
  * sync, durable (queued offline) Finish, and the wipe that happens only
- * after finalization + sync-complete acknowledgements. It never touches
+ * after finalization + sync-complete acknowledgements. Since #165 the
+ * local save (coalescing saver) and network sync (latest-only runner with
+ * timed-out fetches) run on separate paths, so a hung upload can never
+ * delay a painted commit. It never touches
  * entry-control presentation state; the two entry resets the old inline
  * code performed (clearing the numpad draft on commit, resetting focus
  * after a completed Finish) arrive through `callbacksRef`.
@@ -49,6 +58,23 @@ import type { KeyTrustStatus } from './use-admin-key-trust';
 
 /** Frozen #76 contract mount; the legacy `/api/sessions` mount is not used by recorders. */
 const SESSIONS_BASE = '/api/readings/sessions';
+
+/** Bound `fetch` (kept bound so it is safe to pass around detached). */
+const boundedFetch: FetchLike = (input, init) => fetch(input, init);
+
+/** Honest recorder-facing message when the encrypted on-device save fails. */
+const LOCAL_SAVE_FAILED_MESSAGE = 'This browser could not save this reading on this phone.';
+
+/**
+ * One unit of work for the local saver (#165): a full-state snapshot to
+ * persist, the in-memory state it was committed from (the cross-tab guard
+ * compares the persisted copy against that base), or a wipe ordered after
+ * every queued save. A wipe carries infinite version so no queued save can
+ * resurrect the snapshot after it.
+ */
+type PersistItem =
+  | { type: 'save'; state: LocalSessionState; base?: LocalSessionState }
+  | { type: 'clear' };
 
 export type CreatedSession = {
   id: string; hourSlot: string; deadline: string; snapshotVersion: number;
@@ -90,7 +116,20 @@ export function useRecorderSession(options: {
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState('');
   const [nowTick, setNowTick] = useState(() => Date.now());
-  const queueRef = useRef<Promise<void>>(Promise.resolve());
+  // #165: local persistence and network sync run on separate paths that
+  // never block each other. Commits paint from in-memory state and hand
+  // their snapshots to the coalescing saver (the only local-store writer);
+  // the sync runner is single-flight and always uploads the latest version.
+  const persistItemRef = useRef<(item: PersistItem) => Promise<void>>(async () => undefined);
+  const [localSaver] = useState(() => createCoalescingSaver<PersistItem>(
+    (item) => persistItemRef.current(item),
+    (item) => (item.type === 'clear' ? Number.POSITIVE_INFINITY : item.state.snapshotVersion),
+  ));
+  const syncOnceRef = useRef<() => Promise<void>>(async () => undefined);
+  const [syncRunner] = useState(() => createLatestOnlySyncRunner(
+    () => syncOnceRef.current(),
+    () => needsSync(localStateRef.current),
+  ));
   const syncLatestRef = useRef<() => Promise<void>>(async () => undefined);
   const syncTimerRef = useRef<number | undefined>(undefined);
   const fallbackCells = useMemo(emptyCells, []);
@@ -103,10 +142,43 @@ export function useRecorderSession(options: {
     setLocalState(next);
   }
 
-  function enqueue(operation: () => Promise<void>): Promise<void> {
-    const run = queueRef.current.then(operation, operation);
-    queueRef.current = run.then(() => undefined, () => undefined);
-    return run;
+  /**
+   * The saver's single write path. A commit item first passes the cross-tab
+   * guard against its base state (another tab may have advanced, finished,
+   * or wiped the shared snapshot while this tab kept recording); adopting
+   * the persisted state replaces the painted copy and surfaces why. Every
+   * other path reaches here already holding the latest in-memory state.
+   */
+  async function persistItem(item: PersistItem): Promise<void> {
+    const store = localStore;
+    if (!store) return;
+    if (item.type === 'clear') {
+      await store.clear(deviceId);
+      return;
+    }
+    const { state: next, base } = item;
+    if (base) {
+      let persisted: LocalSessionState | null;
+      try { persisted = await store.load(deviceId); }
+      catch { persisted = base; }
+      const decision = commitDecision(persisted, base);
+      if (decision.action === 'adopt-persisted') {
+        applyLocalState(decision.state);
+        setStatus(decision.status);
+        return;
+      }
+    }
+    await store.save(deviceId, next);
+  }
+  persistItemRef.current = persistItem;
+
+  function enqueueLocalSave(item: PersistItem): Promise<void> {
+    return localSaver.enqueue(item);
+  }
+
+  /** Wipe ordered after every queued local save, so nothing resurrects it. */
+  function clearLocalSnapshot(): Promise<void> {
+    return enqueueLocalSave({ type: 'clear' });
   }
 
   useEffect(() => {
@@ -132,14 +204,14 @@ export function useRecorderSession(options: {
         try {
           const token = await getApiToken();
           if (token) {
-            const response = await fetch(SESSIONS_BASE + '/' + existing.sessionId + '/state?deviceId=' + encodeURIComponent(deviceId), {
+            const response = await fetchWithTimeout(boundedFetch, SESSIONS_BASE + '/' + existing.sessionId + '/state?deviceId=' + encodeURIComponent(deviceId), {
               headers: { Authorization: 'Bearer ' + token }, cache: 'no-store',
-            });
+            }, SYNC_FETCH_TIMEOUT_MS);
             const result = await response.json() as { session?: CreatedSession; error?: string; code?: string } & CreatedSession;
             const serverSession = serverSessionOf(result) as CreatedSession | undefined;
             const outcome = reconcileLoadedSession(response.ok ? serverSession : null, response.ok ? undefined : response.status);
             if (outcome.action === 'clear-local') {
-              await store.clear(deviceId);
+              await clearLocalSnapshot();
               if (!active) return;
               applyLocalState(null);
               setResumedAtLoad(false);
@@ -147,7 +219,7 @@ export function useRecorderSession(options: {
             } else if (outcome.action === 'queue-finish') {
               const next = queueLocalFinish(existing);
               applyLocalState(next);
-              await store.save(deviceId, next);
+              await enqueueLocalSave({ type: 'save', state: next });
               if (active) setStatus(outcome.status);
             } else if (outcome.action !== 'keep') {
               if (active) setStatus(outcome.status);
@@ -204,7 +276,9 @@ export function useRecorderSession(options: {
   }
 
   async function encryptStateEnvelope(state: LocalSessionState, token: string): Promise<EncryptedSession> {
-    const recipients = await getUploadRecipients(token);
+    // Bounded like every sync fetch (#165): a hung key-directory load must
+    // fail this sync attempt (retrying on heartbeat/reconnect), not stall it.
+    const recipients = await withTimeout(getUploadRecipients(token), SYNC_FETCH_TIMEOUT_MS);
     // buildSnapshotPayload drops any change recorded at/after the deadline,
     // so post-deadline entries never enter an uploaded snapshot.
     return encryptSession(buildSnapshotPayload(state), recipients);
@@ -217,7 +291,7 @@ export function useRecorderSession(options: {
     if (!current || current.snapshotVersion !== state.snapshotVersion || current.pendingEnvelope) return current ?? state;
     const next = { ...current, pendingEnvelope: envelope };
     applyLocalState(next);
-    await localStore!.save(deviceId, next);
+    await enqueueLocalSave({ type: 'save', state: next });
     return next;
   }
 
@@ -232,26 +306,29 @@ export function useRecorderSession(options: {
     if (latest && latest.snapshotVersion === version) {
       const blocked = { ...latest, pendingEnvelope: null, syncBlockedVersion: version };
       applyLocalState(blocked);
-      try { await localStore!.save(deviceId, blocked); } catch { /* The in-memory block still pauses retries. */ }
+      // Fire-and-forget on the local saver: the in-memory block pauses
+      // retries immediately; a failed persist still leaves a newer commit
+      // free to supersede this state (and its block) on disk.
+      void enqueueLocalSave({ type: 'save', state: blocked }).catch(() => undefined);
     }
     setStatus(message);
   }
 
   function syncLatest(): Promise<void> {
-    return enqueue(() => syncLatestLocked());
+    return syncRunner.trigger();
   }
 
-  async function syncLatestLocked(): Promise<void> {
+  async function syncOnce(): Promise<void> {
     const store = localStore;
     let state = localStateRef.current;
     if (!store || !state) return;
-    if (state.finishRequested) { await attemptFinalizeLocked(); return; }
+    if (state.finishRequested) { await attemptFinalize(); return; }
     if (state.snapshotVersion === state.syncBlockedVersion) return;
     if (!state.pendingEnvelope && state.snapshotVersion === state.lastSyncedVersion) {
       // Nothing to upload, but a reconnect must still learn whether the
       // server finalized this session at the deadline (#22): entry closes
       // and any in-window readings held only locally upload via Finish.
-      await reconcileFinalizationLocked();
+      await reconcileFinalization();
       return;
     }
     clearSyncTimer();
@@ -264,12 +341,12 @@ export function useRecorderSession(options: {
       const envelope = current.pendingEnvelope;
       // Frozen #76 draft upload carrying the nested envelope (v2 wraps for
       // every current manager since #69).
-      const response = await fetch(SESSIONS_BASE + '/' + state.sessionId + '/draft', {
+      const response = await fetchWithTimeout(boundedFetch, SESSIONS_BASE + '/' + state.sessionId + '/draft', {
         method: 'PUT', headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token },
         body: JSON.stringify({
           deviceId, snapshotVersion: state.snapshotVersion, envelope,
         }),
-      });
+      }, SYNC_FETCH_TIMEOUT_MS);
       const result = await response.json() as SessionAckBody & { error?: string };
       if (!response.ok) {
         throw httpSyncError(response.status, conflictMessage(result.code, result.error ?? 'Could not sync the encrypted session draft.'), 'Could not sync the encrypted session draft.', result.code);
@@ -286,10 +363,10 @@ export function useRecorderSession(options: {
           finishRequested: latest.finishRequested || learnedFinalized,
         };
         applyLocalState(acked);
-        await store.save(deviceId, acked);
+        await enqueueLocalSave({ type: 'save', state: acked });
         if (learnedFinalized && !latest.finishRequested) {
           setStatus('This session was finalized on the server. Uploading the readings recorded in time.');
-          await attemptFinalizeLocked();
+          await attemptFinalize();
         }
       }
     } catch (error) {
@@ -302,6 +379,7 @@ export function useRecorderSession(options: {
     }
   }
 
+  syncOnceRef.current = syncOnce;
   syncLatestRef.current = syncLatest;
 
   useEffect(() => {
@@ -318,21 +396,21 @@ export function useRecorderSession(options: {
   // still held locally before confirming sync-complete. Any failure (still
   // offline, signed out, another device) leaves local state untouched and
   // retries on the next reconnect or load.
-  async function reconcileFinalizationLocked(): Promise<void> {
+  async function reconcileFinalization(): Promise<void> {
     const store = localStore;
     const state = localStateRef.current;
     if (!store || !state || state.finishRequested) return;
     try {
       const token = await getApiToken();
       if (!token) return;
-      const response = await fetch(SESSIONS_BASE + '/' + state.sessionId + '/state?deviceId=' + encodeURIComponent(deviceId), {
+      const response = await fetchWithTimeout(boundedFetch, SESSIONS_BASE + '/' + state.sessionId + '/state?deviceId=' + encodeURIComponent(deviceId), {
         headers: { Authorization: 'Bearer ' + token }, cache: 'no-store',
-      });
+      }, SYNC_FETCH_TIMEOUT_MS);
       if (!response.ok) return;
       const result = await response.json() as { session?: CreatedSession } & CreatedSession;
       const action = reconnectFinalizationAction(serverSessionOf(result) as CreatedSession | undefined);
       if (action === 'clear-local') {
-        await store.clear(deviceId);
+        await clearLocalSnapshot();
         applyLocalState(null);
         setResumedAtLoad(false);
         callbacksRef.current?.onSessionCleared?.();
@@ -342,14 +420,14 @@ export function useRecorderSession(options: {
         if (!latest || latest.finishRequested) return;
         const next = queueLocalFinish(latest);
         applyLocalState(next);
-        await store.save(deviceId, next);
+        await enqueueLocalSave({ type: 'save', state: next });
         setStatus('This session was finalized on the server. Uploading the readings recorded in time.');
-        await attemptFinalizeLocked();
+        await attemptFinalize();
       }
     } catch { /* Still offline: reconciliation retries on the next reconnect. */ }
   }
 
-  async function attemptFinalizeLocked(): Promise<void> {
+  async function attemptFinalize(): Promise<void> {
     const store = localStore;
     let state = localStateRef.current;
     if (!store || !state || !state.finishRequested) return;
@@ -379,11 +457,11 @@ export function useRecorderSession(options: {
         finalizeBody.snapshotVersion = state.snapshotVersion;
         finalizeBody.envelope = envelope;
       }
-      const response = await fetch(SESSIONS_BASE + '/' + state.sessionId + '/finalize', {
+      const response = await fetchWithTimeout(boundedFetch, SESSIONS_BASE + '/' + state.sessionId + '/finalize', {
         method: 'POST',
         headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token },
         body: JSON.stringify(finalizeBody),
-      });
+      }, SYNC_FETCH_TIMEOUT_MS);
       const result = await response.json() as SessionAckBody & { error?: string };
       if (!response.ok) {
         throw httpSyncError(response.status, conflictMessage(result.code, result.error ?? 'Could not finish this session.'), 'Could not finish this session.', result.code);
@@ -392,11 +470,11 @@ export function useRecorderSession(options: {
         throw new Error('The server has not confirmed that this session is finalized.');
       }
       if (!syncCompleteAckAccepted(result)) {
-        const completeResponse = await fetch(SESSIONS_BASE + '/' + state.sessionId + '/sync-complete', {
+        const completeResponse = await fetchWithTimeout(boundedFetch, SESSIONS_BASE + '/' + state.sessionId + '/sync-complete', {
           method: 'POST',
           headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token },
           body: JSON.stringify({ deviceId }),
-        });
+        }, SYNC_FETCH_TIMEOUT_MS);
         const completeResult = await completeResponse.json() as SessionAckBody & { error?: string };
         if (!completeResponse.ok) {
           throw httpSyncError(completeResponse.status, conflictMessage(completeResult.code, completeResult.error ?? 'Could not confirm the upload.'), 'Could not confirm the upload.', completeResult.code);
@@ -406,7 +484,7 @@ export function useRecorderSession(options: {
         }
       }
       clearSyncTimer();
-      await store.clear(deviceId);
+      await clearLocalSnapshot();
       applyLocalState(null);
       setResumedAtLoad(false);
       callbacksRef.current?.onSessionCleared?.();
@@ -434,14 +512,17 @@ export function useRecorderSession(options: {
     const next = queueLocalFinish(state);
     setSaving(true);
     setStatus('');
+    // Paint the sealed state immediately, then await only the local saver
+    // (never network sync) so the queued Finish is durable before upload.
+    applyLocalState(next);
     try {
-      await enqueue(() => store.save(deviceId, next));
+      await enqueueLocalSave({ type: 'save', state: next });
     } catch {
+      applyLocalState(state);
       setStatus('This browser could not save the finished state on this phone.');
       setSaving(false);
       return;
     }
-    applyLocalState(next);
     clearSyncTimer();
     await syncLatest();
     setSaving(false);
@@ -463,10 +544,10 @@ export function useRecorderSession(options: {
       // Online creation handshake: the server assigns the session id, the
       // authoritative UTC hour slot, and the deadline. No client UUID or
       // device-clock slot is ever sent.
-      const response = await fetch(SESSIONS_BASE + '/create', {
+      const response = await fetchWithTimeout(boundedFetch, SESSIONS_BASE + '/create', {
         method: 'POST', headers: { 'content-type': 'application/json', Authorization: 'Bearer ' + token },
         body: JSON.stringify({ deviceId, previousHour }),
-      });
+      }, SYNC_FETCH_TIMEOUT_MS);
       const result = await response.json() as { session?: CreatedSession; resumed?: boolean; error?: string; code?: string } & CreatedSession;
       const created = serverSessionOf(result) as CreatedSession | undefined;
       if (!response.ok || !created?.id || !created.hourSlot || !created.deadline) {
@@ -492,7 +573,7 @@ export function useRecorderSession(options: {
         cells: emptyCells(), snapshotVersion: 0, lastSyncedVersion: created.snapshotVersion ?? 0,
         finishRequested: false, pendingEnvelope: null, syncedEnvelope: null,
       };
-      await enqueue(() => store.save(deviceId, state));
+      await enqueueLocalSave({ type: 'save', state });
       if (localStateRef.current) return;
       applyLocalState(state);
       setResumedAtLoad(false);
@@ -517,38 +598,25 @@ export function useRecorderSession(options: {
     return true;
   }
 
+  /**
+   * Local-first commit (#165): paint from in-memory state synchronously —
+   * no IndexedDB load, encryption, or network wait stands between entry
+   * and the grid. The encrypted save proceeds on the saver path (with its
+   * cross-tab guard); rapid commits coalesce there, and a failed save
+   * surfaces honestly instead of silently pretending durability. Callers
+   * may `await` the result, but it settles as soon as the cell is painted.
+   */
   async function commitCells(nextCells: LocalCells): Promise<boolean> {
     const store = localStore;
     const state = localStateRef.current;
     if (!store || !state) return false;
     if (!entryAllowed({ nowMs: Date.now(), deadline: state.deadline, finishRequested: state.finishRequested })) return false;
     const next: LocalSessionState = commitLocalCells(state, nextCells);
-    let committed = false;
-    try {
-      await enqueue(async () => {
-        // Cross-tab guard: another tab may have advanced past this tab's
-        // in-memory copy. Adopt the persisted state instead of overwriting
-        // it with a stale-based snapshot (which would collide on version).
-        let persisted: LocalSessionState | null;
-        try { persisted = await store.load(deviceId); }
-        catch { persisted = state; }
-        const decision = commitDecision(persisted, state);
-        if (decision.action === 'adopt-persisted') {
-          applyLocalState(decision.state);
-          setStatus(decision.status);
-          return;
-        }
-        await store.save(deviceId, next);
-        committed = true;
-      });
-    } catch {
-      setStatus('This browser could not save this reading on this phone.');
-      return false;
-    }
-    if (!committed) return false;
     applyLocalState(next);
     callbacksRef.current?.onCommitted?.();
     scheduleSync();
+    void enqueueLocalSave({ type: 'save', state: next, base: state })
+      .catch(() => setStatus(LOCAL_SAVE_FAILED_MESSAGE));
     return true;
   }
 
