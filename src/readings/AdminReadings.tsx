@@ -36,13 +36,13 @@ import {
   type HourlySessionInput,
 } from './hourly-view';
 import {
+  MAX_PRINT_DAYS,
   buildDayGrids,
   clampPrintDayRange,
-  type DayGridDay,
 } from './day-grid';
 import { localDateRangeToMs } from './day-graph';
 import { buildPrintDocumentHtml, type PrintHourHalf } from './print-document';
-import { PrintDayGrids } from './DayGridPrint';
+import { printStandaloneHtml } from './print-frame';
 import {
   clampHistoryRange,
 } from './history-graph';
@@ -75,8 +75,6 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
   const [hourlyRow, setHourlyRow] = React.useState(1);
   const [printFrom, setPrintFrom] = React.useState(() => localDayKey(new Date().toISOString()) ?? '');
   const [printTo, setPrintTo] = React.useState(() => localDayKey(new Date().toISOString()) ?? '');
-  const [printGrids, setPrintGrids] = React.useState<DayGridDay[]>([]);
-  const [printRangeKey, setPrintRangeKey] = React.useState('');
   const [printLoading, setPrintLoading] = React.useState(false);
   const [printStatus, setPrintStatus] = React.useState('');
   const [printHalf, setPrintHalf] = React.useState<PrintHourHalf>('first');
@@ -214,26 +212,27 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
     setPrintTo(days[days.length - 1]);
   }
 
-  async function exportRange(format: 'csv' | 'json' | 'excel' | 'pdf') {
+  // Export is save-as only (CSV / JSON / Excel): it downloads files
+  // built on this device from the shared decrypted store and never
+  // opens a print dialog. Printing lives on the Print button below.
+  async function exportRange(format: 'csv' | 'json' | 'excel') {
     exportMenuRef.current?.removeAttribute('open');
     const requested = localDateRangeToMs(printFrom, printTo);
     if (!requested) {
       setPrintStatus('Choose a valid day range with the from date on or before the to date.');
       return;
     }
-    // Open the print window synchronously in the click gesture so popup
-    // blockers allow it; the generated document is written once ready.
-    const popup = format === 'pdf' ? window.open('', '_blank') : null;
-    let popupWritten = false;
+    const loadedSessions = shared.loaded;
+    if (loadedSessions === null) {
+      setPrintStatus('No sessions loaded yet. Load sessions first.');
+      return;
+    }
     setPrintLoading(true);
     setPrintStatus('');
     try {
-      const refreshed = shared.loaded
-        ? { sessions: shared.loaded, layouts: shared.layouts }
-        : await shared.refresh();
       if (format === 'csv' || format === 'json') {
         const exportedAt = new Date().toISOString();
-        const inputs = refreshed.sessions
+        const inputs = loadedSessions
           .filter(({ record }) => {
             const ms = Date.parse(record.hourSlot);
             return ms >= requested.fromMs && ms < requested.toMs;
@@ -255,39 +254,26 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
         setPrintStatus(`Exported ${inputs.length} session${inputs.length === 1 ? '' : 's'} as ${format.toUpperCase()} for ${printFrom} to ${printTo} on this device. Nothing was sent to the server.`);
         return;
       }
-      const inputs = await inputsForRange(refreshed.sessions, requested);
-      const grids = buildDayGrids(inputs, refreshed.layouts, { fromDay: printFrom, toDay: printTo });
+      const inputs = await inputsForRange(loadedSessions, requested);
+      const grids = buildDayGrids(inputs, shared.layouts, { fromDay: printFrom, toDay: printTo });
       if (grids.length === 0) {
-        popup?.close();
         setPrintStatus('No days in this range to export. Pick another range or load sessions first.');
         return;
       }
-      if (format === 'excel') {
-        const { downloadDayGridExcel } = await import('./day-grid-excel');
-        await downloadDayGridExcel(grids);
-        setPrintStatus(`Exported ${grids.length} day${grids.length === 1 ? '' : 's'} as Excel for ${printFrom} to ${printTo} on this device. Nothing was sent to the server.`);
-      } else {
-        setPrintGrids(grids);
-        setPrintRangeKey(`${printFrom}/${printTo}`);
-        const html = buildPrintDocumentHtml(grids, { hourHalf: printHalf });
-        if (popup) {
-          popup.document.open();
-          popup.document.write(html);
-          popup.document.close();
-          popupWritten = true;
-          setPrintStatus(grids.length + ' day(s) ready - print dialog opened; choose Save as PDF there.');
-        } else {
-          downloadExport(html, 'templog-readings-' + printFrom + '-to-' + printTo + '.html', 'text/html;charset=utf-8');
-          setPrintStatus('Pop-up blocked - downloaded the print document as HTML instead; open it and print to PDF.');
-        }
-      }
+      const { downloadDayGridExcel } = await import('./day-grid-excel');
+      await downloadDayGridExcel(grids);
+      setPrintStatus(`Exported ${grids.length} day${grids.length === 1 ? '' : 's'} as Excel for ${printFrom} to ${printTo} on this device. Nothing was sent to the server.`);
     } catch (error) {
-      if (popup && !popupWritten) popup.close();
       setPrintStatus(error instanceof Error ? error.message : 'Could not export the selected range.');
     } finally { setPrintLoading(false); }
   }
 
-  async function loadPrintRange() {
+  // Print builds the day grids straight from the shared decrypted
+  // store for the picked range (no reload, no on-screen preview) and
+  // prints the generated standalone document through a hidden iframe.
+  // The reserve popup is opened synchronously in the click gesture so
+  // the fallback route stays available if iframe printing fails.
+  async function printRange() {
     const requested = localDateRangeToMs(printFrom, printTo);
     if (!requested) {
       setPrintStatus('Choose a valid date range with the from date on or before the to date.');
@@ -299,29 +285,50 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       setPrintStatus('That range is outside the retained history, so there is nothing to print.');
       return;
     }
+    const loadedSessions = shared.loaded;
+    if (loadedSessions === null) {
+      setPrintStatus('No sessions loaded yet. Load sessions first.');
+      return;
+    }
+    const popup = window.open('', '_blank');
     setPrintLoading(true);
     setPrintStatus('');
     try {
-      // Print range derives from the shared full-window dataset; only a
-      // token is needed for the older-server per-session voids fallback.
-      const refreshed = shared.loaded
-        ? { sessions: shared.loaded, layouts: shared.layouts }
-        : await shared.refresh();
-      const inputs = await inputsForRange(refreshed.sessions, range);
-      const grids = buildDayGrids(inputs, refreshed.layouts, { fromDay: printFrom, toDay: printTo });
-      setPrintGrids(grids);
-      setPrintRangeKey(`${printFrom}/${printTo}`);
-      setPrintStatus(
-        (inputs.length + ' sessions decrypted in range. ' +
-          grids.length + ' day' + (grids.length === 1 ? '' : 's') + ' ready to print or export.') +
-        (clamped.clamped ? ' Range limited to 7 days inside the retained history.' : ''),
-      );
+      // Only a token may be needed for the older-server per-session
+      // voids fallback inside inputsForRange.
+      const inputs = await inputsForRange(loadedSessions, range);
+      const grids = buildDayGrids(inputs, shared.layouts, { fromDay: printFrom, toDay: printTo });
+      if (grids.length === 0) {
+        popup?.close();
+        setPrintStatus('No days in this range to print. Pick another range or load sessions first.');
+        return;
+      }
+      const html = buildPrintDocumentHtml(grids, { hourHalf: printHalf });
+      const clampNote = clamped.clamped
+        ? ` Range limited to ${MAX_PRINT_DAYS} days inside the retained history.`
+        : '';
+      const summary = `${inputs.length} session${inputs.length === 1 ? '' : 's'} decrypted in range. ${grids.length} day${grids.length === 1 ? '' : 's'} ready.${clampNote}`;
+      setPrintStatus(summary + ' Opening the print dialog; choose Save as PDF there.');
+      try {
+        const via = await printStandaloneHtml(html, { popup });
+        setPrintStatus(
+          summary + (via === 'popup'
+            ? ' Hidden-frame printing was unavailable, so the print document opened in a tab that closes after printing; choose Save as PDF there.'
+            : ' Print dialog opened; choose Save as PDF there.'),
+        );
+      } catch {
+        // No print surface available (the reserve popup was blocked
+        // or already used): preserve the old blocked-popup behaviour
+        // by downloading the document as HTML the user can print.
+        try { popup?.close(); } catch { /* already closed */ }
+        downloadExport(html, 'templog-readings-' + printFrom + '-to-' + printTo + '.html', 'text/html;charset=utf-8');
+        setPrintStatus(summary + ' Could not open the print dialog here, so the print document was downloaded as HTML instead; open it and print to PDF.');
+      }
     } catch (error) {
-      setPrintStatus(error instanceof Error ? error.message : 'Could not load the print range.');
+      try { popup?.close(); } catch { /* already closed */ }
+      setPrintStatus(error instanceof Error ? error.message : 'Could not print the selected range.');
     } finally { setPrintLoading(false); }
   }
-
-  const activePrintGrids = printRangeKey === `${printFrom}/${printTo}` ? printGrids : [];
 
   async function rewrapForAllManagers() {
     if (!managerIdentityId || rewrapping) return;
@@ -394,7 +401,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
       </div>
       <section className="print-controls" aria-label="Select day range">
         <h3>Select day range</h3>
-        <p>Pick a day range, or All for every loaded session. Export downloads the decrypted sessions in that range on this device only; PDF opens the browser print dialog (Save as PDF) at 11pt, landscape pages of 30 rows and 12 hour slots, with an assignee sign-off row at the end of each day — use First half / Second half when a day has more than 12 slots.</p>
+        <p>Pick a day range, or All for every loaded session. Print opens the browser print dialog (Save as PDF) at 11pt, landscape pages of 30 rows and 12 hour slots, with an assignee sign-off row at the end of each day — use First half / Second half when a day has more than 12 slots. Export only downloads files (CSV, JSON, or Excel) generated on this device.</p>
         <div className="day-graph-controls">
           <label htmlFor="print-from">From</label>
           <input
@@ -416,7 +423,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
           />
         </div>
         <div className="toolbar-row">
-          <button type="button" disabled={printLoading} onClick={() => void loadPrintRange()}>{printLoading ? 'Loading range...' : 'Load print range'}</button>
+          <button type="button" disabled={printLoading} onClick={() => void printRange()}>Print</button>
           <button
             type="button"
             disabled={printLoading}
@@ -457,13 +464,9 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
               <button type="button" role="menuitem" disabled={printLoading} onClick={() => void exportRange('csv')}>CSV</button>
               <button type="button" role="menuitem" disabled={printLoading} onClick={() => void exportRange('json')}>JSON</button>
               <button type="button" role="menuitem" disabled={printLoading} onClick={() => void exportRange('excel')}>Excel</button>
-              <button type="button" role="menuitem" disabled={printLoading} onClick={() => void exportRange('pdf')}>PDF</button>
             </div>
           </details>
         </div>
-        {printGrids.length > 0 && activePrintGrids.length === 0 && (
-          <p>Range changed â€” load the print range again to update the preview grids.</p>
-        )}
         <p role="status">{printStatus}</p>
       </section>
       {managerIdentityId && (
@@ -531,7 +534,6 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, unitTypesConfi
           />
         )}
       </section>
-      <PrintDayGrids grids={activePrintGrids} />
     </section>
   );
 }
