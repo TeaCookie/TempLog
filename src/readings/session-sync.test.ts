@@ -2,23 +2,30 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   conflictMessage,
+  createLatestOnlySyncRunner,
   deadlineFromHourSlot,
   draftAckAccepted,
   entryAllowed,
+  fetchWithTimeout,
   finalizeAckAccepted,
   httpSyncError,
   isEntryClosedAtDeadline,
   isRevokedStatus,
   isSyncConflictCode,
+  isSyncTimeoutError,
   mayDeleteLocalAfterFinalize,
   reconnectFinalizationAction,
   REVOKED_SIGN_IN_MESSAGE,
   serverFinalized,
   serverSessionOf,
   SYNC_DEBOUNCE_MS,
+  SYNC_FETCH_TIMEOUT_MS,
   SYNC_HEARTBEAT_MS,
+  SyncTimeoutError,
   syncCompleteAckAccepted,
   syncDue,
+  withTimeout,
+  type FetchLike,
 } from './session-sync.js';
 
 test('draft ack requires the frozen draft acknowledgement', () => {
@@ -208,4 +215,131 @@ test('server session parsing prefers the nested session object', () => {
   const flat = { id: 'b', sessionId: 'b', hourSlotUtc: 'h' };
   assert.equal(serverSessionOf(flat)?.id, 'b');
   assert.equal(serverSessionOf({}), undefined);
+});
+
+test('every recorder sync fetch is bounded by a timeout well under the heartbeat (#165)', () => {
+  assert.equal(SYNC_FETCH_TIMEOUT_MS, 15_000);
+  assert.ok(SYNC_FETCH_TIMEOUT_MS > 0 && SYNC_FETCH_TIMEOUT_MS < SYNC_HEARTBEAT_MS);
+  const timeout = new SyncTimeoutError(SYNC_FETCH_TIMEOUT_MS);
+  assert.match(timeout.message, /timed out after 15 seconds/);
+  assert.match(timeout.message, /stay saved on this phone/);
+  assert.equal(timeout.code, 'sync-timeout');
+  assert.equal(isSyncTimeoutError(timeout), true);
+  assert.equal(isSyncTimeoutError({ code: 'sync-timeout' }), true);
+  assert.equal(isSyncTimeoutError(new Error('boom')), false);
+  assert.equal(isSyncConflictCode(timeout.code), false);
+});
+
+function fakeResponse(body: object): Response {
+  return {
+    ok: true,
+    status: 200,
+    json: async () => body,
+  } as Response;
+}
+
+test('fetchWithTimeout passes an abort signal and resolves a prompt fetch (#165)', async () => {
+  let seenSignal: AbortSignal | undefined;
+  const fetchImpl: FetchLike = async (_input, init) => {
+    seenSignal = init?.signal ?? undefined;
+    return fakeResponse({ ack: 'draft' });
+  };
+  const response = await fetchWithTimeout(fetchImpl, '/draft', { method: 'PUT' }, 1_000);
+  assert.equal(response.ok, true);
+  assert.ok(seenSignal instanceof AbortSignal);
+  assert.equal(seenSignal.aborted, false);
+});
+
+test('fetchWithTimeout aborts a hung fetch at its timeout and rejects as a sync timeout (#165)', async () => {
+  let seenSignal: AbortSignal | undefined;
+  let abortObserved = false;
+  const hungFetch: FetchLike = (_input, init) => new Promise<Response>((_resolve, reject) => {
+    seenSignal = init?.signal ?? undefined;
+    seenSignal?.addEventListener('abort', () => {
+      abortObserved = true;
+      reject(new DOMException('The operation was aborted.', 'AbortError'));
+    });
+    // Otherwise never settles: the black-holed connection from #165.
+  });
+  await assert.rejects(
+    fetchWithTimeout(hungFetch, '/draft', { method: 'PUT' }, 25),
+    (error: unknown) => {
+      assert.equal(isSyncTimeoutError(error), true);
+      assert.match(error instanceof Error ? error.message : '', /timed out/);
+      return true;
+    },
+  );
+  assert.equal(abortObserved, true);
+  assert.equal(seenSignal?.aborted, true);
+});
+
+test('fetchWithTimeout rejects with a timeout even when fetch ignores the abort signal (#165)', async () => {
+  const deafFetch: FetchLike = () => new Promise<Response>(() => undefined);
+  await assert.rejects(
+    fetchWithTimeout(deafFetch, '/draft', {}, 25),
+    (error: unknown) => isSyncTimeoutError(error),
+  );
+});
+
+test('fetchWithTimeout propagates a prompt fetch failure unchanged (#165)', async () => {
+  const failure = new TypeError('Failed to fetch');
+  const failingFetch: FetchLike = async () => { throw failure; };
+  await assert.rejects(fetchWithTimeout(failingFetch, '/draft', {}, 1_000), (error: unknown) => error === failure);
+});
+
+test('withTimeout settles promptly and times out a hung promise (#165)', async () => {
+  assert.equal(await withTimeout(Promise.resolve(42), 1_000), 42);
+  await assert.rejects(
+    withTimeout(new Promise<number>(() => undefined), 25),
+    (error: unknown) => isSyncTimeoutError(error),
+  );
+});
+
+test('latest-only sync runner coalesces concurrent triggers and uploads the latest state (#165)', async () => {
+  let releaseFirstRun: () => void = () => undefined;
+  const firstRunGate = new Promise<void>((resolve) => { releaseFirstRun = resolve; });
+  const uploadedVersions: number[] = [];
+  let latestVersion = 1;
+  let runs = 0;
+  const runner = createLatestOnlySyncRunner(async () => {
+    runs += 1;
+    const capturedVersion = latestVersion;
+    if (runs === 1) await firstRunGate;
+    uploadedVersions.push(capturedVersion);
+  }, () => true);
+
+  const drained = runner.trigger();
+  assert.equal(runner.isRunning(), true);
+  // Rapid commits land while the first upload is in flight.
+  latestVersion = 2;
+  const coalesced = runner.trigger();
+  latestVersion = 3;
+  void runner.trigger();
+  releaseFirstRun();
+  await Promise.all([drained, coalesced]);
+
+  // The in-flight run captured v1; exactly one follow-up run uploaded the
+  // latest v3 — v2 was superseded and never uploaded on its own.
+  assert.deepEqual(uploadedVersions, [1, 3]);
+  assert.equal(runs, 2);
+  assert.equal(runner.isRunning(), false);
+});
+
+test('latest-only sync runner does not rerun when no work remains after a coalesced trigger (#165)', async () => {
+  let runs = 0;
+  let release: () => void = () => undefined;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const runner = createLatestOnlySyncRunner(async () => {
+    runs += 1;
+    await gate;
+  }, () => false);
+  const drained = runner.trigger();
+  void runner.trigger();
+  release();
+  await drained;
+  assert.equal(runs, 1);
+  // A fresh trigger while idle still runs once (callers gate heartbeat and
+  // reconnect with syncDue before triggering).
+  await runner.trigger();
+  assert.equal(runs, 2);
 });

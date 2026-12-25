@@ -16,8 +16,8 @@ import {
   type RowSeries,
 } from './history-graph';
 import { formatLocalDateTime, localDateRangeToMs, localDayKey } from './day-graph';
-import { resolveRowDoor } from './layouts';
-import { unitTypeForDoor, type DoorIdResolver, type UnitTypesConfig } from './unit-types';
+import { resolveRowSection } from './layouts';
+import { unitTypeForRow } from './unit-types';
 import { useSharedSessions, type SharedSessions } from './shared-sessions';
 
 type RowThresholds = { tempMax: number | null; productMax: number | null };
@@ -335,13 +335,10 @@ function HistoryDetailChart({ series, thresholds, range }: {
   );
 }
 
-export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig, resolveDoorId, sharedSessions }: {
+export function HistoryGraph({ privateKeyPem, managerIdentityId, sharedSessions }: {
   privateKeyPem: string;
   managerIdentityId?: string;
-  /** Decrypted private unit types + limits (#29); ranking needs the upper limits. */
-  unitTypesConfig?: UnitTypesConfig | null;
-  resolveDoorId?: DoorIdResolver;
-  /** Dashboard-owned shared dataset; falls back to a private store when rendered standalone. */
+  /** Dashboard-owned shared dataset (incl. layouts); falls back to a private store when rendered standalone. */
   sharedSessions?: SharedSessions;
 }) {
   const ownShared = useSharedSessions(privateKeyPem, managerIdentityId);
@@ -360,20 +357,13 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
   });
   const [pickedRow, setPickedRow] = React.useState<number | null>(null);
 
-  // #29 thresholds resolve doors through the #28 layouts in the shared
-  // store, unless the caller supplied its own resolver.
-  const effectiveResolveDoorId: DoorIdResolver = resolveDoorId
-    ?? ((rowNumber, hourSlot) => resolveRowDoor(shared.layouts, hourSlot, rowNumber)?.doorId ?? undefined);
-
+  // Upper limits resolve through the layout version effective at each
+  // point's hour (#168 sections in the shared store), so historical
+  // limits apply to historical readings.
   const thresholdMaxFor = React.useCallback((rowNumber: number, field: ReadingField, hourSlotMs: number): number | null => {
-    if (!unitTypesConfig) return null;
-    const doorId = effectiveResolveDoorId(rowNumber, new Date(hourSlotMs).toISOString());
-    if (!doorId) return null;
-    const type = unitTypeForDoor(unitTypesConfig, doorId);
+    const type = unitTypeForRow(shared.layouts, rowNumber, new Date(hourSlotMs).toISOString());
     return type?.limits[field].max ?? null;
-    // effectiveResolveDoorId is rebuilt from layouts each render; shared.layouts/resolveDoorId cover its inputs.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [unitTypesConfig, shared.layouts, resolveDoorId]);
+  }, [shared.layouts]);
 
   // Local range filtering over the shared full-window dataset: presets
   // and date changes never re-fetch or re-decrypt.
@@ -398,11 +388,12 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
 
   const ranked = React.useMemo(() => rankRowSeries(allSeries, thresholdMaxFor), [allSeries, thresholdMaxFor]);
   const topSix = ranked.slice(0, 6);
-  const doorLabel = React.useCallback((rowNumber: number): string => {
-    const doorId = appliedRange ? effectiveResolveDoorId(rowNumber, new Date(appliedRange.toMs - 1).toISOString()) : undefined;
-    return doorId ? `Row ${rowNumber} · ${doorId}` : `Row ${rowNumber}`;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [appliedRange, shared.layouts, resolveDoorId]);
+  const rowLabel = React.useCallback((rowNumber: number): string => {
+    const sectionName = appliedRange
+      ? resolveRowSection(shared.layouts, new Date(appliedRange.toMs - 1).toISOString(), rowNumber)?.sectionName ?? null
+      : null;
+    return sectionName ? `Row ${rowNumber} · ${sectionName}` : `Row ${rowNumber}`;
+  }, [appliedRange, shared.layouts]);
   const thresholdsForRow = React.useCallback((rowNumber: number): RowThresholds => {
     const atMs = appliedRange ? appliedRange.toMs - 1 : Date.now();
     return {
@@ -512,11 +503,11 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
                   type="button"
                   className={`history-mini-card${isSelected ? ' history-mini-card-selected' : ''}`}
                   aria-pressed={isSelected}
-                  aria-label={`Rank ${index + 1}: ${doorLabel(rank.rowNumber)}, ${rank.excursions} points above limit, ${marginLabel(rank)}. Show detail.`}
+                  aria-label={`Rank ${index + 1}: ${rowLabel(rank.rowNumber)}, ${rank.excursions} points above limit, ${marginLabel(rank)}. Show detail.`}
                   onClick={() => setPickedRow(rank.rowNumber)}
                 >
                   <span className="history-mini-title">
-                    {`#${index + 1} ${doorLabel(rank.rowNumber)}`}
+                    {`#${index + 1} ${rowLabel(rank.rowNumber)}`}
                     <span className="history-ranked-meta">{` · ${rank.excursions} over · ${marginLabel(rank)}`}</span>
                   </span>
                   <HistoryMiniChart series={series} thresholds={thresholdsForRow(rank.rowNumber)} range={appliedRange} />
@@ -541,7 +532,7 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, unitTypesConfig
                   onClick={() => setPickedRow(rank.rowNumber)}
                 >
                   <span>{`#${index + 1}`}</span>
-                  <span>{doorLabel(rank.rowNumber)}</span>
+                  <span>{rowLabel(rank.rowNumber)}</span>
                   <span>{rank.crossed ? `${rank.excursions} over` : 'never crossed'}</span>
                   <span>{marginLabel(rank)}</span>
                 </button>

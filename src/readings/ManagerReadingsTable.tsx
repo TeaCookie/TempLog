@@ -8,7 +8,8 @@ import {
   type VoidAnnotation,
   type VoidAuditEntry,
 } from './voiding';
-import { countOutOfRangeReadings, highlightForRow, type DoorIdResolver, type UnitTypesConfig } from './unit-types';
+import { countOutOfRangeReadings, highlightForRow } from './unit-types';
+import { resolveRowSection, type LayoutVersion } from './layouts';
 import { selectionRectangle, shouldStartCellDrag, type CellCoordinate } from './manager-readings-table';
 import { localDayKey } from './day-graph';
 
@@ -33,8 +34,8 @@ type Props = {
   voidsBySession: Record<string, VoidAnnotation[]>;
   auditByCell: Record<string, VoidAuditEntry[]>;
   busyCell: string;
-  unitTypesConfig?: UnitTypesConfig | null;
-  resolveDoorId?: DoorIdResolver;
+  /** Decrypted layout versions (#168); limits resolve per session hour. */
+  layouts?: readonly LayoutVersion[];
   onVoid: (sessionId: string, row: number, field: ReadingField, voided: boolean) => Promise<void>;
   onAudit: (sessionId: string, row: number, field: ReadingField) => Promise<void>;
 };
@@ -94,8 +95,8 @@ export function ManagerReadingsTable(props: Props) {
       productCounted: summary.productCounted + both.product.counted,
       voided: summary.voided + both.temp.voidedValues + both.product.voidedValues,
       empty: summary.empty + both.temp.empty + both.product.empty,
-      outOfRange: summary.outOfRange + (props.unitTypesConfig
-        ? countOutOfRangeReadings(payload, props.unitTypesConfig, props.resolveDoorId ?? (() => undefined), voids)
+      outOfRange: summary.outOfRange + (props.layouts?.length
+        ? countOutOfRangeReadings(payload, props.layouts, voids)
         : 0),
     };
   }, { tempTotal: 0, tempCounted: 0, productTotal: 0, productCounted: 0, voided: 0, empty: 0, outOfRange: 0 });
@@ -213,6 +214,9 @@ export function ManagerReadingsTable(props: Props) {
     }
   }
 
+  const sectionNameForRow = (rowNumber: number, hourSlot: string): string | null =>
+    props.layouts?.length ? resolveRowSection(props.layouts, hourSlot, rowNumber)?.sectionName ?? null : null;
+  const headerHourSlot = sessions[sessions.length - 1]?.record.hourSlot;
   const popupSession = popup ? selectedItems.find(item => item.key === popup.key)?.session : undefined;
   const popupItem = popup ? selectedItems.find(item => item.key === popup.key) : undefined;
   const popupRow = popupItem?.session.payload.rows.find(row => row.number === popupItem.row);
@@ -220,6 +224,7 @@ export function ManagerReadingsTable(props: Props) {
   const popupVoided = popupItem ? isVoided(voidSet(popupItem.session.record.id), popupItem.row, popupItem.field) : false;
   const popupAuditKey = popupItem ? `${popupItem.session.record.id}:${cellKey(popupItem.row, popupItem.field)}` : '';
   const popupAudit = popupItem ? props.auditByCell[popupAuditKey] : undefined;
+  const popupSectionName = popupItem && popupSession ? sectionNameForRow(popupItem.row, popupSession.record.hourSlot) : null;
 
   React.useEffect(() => {
     setSelected(new Set());
@@ -244,7 +249,7 @@ export function ManagerReadingsTable(props: Props) {
         {' · '}
         {`Product average: ${daySummary.productCounted ? (daySummary.productTotal / daySummary.productCounted).toFixed(1) + ' °C' : 'no counted readings'}`}
         {' · '}{daySummary.tempCounted + daySummary.productCounted} counted · {daySummary.voided} voided excluded · {daySummary.empty} empty
-        {props.unitTypesConfig ? ` · ${daySummary.outOfRange} out of range` : ''}
+        {props.layouts?.length ? ` · ${daySummary.outOfRange} out of range` : ''}
       </p>
       <div className="manager-grid-toolbar" role="toolbar" aria-label="Selected cell actions">
         <span aria-live="polite">{selectedItems.length ? `${selectedItems.length} selected` : 'No cells selected'}</span>
@@ -278,7 +283,7 @@ export function ManagerReadingsTable(props: Props) {
           <tbody>
             {Array.from({ length: 50 }, (_, index) => index + 1).map(rowNumber => (
               <tr key={rowNumber}>
-                <th scope="row">{rowNumber}</th>
+                <th scope="row">{rowNumber}{headerHourSlot && sectionNameForRow(rowNumber, headerHourSlot) ? <span className="manager-grid-section">{` · ${sectionNameForRow(rowNumber, headerHourSlot)}`}</span> : null}</th>
                 {columns.map(({ key: columnKey, session }, column) => {
                   if (!session) {
                     return <td key={columnKey} className="manager-grid-empty-hour" data-table-row={rowNumber} data-table-column={column} aria-label={`Row ${rowNumber}, ${columnKey}, no upload`}><span>—</span></td>;
@@ -294,9 +299,11 @@ export function ManagerReadingsTable(props: Props) {
                           const key = cellId(record.id, rowNumber, field);
                           const isSelected = selected.has(key);
                           const value = cell?.state === 'value' ? `${cell.value?.toFixed(1)}°` : cell?.state === 'empty' ? 'Empty' : '—';
-                          const outOfRange = props.unitTypesConfig && cell
-                            ? highlightForRow(props.unitTypesConfig, props.resolveDoorId ?? (() => undefined), rowNumber, payload.hourSlot, field, cell, voided) === 'out-of-range'
+                          const outOfRange = props.layouts?.length && cell
+                            ? highlightForRow(props.layouts, rowNumber, payload.hourSlot, field, cell, voided) === 'out-of-range'
                             : false;
+                          const sectionName = sectionNameForRow(rowNumber, payload.hourSlot);
+                          const cellTitle = [sectionName, voided ? 'Voided · excluded from calculations' : cell?.state === 'empty' ? 'Explicitly marked empty' : null].filter(Boolean).join(' · ') || undefined;
                           return (
                             <button
                               key={field}
@@ -306,9 +313,9 @@ export function ManagerReadingsTable(props: Props) {
                               data-table-row={rowNumber}
                               data-table-column={column}
                               data-field={field}
-                              aria-label={`Row ${rowNumber}, ${new Date(record.hourSlot).toLocaleString()}, ${field}, ${cell?.state === 'value' || cell?.state === 'empty' ? value : 'not recorded'}${voided ? ', voided' : ''}`}
+                              aria-label={`Row ${rowNumber}${sectionName ? ` · ${sectionName}` : ''}, ${new Date(record.hourSlot).toLocaleString()}, ${field}, ${cell?.state === 'value' || cell?.state === 'empty' ? value : 'not recorded'}${voided ? ', voided' : ''}`}
                               aria-pressed={isSelected}
-                              title={voided ? 'Voided · excluded from calculations' : cell?.state === 'empty' ? 'Explicitly marked empty' : undefined}
+                              title={cellTitle}
                               onClick={event => {
                                 if (event.detail !== 0) return;
                                 const next = event.ctrlKey || event.metaKey ? new Set(selected) : new Set<string>();
@@ -336,7 +343,7 @@ export function ManagerReadingsTable(props: Props) {
       {popup && popupItem && popupSession && popupCell && (
         <div className="manager-grid-popup" role="dialog" aria-label="Reading details" style={{ left: popup.left, top: popup.top }}>
           <div className="manager-grid-popup-header">
-            <strong>Row {popupItem.row} · {new Date(popupSession.record.hourSlot).toLocaleString()}</strong>
+            <strong>Row {popupItem.row}{popupSectionName ? ` · ${popupSectionName}` : ''} · {new Date(popupSession.record.hourSlot).toLocaleString()}</strong>
             <button type="button" onClick={() => setPopup(null)} aria-label="Close details">×</button>
           </div>
           <div className="manager-grid-popup-value">{popupCell.state === 'value' ? `${popupCell.value?.toFixed(1)} °C` : popupCell.state === 'empty' ? 'Empty' : 'Not recorded'}</div>
@@ -348,6 +355,7 @@ export function ManagerReadingsTable(props: Props) {
           )}
           <dl>
             <div><dt>Measurement</dt><dd>{popupItem.field === 'temp' ? 'Unit temperature' : 'Product temperature'}</dd></div>
+            {popupSectionName && <div><dt>Section</dt><dd>{popupSectionName}</dd></div>}
             <div><dt>Recorded at</dt><dd>{popupCell.history.at(-1)?.recordedAt ? new Date(popupCell.history.at(-1)!.recordedAt).toLocaleString() : 'No reading recorded'}</dd></div>
             <div><dt>Recorder</dt><dd>{popupSession.record.accountId}</dd></div>
             <div><dt>Device</dt><dd>{popupSession.record.deviceId}</dd></div>

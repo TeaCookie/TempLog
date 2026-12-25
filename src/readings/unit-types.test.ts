@@ -1,128 +1,91 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { getManagerKeyId, SESSION_UPLOAD_SIZE } from './session-crypto.js';
 import { cellKey, type SessionPayload } from './voiding.js';
+import type { LayoutVersion } from './layouts.js';
 import {
   countOutOfRangeReadings,
-  decryptUnitTypesConfig,
-  emptyUnitTypesConfig,
-  encryptUnitTypesConfig,
   findOutOfRangeReadings,
+  findUnitType,
   highlightForCell,
   highlightForRow,
   isValueOutOfRange,
   parseLimitInput,
-  unitTypeForDoor,
-  validateUnitTypesConfig,
-  type UnitTypesConfig,
+  unitTypeForRow,
+  validateUnitTypes,
 } from './unit-types.js';
 
-function pem(bytes: ArrayBuffer, label: string): string {
-  const binary = String.fromCharCode(...new Uint8Array(bytes));
-  const encoded = btoa(binary).match(/.{1,64}/g)!.join('\n');
-  return `-----BEGIN ${label}-----\n${encoded}\n-----END ${label}-----`;
-}
-
-async function makeManager(managerIdentityId: string) {
-  const pair = await crypto.subtle.generateKey(
-    { name: 'RSA-OAEP', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
-    true,
-    ['encrypt', 'decrypt'],
-  );
-  const publicKeyPem = pem(await crypto.subtle.exportKey('spki', pair.publicKey), 'PUBLIC KEY');
-  const privateKeyPem = pem(await crypto.subtle.exportKey('pkcs8', pair.privateKey), 'PRIVATE KEY');
-  return { managerIdentityId, publicKeyPem, privateKeyPem, keyId: await getManagerKeyId(publicKeyPem) };
-}
-
-const config: UnitTypesConfig = {
-  version: 1,
-  types: [
-    {
-      id: 'freezer-type',
-      name: 'FreezerSecretName',
-      limits: { temp: { min: -25, max: -18 }, product: { min: -25, max: -15 } },
-    },
-    {
-      id: 'fridge-type',
-      name: 'FridgeSecretName',
-      limits: { temp: { min: 0, max: 5 }, product: { min: null, max: 8 } },
-    },
-  ],
-  doorTypes: { 'door-secret-A': 'freezer-type', 'door-secret-B': 'fridge-type' },
+const freezerType = {
+  id: 'freezer-type',
+  name: 'Freezer',
+  limits: { temp: { min: -25, max: -18 }, product: { min: -25, max: -15 } },
+};
+const coolerTypeV1 = {
+  id: 'cooler-type',
+  name: 'Cooler',
+  limits: { temp: { min: 0, max: 5 }, product: { min: null, max: 8 } },
+};
+const coolerTypeV2 = {
+  id: 'cooler-type',
+  name: 'Cooler',
+  limits: { temp: { min: 2, max: 8 }, product: { min: null, max: 10 } },
 };
 
-test('unit types config round-trips through the padded envelope for every manager', async () => {
-  const owner = await makeManager('manager-owner');
-  const second = await makeManager('manager-second');
-  const encrypted = await encryptUnitTypesConfig(config, [
-    { managerIdentityId: owner.managerIdentityId, publicKeyPem: owner.publicKeyPem },
-    { managerIdentityId: second.managerIdentityId, publicKeyPem: second.publicKeyPem },
-  ]);
-  assert.equal(encrypted.version, 2);
-  assert.equal(encrypted.iv.length, 16);
-  assert.equal(encrypted.ciphertext.length, 87_403);
-  assert.equal(SESSION_UPLOAD_SIZE, 65_552);
-  assert.equal(encrypted.wraps.length, 2);
-  assert.equal(encrypted.wraps[0].wrappedKey.length, 342);
-  assert.deepEqual(await decryptUnitTypesConfig(encrypted, owner.privateKeyPem, { managerIdentityId: owner.managerIdentityId }), config);
-  assert.deepEqual(await decryptUnitTypesConfig(encrypted, second.privateKeyPem, { keyId: second.keyId }), config);
-});
+/** v1: rows 1-3 Freezers, rows 4-20 Coolers (cooler limits 0..5). */
+function layoutV1(): LayoutVersion {
+  return {
+    version: 2,
+    layoutVersion: 1,
+    effectiveFrom: '2026-01-01T00:00:00.000Z',
+    unitTypes: [freezerType, coolerTypeV1],
+    sections: [
+      { name: 'Freezers', fromRow: 1, toRow: 3, unitTypeId: 'freezer-type' },
+      { name: 'Coolers', fromRow: 4, toRow: 20, unitTypeId: 'cooler-type' },
+    ],
+  };
+}
 
-test('the stored envelope reveals no type names, limits, type IDs, or door IDs (#29)', async () => {
-  const owner = await makeManager('manager-owner');
-  const encrypted = await encryptUnitTypesConfig(config, [
-    { managerIdentityId: owner.managerIdentityId, publicKeyPem: owner.publicKeyPem },
-  ]);
-  const stored = JSON.stringify(encrypted);
-  for (const secret of ['FreezerSecretName', 'FridgeSecretName', 'freezer-type', 'fridge-type', 'door-secret-A', 'door-secret-B']) {
-    assert.equal(stored.includes(secret), false, `envelope must not contain ${secret}`);
-  }
-  // Limit values are short digit strings that occur by chance in random
-  // base64url ciphertext. Check the JSON-number form a plaintext leak
-  // would take instead, which cannot occur inside base64url text.
-  for (const secret of [':-25', ':-18']) {
-    assert.equal(stored.includes(secret), false, `envelope must not contain ${secret}`);
-  }
-});
+/** v2: rows 4-20 re-ranged to Deep freeze (freezer limits); cooler limits widen. */
+function layoutV2(): LayoutVersion {
+  return {
+    version: 2,
+    layoutVersion: 2,
+    effectiveFrom: '2026-02-01T00:00:00.000Z',
+    unitTypes: [freezerType, coolerTypeV2],
+    sections: [
+      { name: 'Freezers', fromRow: 1, toRow: 3, unitTypeId: 'freezer-type' },
+      { name: 'Deep freeze', fromRow: 4, toRow: 20, unitTypeId: 'freezer-type' },
+      { name: 'Coolers', fromRow: 21, toRow: 40, unitTypeId: 'cooler-type' },
+    ],
+  };
+}
 
-test('a wrong manager key and tampered ciphertext cannot read the configuration', async () => {
-  const owner = await makeManager('manager-owner');
-  const outsider = await makeManager('manager-outsider');
-  const encrypted = await encryptUnitTypesConfig(config, [
-    { managerIdentityId: owner.managerIdentityId, publicKeyPem: owner.publicKeyPem },
-  ]);
-  await assert.rejects(() => decryptUnitTypesConfig(encrypted, outsider.privateKeyPem));
-  const tampered = { ...encrypted, ciphertext: (encrypted.ciphertext[0] === 'A' ? 'B' : 'A') + encrypted.ciphertext.slice(1) };
-  await assert.rejects(() => decryptUnitTypesConfig(tampered, owner.privateKeyPem));
-});
+const history = [layoutV1(), layoutV2()];
 
-test('validation rejects inverted limits, duplicates, and unknown door assignments', async () => {
-  assert.deepEqual(validateUnitTypesConfig(emptyUnitTypesConfig()), { version: 1, types: [], doorTypes: {} });
+test('validateUnitTypes normalizes and rejects inverted limits, duplicates, blank names', () => {
+  assert.deepEqual(validateUnitTypes([]), []);
+  assert.deepEqual(
+    validateUnitTypes([{ id: ' t ', name: ' T ', limits: { temp: { min: 0, max: null }, product: { min: null, max: 5 } } }]),
+    [{ id: 't', name: 'T', limits: { temp: { min: 0, max: null }, product: { min: null, max: 5 } } }],
+  );
   assert.throws(
-    () => validateUnitTypesConfig({ version: 1, types: [{ id: 't', name: 'T', limits: { temp: { min: 5, max: 0 }, product: { min: null, max: null } } }], doorTypes: {} }),
+    () => validateUnitTypes([{ id: 't', name: 'T', limits: { temp: { min: 5, max: 0 }, product: { min: null, max: null } } }]),
     /minimum limit must not exceed/,
   );
   assert.throws(
-    () => validateUnitTypesConfig({ version: 1, types: [config.types[0], config.types[0]], doorTypes: {} }),
+    () => validateUnitTypes([freezerType, { ...freezerType, name: 'Other' }]),
     /duplicate/i,
   );
   assert.throws(
-    () => validateUnitTypesConfig({ version: 1, types: config.types, doorTypes: { 'door-x': 'missing-type' } }),
-    /unknown unit type/,
+    () => validateUnitTypes([freezerType, { ...coolerTypeV1, id: 'other-id', name: 'Freezer' }]),
+    /duplicate/i,
   );
   assert.throws(
-    () => validateUnitTypesConfig({ version: 1, types: [{ id: 't', name: '  ', limits: { temp: { min: null, max: null }, product: { min: null, max: null } } }], doorTypes: {} }),
+    () => validateUnitTypes([{ id: 't', name: '  ', limits: { temp: { min: null, max: null }, product: { min: null, max: null } } }]),
     /needs a name/,
   );
-  assert.throws(() => validateUnitTypesConfig({ version: 2, types: [], doorTypes: {} }), /version/);
-  const owner = await makeManager('manager-owner');
-  await assert.rejects(
-    () => encryptUnitTypesConfig(
-      { version: 1, types: [{ id: 't', name: 'T', limits: { temp: { min: 5, max: 0 }, product: { min: null, max: null } } }], doorTypes: {} },
-      [{ managerIdentityId: owner.managerIdentityId, publicKeyPem: owner.publicKeyPem }],
-    ),
-    /minimum limit must not exceed/,
-  );
+  assert.throws(() => validateUnitTypes('nope'), /must be a list/);
+  assert.equal(findUnitType([freezerType, coolerTypeV1], 'cooler-type')?.name, 'Cooler');
+  assert.equal(findUnitType([freezerType], 'missing'), undefined);
 });
 
 test('limit input parsing: blank is unbounded, numbers parse, junk fails', () => {
@@ -158,31 +121,30 @@ test('highlighting: empty and not-recorded are never highlighted, voided never c
   assert.equal(highlightForCell({ state: 'value', value: -10 }, range, true), 'voided');
 });
 
-test('limits follow the permanent doorId across renumbering, not the row number (#28/#29 seam)', () => {
-  const freezer = unitTypeForDoor(config, 'door-secret-A');
-  assert.equal(freezer?.id, 'freezer-type');
-  assert.equal(unitTypeForDoor(config, 'door-unassigned'), undefined);
+test('limits follow the section effective at the reading hour, not the latest (#168)', () => {
+  assert.equal(unitTypeForRow(history, 10, '2026-01-15T12:00:00.000Z')?.id, 'cooler-type');
+  assert.equal(unitTypeForRow(history, 10, '2026-02-15T12:00:00.000Z')?.id, 'freezer-type');
+  // Gap rows and pre-layout hours have no type.
+  assert.equal(unitTypeForRow(history, 45, '2026-02-15T12:00:00.000Z'), undefined);
+  assert.equal(unitTypeForRow(history, 30, '2026-01-15T12:00:00.000Z'), undefined);
+  assert.equal(unitTypeForRow(history, 10, '2025-06-15T12:00:00.000Z'), undefined);
+  assert.equal(unitTypeForRow([], 10, '2026-02-15T12:00:00.000Z'), undefined);
 
-  const tooWarmForFreezer = { state: 'value' as const, value: -10, history: [] };
-  // Before renumbering the freezer door is row 3; after, it is row 7.
-  // The same reading is out of range in both layouts because the doorId
-  // (not the row) carries the assignment.
-  const before = (row: number) => row === 3 ? 'door-secret-A' : 'door-secret-B';
-  const after = (row: number) => row === 7 ? 'door-secret-A' : row === 3 ? 'door-secret-B' : undefined;
-  assert.equal(highlightForRow(config, before, 3, '2026-12-07T12:00:00.000Z', 'temp', tooWarmForFreezer), 'out-of-range');
-  assert.equal(highlightForRow(config, after, 7, '2026-12-08T12:00:00.000Z', 'temp', tooWarmForFreezer), 'out-of-range');
-  // Row 3 is now the fridge door: -10 breaks the fridge range too, but a
-  // fridge-appropriate 3 °C reading is in range here and would have been
-  // out of range on the freezer door.
-  const fridgeReading = { state: 'value' as const, value: 3, history: [] };
-  assert.equal(highlightForRow(config, after, 3, '2026-12-08T12:00:00.000Z', 'temp', fridgeReading), 'in-range');
-  assert.equal(highlightForRow(config, before, 3, '2026-12-07T12:00:00.000Z', 'temp', fridgeReading), 'out-of-range');
-  // No layout mapping (or an unassigned door) means no highlight.
-  assert.equal(highlightForRow(config, () => undefined, 3, '2026-12-07T12:00:00.000Z', 'temp', tooWarmForFreezer), 'no-limit');
-  assert.equal(highlightForRow(config, () => 'door-unassigned', 3, '2026-12-07T12:00:00.000Z', 'temp', tooWarmForFreezer), 'no-limit');
+  const reading3 = { state: 'value' as const, value: 3, history: [] };
+  // 3°C is in range for v1 Coolers (0..5) at row 10 in January...
+  assert.equal(highlightForRow(history, 10, '2026-01-15T12:00:00.000Z', 'temp', reading3), 'in-range');
+  // ...but out of range under v2's Deep freeze (max -18) in February.
+  assert.equal(highlightForRow(history, 10, '2026-02-15T12:00:00.000Z', 'temp', reading3), 'out-of-range');
+  // Row 30: no section in v1 (no-limit); v2 Cooler limits are 2..8.
+  assert.equal(highlightForRow(history, 30, '2026-01-15T12:00:00.000Z', 'temp', reading3), 'no-limit');
+  assert.equal(highlightForRow(history, 30, '2026-02-15T12:00:00.000Z', 'temp', reading3), 'in-range');
+  const reading10 = { state: 'value' as const, value: 10, history: [] };
+  assert.equal(highlightForRow(history, 30, '2026-02-15T12:00:00.000Z', 'temp', reading10), 'out-of-range');
+  // Voided readings are never highlighted even when out of range.
+  assert.equal(highlightForRow(history, 10, '2026-02-15T12:00:00.000Z', 'temp', reading3, true), 'voided');
 });
 
-const hourSlot = '2026-12-07T12:00:00.000Z';
+const hourSlot = '2026-01-15T12:00:00.000Z';
 function payloadWith(rows: SessionPayload['rows']): SessionPayload {
   return { version: 1, hourSlot, rows };
 }
@@ -190,26 +152,28 @@ const valueCell = (value: number) => ({ state: 'value' as const, value, history:
 const emptyCell = { state: 'empty' as const, history: [{ state: 'empty' as const, recordedAt: hourSlot }] };
 const missingCell = { state: 'not-recorded' as const, history: [] };
 
-test('session out-of-range counting includes only counted readings and names door and type', () => {
+test('session out-of-range counting includes only counted readings and names section and type', () => {
   const payload = payloadWith([
-    // Row 1 -> freezer door: temp -10 is above -18 (out), product -20 in range.
+    // Row 1 -> Freezers: temp -10 is above -18 (out), product -20 in range.
     { number: 1, temp: valueCell(-10), product: valueCell(-20) },
-    // Row 2 -> fridge door: temp 3 in range, product empty (never highlighted).
-    { number: 2, temp: valueCell(3), product: emptyCell },
-    // Row 3 -> freezer door: temp out of range but voided; product not recorded.
-    { number: 3, temp: valueCell(0), product: missingCell },
+    // Row 10 -> Coolers (v1): temp 3 in range, product empty (never highlighted).
+    { number: 10, temp: valueCell(3), product: emptyCell },
+    // Row 2 -> Freezers: temp out of range but voided; product not recorded.
+    { number: 2, temp: valueCell(0), product: missingCell },
+    // Row 45 -> no section: never counted.
+    { number: 45, temp: valueCell(99), product: valueCell(99) },
   ]);
-  const resolveDoorId = (row: number) => row === 2 ? 'door-secret-B' : 'door-secret-A';
-  const voids = new Set([cellKey(3, 'temp')]);
+  const voids = new Set([cellKey(2, 'temp')]);
 
-  const readings = findOutOfRangeReadings(payload, config, resolveDoorId, voids);
-  assert.deepEqual(readings.map(r => [r.row, r.field, r.doorId, r.unitTypeId, r.value]), [
-    [1, 'temp', 'door-secret-A', 'freezer-type', -10],
+  const readings = findOutOfRangeReadings(payload, history, voids);
+  assert.deepEqual(readings.map(r => [r.row, r.field, r.sectionName, r.unitTypeId, r.value]), [
+    [1, 'temp', 'Freezers', 'freezer-type', -10],
   ]);
   assert.deepEqual(readings[0].range, { min: -25, max: -18 });
-  assert.equal(countOutOfRangeReadings(payload, config, resolveDoorId, voids), 1);
+  assert.equal(countOutOfRangeReadings(payload, history, voids), 1);
   // Restoring the voided cell makes its reading count again.
-  assert.equal(countOutOfRangeReadings(payload, config, resolveDoorId, new Set()), 2);
-  // Without a door resolver nothing can be highlighted.
-  assert.equal(countOutOfRangeReadings(payload, config, () => undefined, new Set()), 0);
+  assert.equal(countOutOfRangeReadings(payload, history, new Set()), 2);
+  // Without any layout version nothing can be highlighted.
+  assert.equal(countOutOfRangeReadings(payload, [], new Set()), 0);
+  assert.equal(countOutOfRangeReadings(payload, history, new Set()), 2);
 });

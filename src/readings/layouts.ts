@@ -1,89 +1,74 @@
-// Versioned layouts with permanent door IDs and housing grouping (issue
-// #28, spec user stories 34 and 37-38).
+// Versioned layouts as sections (name + row range + unit type), issue
+// #168. This reimplements the #28 door/housing layouts and the #29
+// singleton unit-types config as one encrypted document per version;
+// there are no layouts in production, so old-shape payloads simply fail
+// validation — there is intentionally no migration or compatibility code.
 //
-// A layout version is a point-in-time, admin-private mapping from recorder
-// row numbers (1-50) to permanent door IDs, grouped by housing. Versions
-// carry `effectiveFrom` dates: the version in effect at a session's hour
-// slot decides which door a row meant at that time. Renumbering a door is
-// a new version that maps the same permanent doorId to a different row, so
-// readings recorded before the change stay on the correct door and
-// readings after it resolve through the new mapping.
+// A layout section covers a contiguous range of recorder rows (1-50)
+// and names their unit type. Versions carry `effectiveFrom` instants:
+// the version in effect at a session's hour slot decides which section
+// (and therefore which limits) a row meant at that time, so later
+// re-ranging never rewrites what earlier readings meant. Rows keep
+// their recorder row number as identity in every version; rows outside
+// every section are unnamed/untyped (gaps are allowed).
 //
-// Frozen contract for sibling issues (#27 housing grouping graphs, #29
-// unit types and limits, #34 export):
-// - `Door.doorId` and `Door.housingId` / `Housing.housingId` are the
-//   permanent identities. Row numbers are present-day labels only and are
-//   never used as history keys.
-// - `LayoutVersion.rowToDoor` is the effective-dated row -> door mapping.
-// - Annotating rows with `annotateSessionRows` adds `doorId`,
-//   `housingId`, `doorLabel`, `housingLabel`, `unitTypeId` and
-//   `layoutVersion` (all null when unresolved) to each row. Graph, limit
-//   and export code should consume these fields, never raw row numbers,
-//   for anything door-related.
-// - `groupByHousing` groups annotated items by `housingId` for graphs.
-// - `Door.unitTypeId` is an optional forward seam for #29 limits; layout
-//   validation only requires it to be a non-empty string when present.
+// Frozen contract for consumers:
+// - `LayoutVersion.version` is 2; `unitTypes` are defined in the same
+//   document their sections reference, so limits always resolve from
+//   the version effective at the reading's hour.
+// - `resolveRowSection(versions, instant, row)` returns
+//   `{ row, layoutVersion, sectionName, unitTypeId }` for the version
+//   effective at `instant` (`sectionName`/`unitTypeId` null for gap
+//   rows), or null before the first version / for invalid inputs.
+// - `annotateSessionRows` adds `sectionName`, `unitTypeId` and
+//   `layoutVersion` (all null when no version is in effect) to rows.
+// - `groupBySection` groups annotated items by `sectionName` for
+//   graphs, with the unnamed (null) group last.
 //
-// Layout plaintext is encrypted before it leaves the manager browser (see
-// layout-store.ts) and is never sent to recorders: the server store is
-// manager-only and holds opaque fixed-size envelopes.
+// Layout plaintext is encrypted before it leaves the manager browser
+// (see layout-store.ts) and is never sent to recorders: the server
+// store is manager-only and holds opaque fixed-size envelopes.
 
 export const LAYOUT_ROW_COUNT = 50;
 
-export type Housing = {
-  housingId: string;
-  label: string;
+/** Acceptable range for one reading field. A null bound means unbounded. */
+export type LimitRange = { min: number | null; max: number | null };
+
+/** A named unit type with acceptable temp/product ranges (retained #29 rules). */
+export type UnitType = {
+  id: string;
+  name: string;
+  limits: { temp: LimitRange; product: LimitRange };
 };
 
-export type Door = {
-  doorId: string;
-  label: string;
-  housingId: string;
-  unitTypeId?: string;
-};
-
-export type RowDoorMapping = {
-  row: number;
-  doorId: string;
+/** One layout section: a name, a recorder row range, and a unit type. */
+export type LayoutSection = {
+  name: string;
+  fromRow: number;
+  toRow: number;
+  unitTypeId: string;
 };
 
 export type LayoutVersion = {
-  version: 1;
+  version: 2;
   layoutVersion: number;
   effectiveFrom: string;
-  housings: Housing[];
-  doors: Door[];
-  rowToDoor: RowDoorMapping[];
+  unitTypes: UnitType[];
+  sections: LayoutSection[];
 };
 
-export type ResolvedDoor = {
+export type ResolvedSection = {
   row: number;
-  doorId: string;
-  housingId: string;
-  doorLabel: string;
-  housingLabel: string;
-  unitTypeId: string | null;
   layoutVersion: number;
+  sectionName: string | null;
+  unitTypeId: string | null;
 };
 
 export type LayoutAnnotation = {
-  doorId: string | null;
-  housingId: string | null;
-  doorLabel: string | null;
-  housingLabel: string | null;
+  sectionName: string | null;
   unitTypeId: string | null;
   layoutVersion: number | null;
 };
-
-/** Permanent ID for a newly created housing. IDs are never reused for a different housing. */
-export function createHousingId(): string {
-  return globalThis.crypto.randomUUID();
-}
-
-/** Permanent ID for a newly created door. IDs are never reused for a different door. */
-export function createDoorId(): string {
-  return globalThis.crypto.randomUUID();
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -102,17 +87,40 @@ function parseInstant(value: unknown): number {
   return Date.parse(value);
 }
 
+function limitRangeErrors(value: unknown, label: string, errors: string[]): void {
+  if (!isRecord(value)) {
+    errors.push(`Unit type ${label} limits are required.`);
+    return;
+  }
+  const bounds: Array<[string, unknown]> = [['minimum', value.min], ['maximum', value.max]];
+  const parsed: Array<number | null> = [];
+  for (const [bound, raw] of bounds) {
+    if (raw === null || raw === undefined) { parsed.push(null); continue; }
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) {
+      errors.push(`Unit type limit ${label} ${bound} must be a number or null (unbounded).`);
+      parsed.push(null);
+      continue;
+    }
+    parsed.push(raw);
+  }
+  const [min, max] = parsed;
+  if (min !== null && max !== null && min > max) {
+    errors.push(`Unit type ${label} minimum limit must not exceed its maximum limit.`);
+  }
+}
+
 /**
- * Totally-ordered validation of one layout version. Returns every problem
- * found (empty when valid) so an admin form can show them all at once.
- * Referential integrity is enforced inside the version: every door names
- * a known housing, every mapped row names a known door, each row maps at
- * most once, and each door occupies at most one row at a time.
+ * Totally-ordered validation of one layout version. Returns every
+ * problem found (empty when valid) so the combined admin form can show
+ * them all at once: unit-type rules from #29 (non-empty unique names
+ * and IDs, parseable limits, min ≤ max per field, blank = unbounded)
+ * plus section rules (non-empty name, `1 ≤ fromRow ≤ toRow ≤ 50`,
+ * `unitTypeId` defined in the same save, ranges must not overlap).
  */
 export function layoutVersionErrors(candidate: unknown): string[] {
   if (!isRecord(candidate)) return ['Layout must be an object.'];
   const errors: string[] = [];
-  if (candidate.version !== 1) errors.push('Layout version must be 1.');
+  if (candidate.version !== 2) errors.push('Layout version must be 2.');
   if (typeof candidate.layoutVersion !== 'number' || !Number.isInteger(candidate.layoutVersion) || candidate.layoutVersion < 1) {
     errors.push('layoutVersion must be a positive integer.');
   }
@@ -120,57 +128,70 @@ export function layoutVersionErrors(candidate: unknown): string[] {
     errors.push('effectiveFrom must be a valid date string.');
   }
 
-  const housingIds = new Set<string>();
-  if (!Array.isArray(candidate.housings)) {
-    errors.push('housings must be an array.');
+  const typeIds = new Set<string>();
+  if (!Array.isArray(candidate.unitTypes)) {
+    errors.push('unitTypes must be an array.');
   } else {
-    candidate.housings.forEach((housing, index) => {
-      if (!isRecord(housing)) { errors.push(`housings[${index}] must be an object.`); return; }
-      if (!validId(housing.housingId)) errors.push(`housings[${index}].housingId must be a non-empty string.`);
-      else if (housingIds.has(housing.housingId)) errors.push(`Duplicate housingId "${housing.housingId}".`);
-      else housingIds.add(housing.housingId);
-      if (!validLabel(housing.label)) errors.push(`housings[${index}].label must be a non-empty string.`);
+    const typeNames = new Set<string>();
+    candidate.unitTypes.forEach((type, index) => {
+      if (!isRecord(type)) { errors.push(`unitTypes[${index}] must be an object.`); return; }
+      if (!validId(type.id)) errors.push(`unitTypes[${index}].id must be a non-empty string.`);
+      else if (typeIds.has(type.id)) errors.push(`Duplicate unit type id "${type.id}".`);
+      else typeIds.add(type.id);
+      if (!validLabel(type.name)) {
+        errors.push(`unitTypes[${index}].name must be a non-empty string.`);
+      } else if (typeNames.has(type.name.trim().toLowerCase())) {
+        errors.push(`Duplicate unit type name "${type.name}".`);
+      } else typeNames.add(type.name.trim().toLowerCase());
+      const label = validLabel(type.name) ? `"${type.name}"` : `${index + 1}`;
+      if (!isRecord(type.limits)) {
+        errors.push(`Unit type ${label} needs temp and product limits.`);
+        return;
+      }
+      limitRangeErrors(type.limits.temp, `${label} temp`, errors);
+      limitRangeErrors(type.limits.product, `${label} product`, errors);
     });
   }
 
-  const doorIds = new Set<string>();
-  if (!Array.isArray(candidate.doors)) {
-    errors.push('doors must be an array.');
+  if (!Array.isArray(candidate.sections)) {
+    errors.push('sections must be an array.');
   } else {
-    candidate.doors.forEach((door, index) => {
-      if (!isRecord(door)) { errors.push(`doors[${index}] must be an object.`); return; }
-      if (!validId(door.doorId)) errors.push(`doors[${index}].doorId must be a non-empty string.`);
-      else if (doorIds.has(door.doorId)) errors.push(`Duplicate doorId "${door.doorId}".`);
-      else doorIds.add(door.doorId);
-      if (!validLabel(door.label)) errors.push(`doors[${index}].label must be a non-empty string.`);
-      if (!validId(door.housingId) || !housingIds.has(door.housingId)) {
-        errors.push(`doors[${index}].housingId must name a known housing.`);
+    const ranges: Array<{ index: number; name: string; fromRow: number; toRow: number }> = [];
+    candidate.sections.forEach((section, index) => {
+      if (!isRecord(section)) { errors.push(`sections[${index}] must be an object.`); return; }
+      if (!validLabel(section.name)) errors.push(`sections[${index}].name must be a non-empty string.`);
+      const fromRaw = section.fromRow;
+      const toRaw = section.toRow;
+      const fromOk = typeof fromRaw === 'number' && Number.isInteger(fromRaw) && fromRaw >= 1 && fromRaw <= LAYOUT_ROW_COUNT;
+      const toOk = typeof toRaw === 'number' && Number.isInteger(toRaw) && toRaw >= 1 && toRaw <= LAYOUT_ROW_COUNT;
+      if (!fromOk) errors.push(`sections[${index}].fromRow must be an integer between 1 and ${LAYOUT_ROW_COUNT}.`);
+      if (!toOk) errors.push(`sections[${index}].toRow must be an integer between 1 and ${LAYOUT_ROW_COUNT}.`);
+      if (fromOk && toOk) {
+        if (fromRaw > toRaw) {
+          errors.push(`sections[${index}].fromRow must not exceed its toRow.`);
+        } else {
+          ranges.push({
+            index,
+            name: validLabel(section.name) ? section.name : `section ${index + 1}`,
+            fromRow: fromRaw,
+            toRow: toRaw,
+          });
+        }
       }
-      if (door.unitTypeId !== undefined && !validId(door.unitTypeId)) {
-        errors.push(`doors[${index}].unitTypeId must be a non-empty string when present.`);
+      if (!validId(section.unitTypeId) || !typeIds.has(section.unitTypeId)) {
+        errors.push(`sections[${index}].unitTypeId must name a unit type defined in this layout.`);
       }
     });
-  }
-
-  if (!Array.isArray(candidate.rowToDoor)) {
-    errors.push('rowToDoor must be an array.');
-  } else {
-    const rows = new Set<number>();
-    const mappedDoors = new Set<string>();
-    candidate.rowToDoor.forEach((mapping, index) => {
-      if (!isRecord(mapping)) { errors.push(`rowToDoor[${index}] must be an object.`); return; }
-      const row = mapping.row;
-      if (typeof row !== 'number' || !Number.isInteger(row) || row < 1 || row > LAYOUT_ROW_COUNT) {
-        errors.push(`rowToDoor[${index}].row must be an integer between 1 and ${LAYOUT_ROW_COUNT}.`);
-      } else if (rows.has(row)) {
-        errors.push(`Row ${row} is mapped more than once.`);
-      } else rows.add(row);
-      if (!validId(mapping.doorId) || !doorIds.has(mapping.doorId)) {
-        errors.push(`rowToDoor[${index}].doorId must name a known door.`);
-      } else if (mappedDoors.has(mapping.doorId)) {
-        errors.push(`Door "${mapping.doorId}" is mapped to more than one row.`);
-      } else mappedDoors.add(mapping.doorId);
-    });
+    const ordered = [...ranges].sort((a, b) => a.fromRow - b.fromRow || a.toRow - b.toRow);
+    for (let i = 1; i < ordered.length; i += 1) {
+      const previous = ordered[i - 1];
+      const current = ordered[i];
+      if (current.fromRow <= previous.toRow) {
+        errors.push(
+          `Section ranges overlap: rows ${previous.fromRow}-${previous.toRow} ("${previous.name}") and rows ${current.fromRow}-${current.toRow} ("${current.name}") overlap.`,
+        );
+      }
+    }
   }
   return errors;
 }
@@ -184,8 +205,7 @@ export function assertValidLayoutVersion(candidate: unknown): asserts candidate 
  * Validate a whole layout history: every version valid on its own, no
  * duplicate `layoutVersion`, and `effectiveFrom` strictly increasing in
  * `layoutVersion` order so each instant has exactly one version in
- * effect. Door and housing IDs may appear, be relabelled or retire
- * across versions; that is how renumbering and regrouping are expressed.
+ * effect.
  */
 export function layoutHistoryErrors(versions: readonly unknown[]): string[] {
   const errors: string[] = [];
@@ -213,6 +233,30 @@ export function layoutHistoryErrors(versions: readonly unknown[]): string[] {
   return errors;
 }
 
+/** Next plaintext layout version number after the latest loaded version (1 for the first). */
+export function nextLayoutVersionNumber(versions: readonly LayoutVersion[]): number {
+  return versions.reduce((max, version) => Math.max(max, version.layoutVersion), 0) + 1;
+}
+
+/**
+ * Save-time `effectiveFrom` for a new version: now, guarded so rapid
+ * successive saves stay strictly after the latest existing version and
+ * can never collide on the same instant.
+ */
+export function guardedSaveInstant(
+  versions: readonly LayoutVersion[],
+  now: Date = new Date(),
+): string {
+  let latestMs = Number.NEGATIVE_INFINITY;
+  for (const version of versions) {
+    const ms = Date.parse(version.effectiveFrom);
+    if (!Number.isNaN(ms) && ms > latestMs) latestMs = ms;
+  }
+  const candidate = now.getTime();
+  const effectiveMs = candidate > latestMs ? candidate : latestMs + 1;
+  return new Date(effectiveMs).toISOString();
+}
+
 /** Copy sorted by effective date (then version), the order resolution uses. */
 export function sortLayoutVersions(versions: readonly LayoutVersion[]): LayoutVersion[] {
   return [...versions].sort((a, b) =>
@@ -234,43 +278,43 @@ export function layoutEffectiveAt(
   return effective;
 }
 
+/** The section covering `row` in one layout version, or undefined for gap rows/invalid rows. */
+export function sectionForRow(layout: LayoutVersion, row: number): LayoutSection | undefined {
+  if (!Number.isInteger(row) || row < 1 || row > LAYOUT_ROW_COUNT) return undefined;
+  return layout.sections.find(section => row >= section.fromRow && row <= section.toRow);
+}
+
 /**
- * Resolve one recorder row at one instant to its permanent door and
- * housing through the version effective at that instant. Returns null
- * when no version is in effect yet, the row is unmapped in that version,
- * or the row/instant is invalid. Renumbering therefore never moves
- * history: old instants resolve through old versions.
+ * Resolve one recorder row at one instant to its section through the
+ * version effective at that instant. Returns null when no version is
+ * in effect yet or the row/instant is invalid; gap rows resolve to
+ * null section fields under the effective layout version. Re-ranging
+ * therefore never moves history: old instants resolve through old
+ * versions.
  */
-export function resolveRowDoor(
+export function resolveRowSection(
   versions: readonly LayoutVersion[],
   instant: string | Date,
   row: number,
-): ResolvedDoor | null {
+): ResolvedSection | null {
   if (!Number.isInteger(row) || row < 1 || row > LAYOUT_ROW_COUNT) return null;
   const layout = layoutEffectiveAt(versions, instant);
   if (!layout) return null;
-  const mapping = layout.rowToDoor.find(entry => entry.row === row);
-  if (!mapping) return null;
-  const door = layout.doors.find(entry => entry.doorId === mapping.doorId);
-  if (!door) return null;
-  const housing = layout.housings.find(entry => entry.housingId === door.housingId);
-  if (!housing) return null;
+  const section = sectionForRow(layout, row);
   return {
     row,
-    doorId: door.doorId,
-    housingId: housing.housingId,
-    doorLabel: door.label,
-    housingLabel: housing.label,
-    unitTypeId: door.unitTypeId ?? null,
     layoutVersion: layout.layoutVersion,
+    sectionName: section?.name ?? null,
+    unitTypeId: section?.unitTypeId ?? null,
   };
 }
 
 /**
- * Join layout resolution onto session rows for presentation, graphs and
- * export. The input rows are not mutated; unresolved rows carry null
- * annotation fields. Session row identity stays `number`; door identity
- * comes only from the version effective at `hourSlot`.
+ * Join layout resolution onto session rows for presentation, graphs
+ * and export. The input rows are not mutated; rows with no version in
+ * effect carry null annotation fields. Session row identity stays
+ * `number`; section identity comes only from the version effective at
+ * `hourSlot`.
  */
 export function annotateSessionRows<T extends { number: number }>(
   rows: readonly T[],
@@ -278,50 +322,46 @@ export function annotateSessionRows<T extends { number: number }>(
   versions: readonly LayoutVersion[],
 ): Array<T & LayoutAnnotation> {
   return rows.map(row => {
-    const resolved = resolveRowDoor(versions, hourSlot, row.number);
+    const resolved = resolveRowSection(versions, hourSlot, row.number);
     return {
       ...row,
-      doorId: resolved?.doorId ?? null,
-      housingId: resolved?.housingId ?? null,
-      doorLabel: resolved?.doorLabel ?? null,
-      housingLabel: resolved?.housingLabel ?? null,
+      sectionName: resolved?.sectionName ?? null,
       unitTypeId: resolved?.unitTypeId ?? null,
       layoutVersion: resolved?.layoutVersion ?? null,
     };
   });
 }
 
-export type HousingGroup<T> = {
-  housingId: string | null;
-  housingLabel: string | null;
+export type SectionGroup<T> = {
+  sectionName: string | null;
   items: T[];
 };
 
 /**
  * Group annotated items (rows, readings or series points carrying
- * `housingId`/`housingLabel`) by housing for graphs. Groups are ordered
- * by housing label then ID; unresolved items (null housing) group last
- * under a null housing so history before the first layout stays visible
- * instead of silently dropping.
+ * `sectionName`) by section for graphs. Groups keep first-encounter
+ * order; unresolved/gap items (null section) group last under a null
+ * section so history before the first layout (or rows outside every
+ * section) stays visible instead of silently dropping.
  */
-export function groupByHousing<T extends { housingId: string | null; housingLabel?: string | null }>(
+export function groupBySection<T extends { sectionName: string | null }>(
   items: readonly T[],
-): Array<HousingGroup<T>> {
-  const groups = new Map<string, HousingGroup<T>>();
+): Array<SectionGroup<T>> {
+  const groups = new Map<string, SectionGroup<T>>();
   for (const item of items) {
-    const key = item.housingId ?? '';
+    const key = item.sectionName ?? '';
     const group = groups.get(key) ?? {
-      housingId: item.housingId,
-      housingLabel: item.housingId ? (item.housingLabel ?? null) : null,
+      sectionName: item.sectionName,
       items: [],
     };
     group.items.push(item);
     groups.set(key, group);
   }
-  return [...groups.values()].sort((a, b) => {
-    if (a.housingId === null) return 1;
-    if (b.housingId === null) return -1;
-    const byLabel = (a.housingLabel ?? '').localeCompare(b.housingLabel ?? '');
-    return byLabel !== 0 ? byLabel : (a.housingId ?? '').localeCompare(b.housingId ?? '');
-  });
+  const ordered = [...groups.values()];
+  const nullIndex = ordered.findIndex(group => group.sectionName === null);
+  if (nullIndex !== -1 && nullIndex < ordered.length - 1) {
+    const [nullGroup] = ordered.splice(nullIndex, 1);
+    ordered.push(nullGroup);
+  }
+  return ordered;
 }

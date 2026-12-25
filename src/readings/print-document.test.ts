@@ -54,13 +54,18 @@ function session(
 }
 
 const layout: LayoutVersion = {
-  version: 1,
+  version: 2,
   layoutVersion: 1,
   effectiveFrom: '2026-12-01T00:00:00.000Z',
-  housings: [{ housingId: 'h1', label: 'Freezer' }],
-  doors: [{ doorId: 'door-a', label: 'Door <A>', housingId: 'h1' }],
-  rowToDoor: [{ row: 1, doorId: 'door-a' }],
+  unitTypes: [{
+    id: 'freezer-type',
+    name: 'Freezer type',
+    limits: { temp: { min: -25, max: -18 }, product: { min: -25, max: -15 } },
+  }],
+  sections: [{ name: 'Freezer <A>', fromRow: 1, toRow: 1, unitTypeId: 'freezer-type' }],
 };
+
+const printUnitTypes: LayoutVersion['unitTypes'] = layout.unitTypes;
 
 function gridsWithSessions() {
   const slots = localDayHourSlots(DAY);
@@ -143,14 +148,13 @@ test('print document renders section names, faded voids and crossed-out empties,
   assert.ok(!html.includes('section-label'), 'no separate section column');
   assert.ok(html.includes('section-name-cell is-named'), 'named section gets an outside bracket cell');
   assert.ok(html.includes('border-left: 3px solid #0f766e'), 'bracket spine and arms are thick teal');
-  assert.ok(html.includes('>Freezer</span>'), 'layout housing name renders as the section name');
-  assert.ok(!html.includes('>Section 1</span>'), 'hardcoded sections are commented out');
-  assert.ok(html.includes('.door-head { text-align: right'), 'Door header right-aligned with the labels');
-  assert.ok(html.includes('text-align: right'), 'door labels are right-aligned');
-  assert.ok(html.includes('<span>Door</span>'), 'rotated Door header present');
+  assert.ok(html.includes('>Freezer &lt;A&gt;</span>'), 'layout section name renders as the section name (escaped)');
+  assert.ok(!html.includes('<span>Freezer <A></span>'), 'raw section name absent');
+  assert.ok(html.includes('.row-head { text-align: right'), 'Row header right-aligned with the labels');
+  assert.ok(html.includes('text-align: right'), 'row labels are right-aligned');
+  assert.ok(html.includes('<span>Row</span>'), 'rotated Row header present');
   assert.ok(html.includes('writing-mode: vertical-rl'), 'vertical text styling present');
-  assert.ok(html.includes('Door &lt;A&gt;'), 'door label escaped');
-  assert.ok(!html.includes('Door <A>'), 'raw door label absent');
+  assert.ok(html.includes('<th class="row-label" scope="row">1</th>'), 'row number label renders');
   assert.ok(html.includes('is-voided'), 'voided styling present');
   assert.ok(html.includes('background-color: #bfc9d4'), 'voided cells get a grey background');
   assert.ok(!html.includes('line-through'), 'voids are not crossed out');
@@ -161,25 +165,20 @@ test('print document renders section names, faded voids and crossed-out empties,
   assert.ok(!html.includes('>E<'), 'no E marker in print');
   assert.ok(!html.includes('>Housing<'), 'no housing column header');
   assert.ok(!html.includes('Initials'), 'no initials row in print');
-  assert.ok(html.includes('class="door-col"'), 'door column has a fixed width class');
-  assert.ok(html.includes('width:10ch'), 'door column sized to longest label (Door <A> = 8 chars + 2)');
+  assert.ok(html.includes('class="row-col"'), 'row column has a fixed width class');
+  assert.ok(html.includes('width:6ch'), 'row column sized to longest label ("1" = 1 char, min 6ch)');
   assert.ok(html.includes('unit = temp'), 'legend present');
   assert.ok(html.includes('crossed-out = empty'), 'legend explains crossed-out empties');
 });
 
 test('print document paginates a day at 30 rows per page with repeated headers and an assignee row', () => {
   assert.equal(PRINT_ROWS_PER_PAGE, 30);
-  const manyDoors: LayoutVersion = {
-    version: 1,
+  const manyRows: LayoutVersion = {
+    version: 2,
     layoutVersion: 1,
     effectiveFrom: '2026-12-01T00:00:00.000Z',
-    housings: [{ housingId: 'h1', label: 'Freezer' }],
-    doors: Array.from({ length: 30 }, (_, index) => ({
-      doorId: `door-${index + 1}`,
-      label: `Door ${index + 1}`,
-      housingId: 'h1',
-    })),
-    rowToDoor: Array.from({ length: 30 }, (_, index) => ({ row: index + 1, doorId: `door-${index + 1}` })),
+    unitTypes: printUnitTypes,
+    sections: [{ name: 'Freezer', fromRow: 1, toRow: 30, unitTypeId: 'freezer-type' }],
   };
   const slot = localDayHourSlots(DAY)[12];
   const grids = buildDayGrids([
@@ -189,21 +188,20 @@ test('print document paginates a day at 30 rows per page with repeated headers a
       temp: [valueAt(-16, slot)],
       product: [] as CellChange[],
     }))),
-  ], [manyDoors], { fromDay: DAY, toDay: DAY }, { nowMs: NOW });
-  // 30 door rows under one layout housing: the last page reserves 2
-  // row-heights for the assignee row, so pages hold 28 doors + 2
-  // doors and the bracket cell is re-emitted for the continuation.
+  ], [manyRows], { fromDay: DAY, toDay: DAY }, { nowMs: NOW });
+  // 30 grid rows under one layout section: the last page reserves 2
+  // row-heights for the assignee row, so pages hold 28 rows + 2
+  // rows and the bracket cell is re-emitted for the continuation.
   const html = buildPrintDocumentHtml(grids);
   const pages = html.split('<section class="day-page">').slice(1);
   assert.equal(pages.length, 2, 'day splits over two printed pages');
   const count = (text: string, needle: string) => text.split(needle).length - 1;
-  assert.equal(count(pages[0], '<tr'), 28 + 2, 'first page: 28 door rows + 2 header rows');
-  assert.equal(count(pages[1], '<tr'), 2 + 1 + 2, 'second page: 2 door rows + assignee row + 2 header rows');
-  assert.equal(count(pages[0], 'door-label'), 28, 'first page holds 28 doors');
-  assert.equal(count(pages[1], 'door-label'), 2, 'second page holds 2 doors (assignee is a separate table)');
-  // One layout housing spans all 30 doors: page segments of 28 and 2.
-  assert.ok(html.includes('>Freezer</span>') && html.includes('rowspan="28"'), 'layout housing spans the first page segment');
-  assert.ok(!html.includes('>Section 1</span>'), 'hardcoded sections are commented out');
+  assert.equal(count(pages[0], '<tr'), 28 + 2, 'first page: 28 grid rows + 2 header rows');
+  assert.equal(count(pages[1], '<tr'), 2 + 1 + 2, 'second page: 2 grid rows + assignee row + 2 header rows');
+  assert.equal(count(pages[0], 'row-label'), 28, 'first page holds 28 rows');
+  assert.equal(count(pages[1], 'row-label'), 2, 'second page holds 2 rows (assignee is a separate table)');
+  // One layout section spans all 30 rows: page segments of 28 and 2.
+  assert.ok(html.includes('>Freezer</span>') && html.includes('rowspan="28"'), 'layout section spans the first page segment');
   assert.equal(count(html, 'section-name-cell is-named" rowspan="2"'), 1, 'continuation segment spans 2 rows');
   assert.equal(count(html, 'section-name-cell is-named'), 2, 'named bracket cell re-emitted per segment');
   assert.ok(html.includes('<table class="assignee-table">'), 'assignee sign-off is a separate table');
@@ -214,38 +212,29 @@ test('print document paginates a day at 30 rows per page with repeated headers a
   assert.equal(count(html, '<h1>'), 1, 'day title only on the first page');
 });
 
-test('print document omits not-entered doors and the unassigned band row', () => {
-  const layoutWithOrphan: LayoutVersion = {
-    version: 1,
+test('print document omits not-entered rows, keeps gap rows unnamed, and shows no unassigned band', () => {
+  const layoutWithGap: LayoutVersion = {
+    version: 2,
     layoutVersion: 1,
     effectiveFrom: '2026-12-01T00:00:00.000Z',
-    housings: [{ housingId: 'h1', label: 'Freezer' }],
-    doors: [
-      { doorId: 'door-a', label: 'Entered Door', housingId: 'h1' },
-      { doorId: 'door-b', label: 'Missing Door', housingId: 'h1' },
-      { doorId: 'door-c', label: 'Orphan Door', housingId: 'ghost-housing' },
-    ],
-    rowToDoor: [
-      { row: 1, doorId: 'door-a' },
-      { row: 2, doorId: 'door-b' },
-      { row: 3, doorId: 'door-c' },
-    ],
+    unitTypes: printUnitTypes,
+    sections: [{ name: 'Freezer', fromRow: 1, toRow: 2, unitTypeId: 'freezer-type' }],
   };
   const slot = localDayHourSlots(DAY)[12];
   const grids = buildDayGrids([
     session('s1', slot, [
       { number: 1, temp: [valueAt(-16, slot)], product: [] },
+      // Row 3 has entered data but sits outside every section.
       { number: 3, temp: [valueAt(-15, slot)], product: [] },
     ]),
-  ], [layoutWithOrphan], { fromDay: DAY, toDay: DAY }, { nowMs: NOW });
+  ], [layoutWithGap], { fromDay: DAY, toDay: DAY }, { nowMs: NOW });
 
   const html = buildPrintDocumentHtml(grids);
-  assert.ok(html.includes('Entered Door'), 'entered door renders');
-  assert.ok(html.includes('Orphan Door'), 'door without a known housing still renders');
-  assert.ok(html.includes('>Freezer</span>'), 'layout housing name renders for its door');
-  assert.ok(!html.includes('>Section 1</span>'), 'hardcoded sections are commented out');
-  assert.ok(!html.includes('Missing Door'), 'door with nothing entered is omitted');
+  assert.ok(html.includes('<th class="row-label" scope="row">1</th>'), 'entered section row renders');
+  assert.ok(html.includes('<th class="row-label" scope="row">3</th>'), 'gap row with data still renders (not dropped)');
+  assert.ok(html.includes('>Freezer</span>'), 'layout section name renders for its row');
+  assert.ok(!html.includes('<th class="row-label" scope="row">2</th>'), 'row with nothing entered is omitted');
   assert.ok(!html.includes('Unassigned'), 'no unassigned band row');
   assert.equal(html.split('section-name-cell is-named').length - 1, 1,
-    'only the Freezer segment is named (orphan segment stays unnamed)');
+    'only the Freezer segment is named (gap segment stays unnamed)');
 });

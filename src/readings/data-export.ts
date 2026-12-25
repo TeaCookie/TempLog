@@ -14,18 +14,9 @@ import {
  * The export runs entirely on the admin device from sessions already
  * decrypted in memory. No server export endpoint exists and no plaintext
  * reading ever leaves the device except in the file the admin chooses to
- * download. Every exported reading carries its value, its recorded time,
- * its row number and its door ID, so the file stands alone as the admin's
- * own record.
+ * download. Readings are identified by recorder row number (#168: there
+ * are no door labels), so the file stands alone as the admin's own record.
  */
-
-export type DoorResolver = (rowNumber: number) => string | undefined;
-
-export type DoorMap =
-  | Readonly<Record<number, string>>
-  | ReadonlyMap<number, string>;
-
-export type DoorSource = DoorMap | DoorResolver;
 
 export type ExportSessionInput = {
   sessionId?: string;
@@ -36,11 +27,6 @@ export type ExportSessionInput = {
 };
 
 export type ExportOptions = {
-  /**
-   * Row number -> door ID mapping (#28 layouts). Rows that already carry a
-   * `doorId` win over the map; unmapped rows fall back to the row number.
-   */
-  doors?: DoorSource;
   /** Include not-recorded cells as explicit empty readings. Default true. */
   includeNotRecorded?: boolean;
   /** ISO timestamp stamped on JSON exports. Defaults to now. */
@@ -51,7 +37,6 @@ export type ExportReading = {
   hourSlot: string;
   sessionId: string;
   row: number;
-  doorId: string;
   field: ReadingField;
   state: 'value' | 'empty' | 'not-recorded';
   value: number | null;
@@ -66,28 +51,6 @@ export type ExportReading = {
 };
 
 const EXPORT_FIELDS: ReadingField[] = ['temp', 'product'];
-
-/** Resolve the door ID for one row: payload `doorId`, then map, then row number. */
-export function resolveDoorId(
-  rowNumber: number,
-  doors?: DoorSource,
-  payloadDoorId?: string,
-): string {
-  if (payloadDoorId) return payloadDoorId;
-  if (doors) {
-    let mapped: string | undefined;
-    if (typeof doors === 'function') mapped = doors(rowNumber);
-    else if (doors instanceof Map) mapped = doors.get(rowNumber);
-    else mapped = (doors as Readonly<Record<number, string>>)[rowNumber];
-    if (mapped) return mapped;
-  }
-  return String(rowNumber);
-}
-
-function payloadDoorId(row: SessionPayload['rows'][number]): string | undefined {
-  const doorId = (row as { doorId?: unknown }).doorId;
-  return typeof doorId === 'string' && doorId.length > 0 ? doorId : undefined;
-}
 
 function normalizeVoids(
   voids: ExportSessionInput['voids'],
@@ -145,7 +108,6 @@ export function buildExportReadings(
     const voids = normalizeVoids(session.voids);
     const rows = [...payload.rows].sort((a, b) => a.number - b.number);
     for (const row of rows) {
-      const doorId = resolveDoorId(row.number, options.doors, payloadDoorId(row));
       for (const field of EXPORT_FIELDS) {
         const cell = row[field];
         const voided = isVoided(voids, row.number, field);
@@ -153,7 +115,7 @@ export function buildExportReadings(
         if (history.length === 0) {
           if (cell.state === 'not-recorded' && !includeNotRecorded) continue;
           readings.push({
-            hourSlot, sessionId, row: row.number, doorId, field,
+            hourSlot, sessionId, row: row.number, field,
             state: cell.state,
             value: currentValue(cell),
             recordedAt: '',
@@ -167,7 +129,7 @@ export function buildExportReadings(
         history.forEach((change, historyIndex) => {
           const isCurrent = historyIndex === history.length - 1;
           readings.push({
-            hourSlot, sessionId, row: row.number, doorId, field,
+            hourSlot, sessionId, row: row.number, field,
             state: change.state,
             value: change.state === 'value' ? change.value : null,
             recordedAt: change.recordedAt,
@@ -216,7 +178,6 @@ export type JsonExport = {
     hourSlot: string;
     rows: Array<{
       number: number;
-      doorId: string;
       temp: ExportCell;
       product: ExportCell;
     }>;
@@ -242,7 +203,6 @@ export function buildJsonExportObject(
           .sort((a, b) => a.number - b.number)
           .map(row => ({
             number: row.number,
-            doorId: resolveDoorId(row.number, options.doors, payloadDoorId(row)),
             temp: exportCell(row.temp, isVoided(voids, row.number, 'temp')),
             product: exportCell(row.product, isVoided(voids, row.number, 'product')),
           })),
@@ -253,7 +213,7 @@ export function buildJsonExportObject(
 }
 
 export const CSV_HEADER = [
-  'hourSlot', 'sessionId', 'row', 'doorId', 'field',
+  'hourSlot', 'sessionId', 'row', 'field',
   'state', 'value', 'recordedAt', 'voided', 'counted', 'isCurrent',
 ] as const;
 
@@ -269,7 +229,6 @@ export function readingsToCsv(readings: readonly ExportReading[]): string {
       csvField(reading.hourSlot),
       csvField(reading.sessionId),
       String(reading.row),
-      csvField(reading.doorId),
       reading.field,
       reading.state,
       reading.value === null ? '' : String(reading.value),

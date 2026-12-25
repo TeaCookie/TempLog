@@ -22,6 +22,120 @@
 export const SYNC_DEBOUNCE_MS = 2_000;
 export const SYNC_HEARTBEAT_MS = 60_000;
 
+/**
+ * Bound on every recorder sync fetch (#165): a hung upload aborts at this
+ * timeout instead of stalling sync (and, before decoupling, local entry)
+ * forever. The draft envelope is ~64 KiB, so a healthy connection answers
+ * well within it; a timed-out attempt keeps the readings encrypted locally
+ * and retries on the next heartbeat/reconnect trigger.
+ */
+export const SYNC_FETCH_TIMEOUT_MS = 15_000;
+
+export class SyncTimeoutError extends Error {
+  readonly code = 'sync-timeout';
+  constructor(timeoutMs: number) {
+    super(`The connection timed out after ${Math.round(timeoutMs / 1000)} seconds. Your readings stay saved on this phone and will upload when the connection returns.`);
+    this.name = 'SyncTimeoutError';
+  }
+}
+
+export function isSyncTimeoutError(error: unknown): boolean {
+  return error instanceof SyncTimeoutError ||
+    (typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'sync-timeout');
+}
+
+export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+/**
+ * `fetch` bounded by an `AbortController` timeout (#165). The underlying
+ * request is aborted when the timeout fires, and the returned promise
+ * rejects with `SyncTimeoutError` even if the fetch implementation never
+ * settles on abort. A caller-supplied signal is linked through.
+ */
+export async function fetchWithTimeout(
+  fetchImpl: FetchLike,
+  input: string,
+  init: RequestInit = {},
+  timeoutMs: number = SYNC_FETCH_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController();
+  const external = init.signal ?? undefined;
+  const onExternalAbort = () => controller.abort(external?.reason);
+  if (external) {
+    if (external.aborted) controller.abort(external.reason);
+    else external.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const responsePromise = fetchImpl(input, { ...init, signal: controller.signal });
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        // Reject first: aborting synchronously rejects a well-behaved fetch
+        // with its own AbortError, which must not win the race above.
+        reject(new SyncTimeoutError(timeoutMs));
+        controller.abort();
+      }, timeoutMs);
+    });
+    return await Promise.race([responsePromise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    external?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+/** Reject with `SyncTimeoutError` if `promise` has not settled within `timeoutMs`. */
+export async function withTimeout<T>(promise: Promise<T>, timeoutMs: number = SYNC_FETCH_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new SyncTimeoutError(timeoutMs)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Single-flight sync runner that only ever uploads the latest state (#165):
+ * concurrent triggers coalesce into the in-flight run, and when another
+ * trigger arrived during that run one follow-up run executes — reading the
+ * then-latest state — provided `shouldRunAgain` still reports pending work.
+ * Superseded snapshot versions are skipped, never queued for upload. A
+ * trigger made while idle always runs once (callers gate heartbeat and
+ * reconnect triggers with `syncDue` first, as before).
+ */
+export function createLatestOnlySyncRunner(
+  run: () => Promise<void>,
+  shouldRunAgain: () => boolean,
+): { trigger: () => Promise<void>; isRunning: () => boolean } {
+  let running: Promise<void> | null = null;
+  let again = false;
+  async function loop(): Promise<void> {
+    try {
+      do {
+        again = false;
+        await run();
+      } while (again && shouldRunAgain());
+    } finally {
+      running = null;
+    }
+  }
+  return {
+    trigger() {
+      if (running) {
+        again = true;
+        return running;
+      }
+      running = loop();
+      return running;
+    },
+    isRunning: () => running !== null,
+  };
+}
+
 export type SyncTrigger = 'save' | 'heartbeat' | 'reconnect';
 
 /**

@@ -35,12 +35,15 @@ async function makeManager(managerIdentityId: string) {
 
 function layout(layoutVersion: number, effectiveFrom: string, row: number): LayoutVersion {
   return {
-    version: 1,
+    version: 2,
     layoutVersion,
     effectiveFrom,
-    housings: [{ housingId: 'housing-north', label: 'North bank secret label' }],
-    doors: [{ doorId: 'door-a', label: 'Cooler A secret label', housingId: 'housing-north' }],
-    rowToDoor: [{ row, doorId: 'door-a' }],
+    unitTypes: [{
+      id: 'cooler-type',
+      name: 'Cooler secret type',
+      limits: { temp: { min: 0, max: 5 }, product: { min: null, max: 8 } },
+    }],
+    sections: [{ name: 'Coolers secret label', fromRow: row, toRow: row, unitTypeId: 'cooler-type' }],
   };
 }
 
@@ -52,26 +55,26 @@ test('layout encryption is fixed-size, opaque, and decryptable by every wrapped 
     publicKeyPem: manager.publicKeyPem,
   }));
   const small = layout(1, '2026-01-01T00:00:00.000Z', 1);
-  // Same door set plus many more doors must not change the stored size.
-  const manyDoors: LayoutVersion = {
+  // One section plus many more sections must not change the stored size.
+  const manySections: LayoutVersion = {
     ...layout(1, '2026-01-01T00:00:00.000Z', 1),
-    doors: Array.from({ length: 50 }, (_, index) => ({
-      doorId: `door-${index + 1}`,
-      label: `Door number ${index + 1}`,
-      housingId: 'housing-north',
+    sections: Array.from({ length: 50 }, (_, index) => ({
+      name: `Section number ${index + 1}`,
+      fromRow: index + 1,
+      toRow: index + 1,
+      unitTypeId: 'cooler-type',
     })),
-    rowToDoor: Array.from({ length: 50 }, (_, index) => ({ row: index + 1, doorId: `door-${index + 1}` })),
   };
-  for (const candidate of [small, manyDoors]) {
+  for (const candidate of [small, manySections]) {
     const envelope = await encryptLayout(candidate, recipients);
     assert.equal(envelope.version, 2);
     assert.equal(envelope.ciphertext.length, 87_403);
     assert.equal(envelope.iv.length, 16);
     assert.equal(envelope.wraps.length, 2);
     const serialized = JSON.stringify(envelope);
-    assert.equal(serialized.includes('North bank secret label'), false);
-    assert.equal(serialized.includes('Cooler A secret label'), false);
-    assert.equal(serialized.includes('housing-north'), false);
+    assert.equal(serialized.includes('Coolers secret label'), false);
+    assert.equal(serialized.includes('Cooler secret type'), false);
+    assert.equal(serialized.includes('cooler-type'), false);
   }
   const envelope = await encryptLayout(small, recipients);
   assert.deepEqual(
@@ -98,15 +101,28 @@ test('a wrong manager key and tampered envelopes cannot read a layout', async ()
 test('decryptLayout rejects encrypted plaintext that is not a valid layout', async () => {
   const owner = await makeManager('manager-owner');
   const invalid = layout(1, '2026-01-01T00:00:00.000Z', 1);
-  invalid.doors[0] = { ...invalid.doors[0], housingId: 'missing-housing' };
+  invalid.sections[0] = { ...invalid.sections[0], unitTypeId: 'missing-type' };
   const envelope = await encryptSession(invalid, [
     { managerIdentityId: owner.managerIdentityId, publicKeyPem: owner.publicKeyPem },
   ]);
-  await assert.rejects(() => decryptLayout(envelope, owner.privateKeyPem), /known housing/);
+  await assert.rejects(() => decryptLayout(envelope, owner.privateKeyPem), /unit type defined/);
   await assert.rejects(
     () => encryptLayout(invalid, [{ managerIdentityId: owner.managerIdentityId, publicKeyPem: owner.publicKeyPem }]),
-    /known housing/,
+    /unit type defined/,
   );
+  // Old-shape (#28 door) plaintext fails validation too: no compatibility.
+  const oldShape = {
+    version: 1,
+    layoutVersion: 1,
+    effectiveFrom: '2026-01-01T00:00:00.000Z',
+    housings: [{ housingId: 'h1', label: 'North' }],
+    doors: [{ doorId: 'd1', label: 'Door A', housingId: 'h1' }],
+    rowToDoor: [{ row: 1, doorId: 'd1' }],
+  };
+  const oldEnvelope = await encryptSession(oldShape, [
+    { managerIdentityId: owner.managerIdentityId, publicKeyPem: owner.publicKeyPem },
+  ]);
+  await assert.rejects(() => decryptLayout(oldEnvelope, owner.privateKeyPem), /version must be 2/);
 });
 
 test('save and fetch round-trip through the API and sort by effective date', async () => {
@@ -141,7 +157,7 @@ test('save and fetch round-trip through the API and sort by effective date', asy
     },
   };
   const recipients = [{ managerIdentityId: owner.managerIdentityId, publicKeyPem: owner.publicKeyPem }];
-  // Save the February renumbering first; fetch must still order by effectiveFrom.
+  // Save the February re-ranging first; fetch must still order by effectiveFrom.
   const feb = layout(2, '2026-02-01T00:00:00.000Z', 5);
   const jan = layout(1, '2026-01-01T00:00:00.000Z', 1);
   const ack = await saveEncryptedLayout(api, feb, recipients);
