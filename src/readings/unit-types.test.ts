@@ -129,6 +129,11 @@ test('limits follow the section effective at the reading hour, not the latest (#
   assert.equal(unitTypeForRow(history, 30, '2026-01-15T12:00:00.000Z'), undefined);
   assert.equal(unitTypeForRow(history, 10, '2025-06-15T12:00:00.000Z'), undefined);
   assert.equal(unitTypeForRow([], 10, '2026-02-15T12:00:00.000Z'), undefined);
+  // Opt-in earliest fallback (History graph threshold scoring): the
+  // same pre-first-version instant resolves through the earliest
+  // version instead of undefined; with no versions it stays undefined.
+  assert.equal(unitTypeForRow(history, 10, '2025-06-15T12:00:00.000Z', { fallbackToEarliest: true })?.id, 'cooler-type');
+  assert.equal(unitTypeForRow([], 10, '2025-06-15T12:00:00.000Z', { fallbackToEarliest: true }), undefined);
 
   const reading3 = { state: 'value' as const, value: 3, history: [] };
   // 3°C is in range for v1 Coolers (0..5) at row 10 in January...
