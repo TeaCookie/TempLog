@@ -14,10 +14,13 @@
 // (#168 sections): a row's cells always come from that row, and the
 // section grouping is the one in effect at the day's start (rows first
 // covered by a layout that becomes effective mid-day join under that
-// layout's section). Rows with data outside every section render in
-// an unnamed trailing group instead of being dropped; with no layout
-// at all, rows fall back to the recorder row numbers present in the
-// day's sessions.
+// layout's section). Days before the first layout version fall back to
+// that earliest version's sections, so historical printouts still
+// carry section names; between versions the effective-dated
+// resolution is unchanged. Rows with data outside every section
+// render in an unnamed trailing group instead of being dropped; with
+// no layout at all, rows fall back to the recorder row numbers
+// present in the day's sessions.
 //
 // Same-hour conflicts mirror the hourly view (#26) exactly: the builder
 // reuses `buildHourlySeries`, so the latest `recordedAt` per cell wins
@@ -47,6 +50,7 @@ import {
 } from './day-graph.js';
 import {
   layoutEffectiveAt,
+  sortLayoutVersions,
   type LayoutVersion,
 } from './layouts.js';
 
@@ -200,9 +204,12 @@ function buildDayGrid(
 ): DayGridDay {
   const hourSlots = localDayHourSlots(day);
   const dayStartMs = parseLocalDateInput(day);
-  const dayLayout = dayStartMs !== null
+  const effectiveAtDayStart = dayStartMs !== null
     ? layoutEffectiveAt(layouts, new Date(dayStartMs).toISOString())
     : null;
+  // Pre-first-version days fall back to the earliest version's
+  // sections (print/Excel grids only); see the header note.
+  const dayLayout = effectiveAtDayStart ?? sortLayoutVersions(layouts)[0] ?? null;
 
   const drafts = new Map<number, RowDraft>();
   let encounter = 0;

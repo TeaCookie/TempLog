@@ -244,6 +244,21 @@ test('backfills print as ordinary readings and never beat in-hour recordings', (
   assert.ok(!rendered.includes('backfill'));
 });
 
+test('days before the first layout version fall back to its sections', () => {
+  const beforeDay = '2026-11-30';
+  const noon = slotAt(beforeDay, 12);
+  const grids = buildDayGrids([
+    session('before', noon, [
+      { number: 1, temp: [valueAt(-20, plusMinutes(noon, 5))], product: [] },
+      { number: 3, temp: [valueAt(3, plusMinutes(noon, 6))], product: [] },
+    ]),
+  ], [layoutV1], { fromDay: beforeDay, toDay: beforeDay }, { nowMs: NOW });
+
+  assert.equal(grids[0].layoutVersion, 1);
+  assert.equal(rowOf(grids[0], '1').section.sectionName, 'Freezer');
+  assert.equal(rowOf(grids[0], '3').section.sectionName, 'Cooler');
+});
+
 test('without any layout, rows fall back to recorder row numbers', () => {
   const slot = slotAt(DAY1, 1);
   const [grid] = buildDayGrids([

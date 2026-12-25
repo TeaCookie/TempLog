@@ -1342,7 +1342,6 @@ button[type="submit"]:hover:not(:disabled) {
 
 .unit-type-fields {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
   gap: 0.6rem;
   margin: 0;
   padding: 0.9rem;
@@ -1355,8 +1354,21 @@ button[type="submit"]:hover:not(:disabled) {
   font-weight: 700;
 }
 
-.unit-type-fields legend label {
-  display: inline-grid;
+.unit-type-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  align-items: flex-end;
+}
+
+.unit-type-head label {
+  flex: 1 1 12rem;
+}
+
+.unit-type-limits {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 0.6rem;
 }
 
 .admin-layouts form {
