@@ -34,6 +34,26 @@ class FakeWindow {
     close: () => {},
   };
 
+  printMediaListeners: Array<(event: { matches: boolean }) => void> = [];
+  printMediaMatches = false;
+
+  matchMedia(): {
+    matches: boolean;
+    addEventListener: (type: string, listener: (event: { matches: boolean }) => void) => void;
+    removeEventListener: (type: string, listener: (event: { matches: boolean }) => void) => void;
+  } {
+    return {
+      matches: this.printMediaMatches,
+      addEventListener: (_type, listener) => { this.printMediaListeners.push(listener); },
+      removeEventListener: () => {},
+    };
+  }
+
+  dispatchPrintMedia(matches: boolean): void {
+    this.printMediaMatches = matches;
+    for (const listener of [...this.printMediaListeners]) listener({ matches });
+  }
+
   print(): void {
     this.printCalls += 1;
     if (this.throwOnPrint) throw new Error('print unavailable');
@@ -104,7 +124,7 @@ class FakeDocument {
   }
 }
 
-function fakeEnv(options: { loadTimeoutMs?: number; cleanupTimeoutMs?: number } = {}) {
+function fakeEnv(options: { loadTimeoutMs?: number; cleanupTimeoutMs?: number; handoffGraceMs?: number } = {}) {
   const doc = new FakeDocument();
   const host = new FakeWindow();
   const env: PrintFrameEnv = {
@@ -112,6 +132,7 @@ function fakeEnv(options: { loadTimeoutMs?: number; cleanupTimeoutMs?: number } 
     hostWindow: host as unknown as Window,
     loadTimeoutMs: options.loadTimeoutMs ?? 1_000,
     cleanupTimeoutMs: options.cleanupTimeoutMs ?? 1_000,
+    handoffGraceMs: options.handoffGraceMs ?? 1_000,
   };
   return { doc, host, env };
 }
@@ -159,6 +180,86 @@ test('hidden iframe prints the stripped document and cleans up on afterprint', a
   assert.equal(host.printCalls, 0, 'host page itself is never printed');
 });
 
+test('iframe printing finishes on the print media query flipping back (Chrome cancel fires no afterprint)', async () => {
+  const { doc, env } = fakeEnv();
+  const popup = new FakeWindow();
+  const printing = printStandaloneHtml(generatedHtml(), { popup: asPopup(popup), env });
+  doc.frame.dispatch('load');
+  await flushMicrotasks();
+  assert.equal(doc.frame.contentWindow.printCalls, 1, 'contentWindow.print() called once');
+
+  // Dialog opening flips the query to printing — still pending.
+  doc.frame.contentWindow.dispatchPrintMedia(true);
+  await flushMicrotasks();
+  assert.equal(doc.frame.removed, false, 'still printing while the dialog is open');
+
+  // Cancel: NO afterprint, but the media query flips back — finishes.
+  doc.frame.contentWindow.dispatchPrintMedia(false);
+  assert.equal(await printing, 'iframe');
+  assert.equal(doc.frame.removed, true, 'iframe removed after dialog closed');
+});
+
+test('caller resolves after the handoff grace when no finish signal ever arrives', async () => {
+  const { doc, env } = fakeEnv({ handoffGraceMs: 20, cleanupTimeoutMs: 10_000 });
+  const popup = new FakeWindow();
+  const printing = printStandaloneHtml(generatedHtml(), { popup: asPopup(popup), env });
+  doc.frame.dispatch('load');
+  await flushMicrotasks();
+  assert.equal(doc.frame.contentWindow.printCalls, 1, 'contentWindow.print() called once');
+
+  // No afterprint, no media flip (webview no-op print / Chrome quirk):
+  // the caller still resolves promptly instead of locking until cleanup.
+  assert.equal(await printing, 'iframe');
+  assert.equal(doc.frame.removed, false, 'frame cleanup still waits for printing to settle');
+
+  doc.frame.contentWindow.dispatch('afterprint');
+  await flushMicrotasks();
+  assert.equal(doc.frame.removed, true, 'frame removed once printing settles');
+});
+
+test('preferPopup writes the document to the popup without touching an iframe', async () => {
+  const { doc, env } = fakeEnv();
+  const popup = new FakeWindow();
+  const via = await printStandaloneHtml(generatedHtml(), { popup: asPopup(popup), preferPopup: true, env });
+
+  assert.equal(via, 'popup');
+  assert.equal(popup.written.length, 1, 'document written to the popup once');
+  assert.ok(popup.written[0].includes('window.print()'), 'popup document keeps its auto-print script');
+  assert.ok(popup.written[0].includes('window.close()'), 'popup document self-closes on afterprint');
+  assert.equal(doc.appendedFrame, false, 'no iframe created on the popup route');
+  assert.equal(popup.closed, false, 'popup stays open until printing finishes');
+  popup.dispatch('afterprint');
+  assert.equal(popup.closed, true, 'popup auto-closes on afterprint');
+});
+
+test('popup backstop closes the tab when the print media query flips back without afterprint', async () => {
+  const { env } = fakeEnv();
+  const popup = new FakeWindow();
+  const via = await printStandaloneHtml(generatedHtml(), { popup: asPopup(popup), preferPopup: true, env });
+  assert.equal(via, 'popup');
+
+  popup.printMediaMatches = true; // dialog open; next poll observes it
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.equal(popup.closed, false, 'tab stays open while printing');
+
+  popup.printMediaMatches = false; // dialog closed, no afterprint dispatched
+  await new Promise(resolve => setTimeout(resolve, 350));
+  assert.equal(popup.closed, true, 'backstop closed the popup');
+});
+
+test('preferPopup with a closed popup falls through to the iframe route', async () => {
+  const { doc, env } = fakeEnv();
+  const popup = new FakeWindow();
+  popup.closed = true;
+  const printing = printStandaloneHtml(generatedHtml(), { popup: asPopup(popup), preferPopup: true, env });
+  doc.frame.dispatch('load');
+  await flushMicrotasks();
+
+  assert.equal(doc.frame.contentWindow.printCalls, 1, 'contentWindow.print() called once');
+  doc.frame.contentWindow.dispatch('afterprint');
+  assert.equal(await printing, 'iframe');
+});
+
 test('iframe load timeout falls back to the popup, which auto-closes on afterprint', async () => {
   const { host, env } = fakeEnv({ loadTimeoutMs: 20 });
   const popup = new FakeWindow();
@@ -184,6 +285,8 @@ test('iframe print() throwing falls back to the popup', async () => {
   assert.equal(await printing, 'popup');
   assert.equal(doc.frame.removed, true, 'failed iframe removed');
   assert.equal(popup.written.length, 1, 'document written to the popup');
+  popup.dispatch('afterprint');
+  assert.equal(popup.closed, true, 'popup auto-closes on afterprint');
 });
 
 test('no iframe and no popup surfaces a PrintUnavailableError', async () => {
