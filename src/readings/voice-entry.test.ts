@@ -18,6 +18,8 @@ import {
   type VoiceModelLoader,
   type VoskGlobalLike,
 } from './voice-entry.ts';
+import { parseReading } from '../number-parser.ts';
+import { parseManualReading } from './reading-cells.ts';
 import type { LocalCells } from './local-session-store.ts';
 
 function emptyCells(rows = 50): LocalCells {
@@ -144,13 +146,89 @@ test('controller without mic support and without test mode cannot start listenin
   controller.dispose();
 });
 
-test('recorder grammar is the proof page number-only word list', () => {
+test('recorder grammar pins the exact number-only word list without forty/fifty/sixty (#166)', () => {
   assert.deepEqual([...VOICE_GRAMMAR_WORDS], [
     'zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine',
     'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen',
-    'seventeen', 'eighteen', 'nineteen', 'twenty', 'thirty', 'forty', 'fifty',
-    'sixty', 'point', 'negative', 'positive', '[unk]',
+    'seventeen', 'eighteen', 'nineteen', 'twenty', 'thirty',
+    'point', 'negative', 'positive', '[unk]',
   ]);
+  for (const excluded of ['forty', 'fifty', 'sixty']) {
+    assert.ok(!VOICE_GRAMMAR_WORDS.includes(excluded as never), excluded);
+  }
+});
+
+test('classifyVoiceWords loud-rejects forty/fifty/sixty utterances instead of recording them (#166)', () => {
+  for (const spoken of [
+    'forty',
+    'forty one',
+    'forty one five',
+    'forty point five',
+    'fifty two',
+    'fifty point five',
+    'sixty',
+    'sixty nine point nine',
+    'negative forty one',
+    'positive fifty two',
+    'Forty One',
+  ]) {
+    assert.deepEqual(
+      classifyVoiceWords(spoken, true),
+      { kind: 'reject', transcript: spoken },
+      spoken,
+    );
+    assert.deepEqual(
+      classifyVoiceWords(spoken, false),
+      { kind: 'reject', transcript: spoken },
+      spoken,
+    );
+  }
+});
+
+test('classifyVoiceWords still accepts twenty/thirty utterances by voice (#166)', () => {
+  assert.deepEqual(classifyVoiceWords('twenty', true), { kind: 'number', value: -20, transcript: 'twenty' });
+  assert.deepEqual(classifyVoiceWords('twenty one', true), { kind: 'number', value: -21, transcript: 'twenty one' });
+  assert.deepEqual(classifyVoiceWords('twenty one five', true), { kind: 'number', value: -21.5, transcript: 'twenty one five' });
+  assert.deepEqual(classifyVoiceWords('twenty point five', true), { kind: 'number', value: -20.5, transcript: 'twenty point five' });
+  assert.deepEqual(classifyVoiceWords('thirty nine point nine', true), { kind: 'number', value: -39.9, transcript: 'thirty nine point nine' });
+});
+
+test('number parser and manual keypad entry still parse forty-something values (#166)', () => {
+  // Voice-only restriction: the shared parser is unchanged.
+  assert.equal(parseReading('forty one', true), -41);
+  assert.equal(parseReading('forty point five', true), -40.5);
+  assert.equal(parseReading('fifty two', false), 52);
+  assert.equal(parseReading('sixty', true), -60);
+  // Manual/keypad entry parses digit strings, independent of the grammar.
+  assert.equal(parseManualReading('41', true), -41);
+  assert.equal(parseManualReading('40.5', false), 40.5);
+});
+
+test('controller loud-rejects a forty decode and records twenty instead (#166)', async () => {
+  const numbers: Array<[number, string]> = [];
+  const rejects: string[] = [];
+  const controller = createVoiceEntryController(
+    {
+      onNumber: (value, transcript) => { numbers.push([value, transcript]); },
+      onReject: (transcript) => { rejects.push(transcript); },
+      getNegativeOn: () => true,
+    },
+    { testMode: true, supported: false },
+  );
+  await controller.start();
+  // A residual forty/fifty decode (or [unk]) reaches onReject — the
+  // caller's sound + flash path — and is never recorded as a number.
+  assert.equal(controller.injectWords('forty one'), true);
+  assert.equal(controller.injectWords('fifty point five'), true);
+  assert.equal(controller.injectWords('[unk]'), true);
+  assert.deepEqual(numbers, []);
+  assert.deepEqual(rejects, ['forty one', 'fifty point five', '[unk]']);
+
+  assert.equal(controller.injectWords('twenty one'), true);
+  assert.equal(controller.injectWords('twenty point five'), true);
+  assert.deepEqual(numbers, [[-21, 'twenty one'], [-20.5, 'twenty point five']]);
+  await controller.stop();
+  controller.dispose();
 });
 
 function fakeDownloadResponse(chunks: Uint8Array[], total: number | null) {
