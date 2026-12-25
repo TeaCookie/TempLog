@@ -27,8 +27,8 @@ export function PrintDayGrids({ grids }: { grids: readonly DayGridDay[] }) {
           <table className="print-day-grid">
             <thead>
               <tr>
-                <th rowSpan={2} className="print-housing-head">Housing</th>
-                <th rowSpan={2} className="print-door-head">Door</th>
+                <th rowSpan={2} className="print-section-head">Section</th>
+                <th rowSpan={2} className="print-row-head">Row</th>
                 {grid.hourSlots.map(slot => (
                   <th key={slot} colSpan={2} className="print-hour-head">{dayGridHourLabel(slot)}</th>
                 ))}
@@ -44,22 +44,22 @@ export function PrintDayGrids({ grids }: { grids: readonly DayGridDay[] }) {
             </thead>
             <tbody>
               {grid.sections.map(section => (
-                <React.Fragment key={section.housingId ?? 'unassigned'}>
-                  {section.doors.map((door, doorIndex) => (
+                <React.Fragment key={section.sectionName ?? 'unassigned'}>
+                  {section.rows.map((row, rowIndex) => (
                     <tr
-                      key={door.doorId ?? `row-${door.row}`}
-                      className={doorIndex === section.doors.length - 1 ? 'print-section-end' : undefined}
+                      key={row.row}
+                      className={rowIndex === section.rows.length - 1 ? 'print-section-end' : undefined}
                     >
-                      {doorIndex === 0 && (
+                      {rowIndex === 0 && (
                         <td
-                          rowSpan={section.doors.length}
-                          className="print-housing-label"
+                          rowSpan={section.rows.length}
+                          className="print-section-label"
                         >
-                          <span>{section.housingLabel ?? 'Unassigned'}</span>
+                          <span>{section.sectionName ?? 'Unassigned'}</span>
                         </td>
                       )}
-                      <th scope="row" className="print-door-label">{door.doorLabel}</th>
-                      {door.hours.map(hour => (
+                      <th scope="row" className="print-row-label">{row.rowLabel}</th>
+                      {row.hours.map(hour => (
                         <React.Fragment key={hour.hourSlot}>
                           <td
                             className={`print-cell print-cell-temp is-${dayGridCellMarker(hour.temp)}`}

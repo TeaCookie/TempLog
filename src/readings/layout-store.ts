@@ -18,8 +18,8 @@ import {
  * Layout versions reuse the session envelope (v2): a fresh AES-256-GCM
  * key over the fixed 64 KiB padded plaintext, wrapped per manager with
  * RSA-OAEP. The server therefore stores one opaque fixed-size blob per
- * version and cannot learn door or housing labels, row mappings, row
- * counts, or effective dates. Only manager identities may call the
+ * version and cannot learn section names, unit types or limits, row
+ * ranges, or effective dates. Only manager identities may call the
  * `/api/layouts` routes; recorder tokens are rejected server-side, so
  * layout plaintext never reaches a recorder device.
  *

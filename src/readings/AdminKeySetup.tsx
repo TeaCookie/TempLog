@@ -1,6 +1,5 @@
 import React from 'react';
 import { getApiToken } from '../auth';
-import type { UnitTypesConfig } from './unit-types';
 import {
   createPassphraseEnvelope,
   createRecoveryEnvelope,
@@ -122,16 +121,14 @@ function envelopeHasWrapFor(envelope: EncryptedSession, managerIdentityId: strin
 
 /**
  * Everything the unlocked manager shell needs from the key vault: the
- * decrypted private key for the session/unit-type tools, the shared
- * unit-type config (edited on its own page, read by the sessions page for
- * limit highlighting), the lock action, and the key-management markup
- * rendered on the Key & security page.
+ * decrypted private key for the manager tools, the lock action, and
+ * the key-management markup rendered on the Key & security page.
+ * (Unit types live inside layout versions since #168; there is no
+ * separate shared unit-types config to hand down.)
  */
 export type AdminKeyContext = {
   privateKeyPem: string;
   managerIdentityId?: string;
-  unitTypesConfig: UnitTypesConfig | null;
-  onUnitTypesConfigChange: (config: UnitTypesConfig | null) => void;
   onLock: () => void;
   keyPage: React.ReactNode;
   /** Issue #144: sign and publish the next manager-directory version (owner only; no-op without the signing key). */
@@ -140,10 +137,6 @@ export type AdminKeyContext = {
 
 export function AdminKeySetup({ children }: { children?: (context: AdminKeyContext) => React.ReactNode }) {
   const [storedKey, setStoredKey] = React.useState<StoredAdminKey | null>(null);
-  // Decrypted unit types + limits (#29), shared by the editor and the
-  // session view's highlighting. Door resolution by row comes from the
-  // #28 layouts once they land; until then AdminReadings shows no marks.
-  const [unitTypesConfig, setUnitTypesConfig] = React.useState<UnitTypesConfig | null>(null);
   const [privateKeyPem, setPrivateKeyPem] = React.useState('');
   const [passphrase, setPassphrase] = React.useState('');
   const [confirmation, setConfirmation] = React.useState('');
@@ -212,7 +205,6 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
       onLock: (reason) => {
         setPrivateKeyPem('');
         setSigningPrivateKeyPem('');
-        setUnitTypesConfig(null);
         setStatus(reason === 'manual'
           ? 'Admin key locked.'
           : 'Admin key locked after inactivity. Enter your passphrase to unlock again.');
@@ -1019,8 +1011,6 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
     const managerContext: AdminKeyContext = {
       privateKeyPem,
       managerIdentityId: storedKey?.managerIdentityId,
-      unitTypesConfig,
-      onUnitTypesConfigChange: setUnitTypesConfig,
       onLock: lockKey,
       keyPage,
       onManagerDirectoryChanged: republishManagerDirectory,

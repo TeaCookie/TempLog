@@ -1,11 +1,9 @@
 import React from 'react';
 import { getApiToken } from '../auth';
 import {
-  createDoorId,
-  createHousingId,
+  guardedSaveInstant,
   layoutHistoryErrors,
-  type Door,
-  type Housing,
+  nextLayoutVersionNumber,
   type LayoutVersion,
 } from './layouts';
 import {
@@ -13,57 +11,102 @@ import {
   saveEncryptedLayout,
   type LayoutApi,
 } from './layout-store';
+import { parseLimitInput } from './unit-types';
 
 /**
- * Admin layout editor (issue #28). Managers define housings and doors
- * privately here; door and housing IDs are permanent and generated when
- * a door or housing is first added. Saving always creates a new
- * immutable, effective-dated version encrypted for every current
- * manager — to renumber a door, copy the latest version, change its row
- * number here, choose a new effective date, and save. Earlier versions
- * stay stored, so older sessions keep resolving to the same door.
- * Nothing in this form is sent to recorders or stored in plaintext.
+ * Combined layouts editor (issue #168, replacing the #28 door layouts
+ * and the separate #29 unit-types page). Unit types are created/edited
+ * at the top; sections (name + row range + unit type) below; one Save
+ * button appends one new encrypted, effective-dated version (effective
+ * at save time) for every current manager. The form opens prefilled
+ * from the latest version, or blank for the first. Earlier versions
+ * stay stored, so older sessions keep resolving to their era's
+ * sections and limits. Nothing here is sent to recorders or stored in
+ * plaintext, and there is no effective-date picker.
  */
 
-type DraftDoor = Door & { row: string };
-type Draft = {
-  effectiveFrom: string;
-  housings: Housing[];
-  doors: DraftDoor[];
+type TypeForm = {
+  key: string;
+  id: string;
+  name: string;
+  tempMin: string;
+  tempMax: string;
+  productMin: string;
+  productMax: string;
 };
 
-function localDateTimeValue(date: Date): string {
-  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
-  return local.toISOString().slice(0, 16);
+type SectionForm = {
+  key: string;
+  name: string;
+  fromRow: string;
+  toRow: string;
+  unitTypeId: string;
+};
+
+type Draft = { types: TypeForm[]; sections: SectionForm[] };
+
+function newTypeForm(partial: Partial<TypeForm> = {}): TypeForm {
+  return {
+    key: globalThis.crypto.randomUUID(),
+    id: `type-${globalThis.crypto.randomUUID()}`,
+    name: '',
+    tempMin: '',
+    tempMax: '',
+    productMin: '',
+    productMax: '',
+    ...partial,
+  };
+}
+
+function newSectionForm(unitTypeId: string, partial: Partial<SectionForm> = {}): SectionForm {
+  return {
+    key: globalThis.crypto.randomUUID(),
+    name: '',
+    fromRow: '',
+    toRow: '',
+    unitTypeId,
+    ...partial,
+  };
 }
 
 function draftFromLayout(layout: LayoutVersion): Draft {
-  const rowByDoor = new Map(layout.rowToDoor.map(mapping => [mapping.doorId, mapping.row]));
   return {
-    effectiveFrom: localDateTimeValue(new Date()),
-    housings: layout.housings.map(housing => ({ ...housing })),
-    doors: layout.doors.map(door => ({
-      ...door,
-      row: rowByDoor.has(door.doorId) ? String(rowByDoor.get(door.doorId)) : '',
+    types: layout.unitTypes.map(type => ({
+      key: globalThis.crypto.randomUUID(),
+      id: type.id,
+      name: type.name,
+      tempMin: type.limits.temp.min === null ? '' : String(type.limits.temp.min),
+      tempMax: type.limits.temp.max === null ? '' : String(type.limits.temp.max),
+      productMin: type.limits.product.min === null ? '' : String(type.limits.product.min),
+      productMax: type.limits.product.max === null ? '' : String(type.limits.product.max),
+    })),
+    sections: layout.sections.map(section => ({
+      key: globalThis.crypto.randomUUID(),
+      name: section.name,
+      fromRow: String(section.fromRow),
+      toRow: String(section.toRow),
+      unitTypeId: section.unitTypeId,
     })),
   };
 }
 
 function blankDraft(): Draft {
-  const housingId = createHousingId();
+  const type = newTypeForm();
   return {
-    effectiveFrom: localDateTimeValue(new Date()),
-    housings: [{ housingId, label: '' }],
-    doors: [{ doorId: createDoorId(), label: '', housingId, row: '1' }],
+    types: [type],
+    sections: [newSectionForm(type.id, { fromRow: '1' })],
   };
 }
 
 export function AdminLayouts({
   privateKeyPem,
   managerIdentityId,
+  onSaved,
 }: {
   privateKeyPem: string;
   managerIdentityId?: string;
+  /** Notified after a save so the dashboard can refresh shared layouts. */
+  onSaved?: () => void;
 }) {
   const [layouts, setLayouts] = React.useState<LayoutVersion[]>([]);
   const [draft, setDraft] = React.useState<Draft>(() => blankDraft());
@@ -94,9 +137,11 @@ export function AdminLayouts({
       const api = await makeApi();
       const loaded = await fetchDecryptedLayouts(api, { privateKeyPem, managerIdentityId });
       setLayouts(loaded.layouts);
+      const latest = loaded.layouts[loaded.layouts.length - 1];
+      if (latest) setDraft(draftFromLayout(latest));
       setStatus(loaded.layouts.length === 0
-        ? 'No layouts saved yet. Define housings and doors, then save the first version.'
-        : `${loaded.layouts.length} layout version${loaded.layouts.length === 1 ? '' : 's'} loaded.`
+        ? 'No layouts saved yet. Define unit types and sections, then save the first version.'
+        : `${loaded.layouts.length} layout version${loaded.layouts.length === 1 ? '' : 's'} loaded. The form is prefilled from the latest version.`
           + (loaded.failed > 0 ? ` ${loaded.failed} could not be decrypted.` : ''));
     } catch (error) {
       setStatus(error instanceof Error ? error.message : 'Could not load layouts.');
@@ -105,31 +150,39 @@ export function AdminLayouts({
 
   React.useEffect(() => { void loadLayouts(); }, [privateKeyPem, managerIdentityId]);
 
-  function startFromLatest() {
-    const latest = layouts[layouts.length - 1];
-    if (!latest) { setStatus('Save a first layout version before copying one.'); return; }
-    setDraft(draftFromLayout(latest));
-    setStatus(
-      `Editing a copy of layout version ${latest.layoutVersion}. ` +
-      'Keep door IDs unchanged; to renumber a door, change only its row number, choose a new effective date, and save.',
-    );
-  }
-
   async function saveLayout(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setBusy(true);
     setStatus('');
     try {
-      const nextVersion = layouts.reduce((max, layout) => Math.max(max, layout.layoutVersion), 0) + 1;
+      const parseErrors: string[] = [];
+      const parseField = (value: string, label: string): number | null => {
+        try { return parseLimitInput(value, label); }
+        catch (error) {
+          parseErrors.push(error instanceof Error ? error.message : `Limit ${label} is invalid.`);
+          return null;
+        }
+      };
+      const unitTypes = draft.types.map(type => ({
+        id: type.id,
+        name: type.name,
+        limits: {
+          temp: { min: parseField(type.tempMin, `"${type.name}" temp minimum`), max: parseField(type.tempMax, `"${type.name}" temp maximum`) },
+          product: { min: parseField(type.productMin, `"${type.name}" product minimum`), max: parseField(type.productMax, `"${type.name}" product maximum`) },
+        },
+      }));
+      if (parseErrors.length) throw new Error(parseErrors.join(' '));
       const candidate: LayoutVersion = {
-        version: 1,
-        layoutVersion: nextVersion,
-        effectiveFrom: new Date(draft.effectiveFrom).toISOString(),
-        housings: draft.housings,
-        doors: draft.doors.map(({ row: _row, ...door }) => door),
-        rowToDoor: draft.doors
-          .filter(door => door.row.trim() !== '')
-          .map(door => ({ row: Number(door.row), doorId: door.doorId })),
+        version: 2,
+        layoutVersion: nextLayoutVersionNumber(layouts),
+        effectiveFrom: guardedSaveInstant(layouts),
+        unitTypes,
+        sections: draft.sections.map(section => ({
+          name: section.name,
+          fromRow: Number(section.fromRow),
+          toRow: Number(section.toRow),
+          unitTypeId: section.unitTypeId,
+        })),
       };
       const historyErrors = layoutHistoryErrors([...layouts, candidate]);
       if (historyErrors.length) throw new Error(historyErrors.join(' '));
@@ -141,6 +194,7 @@ export function AdminLayouts({
       const ack = await saveEncryptedLayout(api, candidate, publicKeys.managers);
       setDraft(draftFromLayout(candidate));
       await loadLayouts();
+      onSaved?.();
       setStatus(
         `Saved layout version ${candidate.layoutVersion} (stored version ${ack.layoutVersion}), ` +
         `effective from ${new Date(candidate.effectiveFrom).toLocaleString()}. ` +
@@ -151,16 +205,44 @@ export function AdminLayouts({
     } finally { setBusy(false); }
   }
 
-  const latest = layouts[layouts.length - 1];
+  function updateType(key: string, patch: Partial<TypeForm>) {
+    setDraft(previous => ({
+      ...previous,
+      types: previous.types.map(type => type.key === key ? { ...type, ...patch } : type),
+    }));
+  }
+
+  function removeType(key: string) {
+    setDraft(previous => ({
+      ...previous,
+      types: previous.types.filter(type => type.key !== key),
+    }));
+  }
+
+  function updateSection(key: string, patch: Partial<SectionForm>) {
+    setDraft(previous => ({
+      ...previous,
+      sections: previous.sections.map(section => section.key === key ? { ...section, ...patch } : section),
+    }));
+  }
+
+  function removeSection(key: string) {
+    setDraft(previous => ({
+      ...previous,
+      sections: previous.sections.filter(section => section.key !== key),
+    }));
+  }
 
   return (
     <section className="admin-layouts" aria-labelledby="admin-layouts-title">
-      <h2 id="admin-layouts-title">Door layouts</h2>
+      <h2 id="admin-layouts-title">Layouts</h2>
       <p>
-        Map recorder row numbers to permanent doors and housings privately. Saving creates a new
-        effective-dated version; renumbering a door keeps its permanent ID, so earlier readings
-        stay on the correct door. Layouts are encrypted for managers only and never sent to
-        recorders.
+        Define unit types with their temp and product limits at the top (leave a bound blank for
+        no limit on that side), then add sections below: each section names a recorder row range
+        and one of those types. One Save button saves it all as a new encrypted version, effective
+        at save time. Later versions never rewrite earlier readings: each session keeps the
+        sections and limits of the version in effect at its hour. Layouts are encrypted for
+        managers only and never sent to recorders.
       </p>
       <p role="status">{status}</p>
       {layouts.length > 0 && (
@@ -168,9 +250,8 @@ export function AdminLayouts({
           {layouts.map(layout => (
             <li key={layout.layoutVersion}>
               Version {layout.layoutVersion} · from {new Date(layout.effectiveFrom).toLocaleString()} ·{' '}
-              {layout.housings.length} housing{layout.housings.length === 1 ? '' : 's'} ·{' '}
-              {layout.doors.length} door{layout.doors.length === 1 ? '' : 's'} ·{' '}
-              {layout.rowToDoor.length} mapped row{layout.rowToDoor.length === 1 ? '' : 's'}
+              {layout.unitTypes.length} unit type{layout.unitTypes.length === 1 ? '' : 's'} ·{' '}
+              {layout.sections.length} section{layout.sections.length === 1 ? '' : 's'}
             </li>
           ))}
         </ul>
@@ -178,126 +259,95 @@ export function AdminLayouts({
       <div>
         <button type="button" disabled={busy} onClick={() => void loadLayouts()}>
           {busy ? 'Working…' : 'Reload layouts'}
-        </button>{' '}
-        {latest && (
-          <button type="button" disabled={busy} onClick={startFromLatest}>
-            Start new version from version {latest.layoutVersion}
-          </button>
-        )}
+        </button>
       </div>
       <form onSubmit={(event) => void saveLayout(event)}>
-        <label>
-          Effective from
-          <input
-            type="datetime-local"
-            value={draft.effectiveFrom}
-            onChange={event => setDraft(previous => ({ ...previous, effectiveFrom: event.target.value }))}
-            required
-          />
-        </label>
-        <h3>Housings</h3>
-        {draft.housings.map((housing, index) => (
-          <div key={housing.housingId}>
-            <label>
-              Housing label
-              <input
-                value={housing.label}
-                onChange={event => setDraft(previous => ({
-                  ...previous,
-                  housings: previous.housings.map((item, itemIndex) =>
-                    itemIndex === index ? { ...item, label: event.target.value } : item),
-                }))}
-                required
-              />
-            </label>{' '}
-            <button
-              type="button"
-              disabled={draft.housings.length <= 1}
-              onClick={() => setDraft(previous => ({ ...previous, housings: previous.housings.filter((_, itemIndex) => itemIndex !== index) }))}
-            >
-              Remove housing
-            </button>
-          </div>
+        <h3>Unit types</h3>
+        {draft.types.map(type => (
+          <fieldset key={type.key} className="unit-type-fields">
+            <legend>
+              <label>
+                Type name{' '}
+                <input aria-label="Unit type name" value={type.name} onChange={event => updateType(type.key, { name: event.target.value })} />
+              </label>{' '}
+              <button type="button" disabled={busy} onClick={() => removeType(type.key)}>Remove type</button>
+            </legend>
+            <label>Temp minimum °C <input aria-label={`${type.name} temp minimum`} inputMode="decimal" placeholder="No limit" value={type.tempMin} onChange={event => updateType(type.key, { tempMin: event.target.value })} /></label>
+            <label>Temp maximum °C <input aria-label={`${type.name} temp maximum`} inputMode="decimal" placeholder="No limit" value={type.tempMax} onChange={event => updateType(type.key, { tempMax: event.target.value })} /></label>
+            <label>Product minimum °C <input aria-label={`${type.name} product minimum`} inputMode="decimal" placeholder="No limit" value={type.productMin} onChange={event => updateType(type.key, { productMin: event.target.value })} /></label>
+            <label>Product maximum °C <input aria-label={`${type.name} product maximum`} inputMode="decimal" placeholder="No limit" value={type.productMax} onChange={event => updateType(type.key, { productMax: event.target.value })} /></label>
+          </fieldset>
         ))}
         <button
           type="button"
-          onClick={() => setDraft(previous => ({
-            ...previous,
-            housings: [...previous.housings, { housingId: createHousingId(), label: '' }],
-          }))}
+          disabled={busy}
+          onClick={() => setDraft(previous => ({ ...previous, types: [...previous.types, newTypeForm()] }))}
         >
-          Add housing
+          Add unit type
         </button>
-        <h3>Doors</h3>
-        {draft.doors.map((door, index) => (
-          <div key={door.doorId}>
+        <h3>Sections</h3>
+        {draft.sections.map(section => (
+          <div key={section.key}>
             <label>
-              Door label
+              Section name
               <input
-                value={door.label}
-                onChange={event => setDraft(previous => ({
-                  ...previous,
-                  doors: previous.doors.map((item, itemIndex) =>
-                    itemIndex === index ? { ...item, label: event.target.value } : item),
-                }))}
-                required
+                aria-label="Section name"
+                value={section.name}
+                onChange={event => updateSection(section.key, { name: event.target.value })}
               />
             </label>{' '}
             <label>
-              Housing
-              <select
-                value={door.housingId}
-                onChange={event => setDraft(previous => ({
-                  ...previous,
-                  doors: previous.doors.map((item, itemIndex) =>
-                    itemIndex === index ? { ...item, housingId: event.target.value } : item),
-                }))}
-                required
-              >
-                {draft.housings.map(housing => (
-                  <option key={housing.housingId} value={housing.housingId}>
-                    {housing.label || 'Unnamed housing'}
-                  </option>
-                ))}
-              </select>
-            </label>{' '}
-            <label>
-              Row number (blank = unmapped)
+              From row
               <input
+                aria-label="Section from row"
                 type="number"
                 min={1}
                 max={50}
                 step={1}
-                value={door.row}
-                onChange={event => setDraft(previous => ({
-                  ...previous,
-                  doors: previous.doors.map((item, itemIndex) =>
-                    itemIndex === index ? { ...item, row: event.target.value } : item),
-                }))}
+                value={section.fromRow}
+                onChange={event => updateSection(section.key, { fromRow: event.target.value })}
               />
             </label>{' '}
-            <button
-              type="button"
-              disabled={draft.doors.length <= 1}
-              onClick={() => setDraft(previous => ({ ...previous, doors: previous.doors.filter((_, itemIndex) => itemIndex !== index) }))}
-            >
-              Remove door
+            <label>
+              To row
+              <input
+                aria-label="Section to row"
+                type="number"
+                min={1}
+                max={50}
+                step={1}
+                value={section.toRow}
+                onChange={event => updateSection(section.key, { toRow: event.target.value })}
+              />
+            </label>{' '}
+            <label>
+              Unit type
+              <select
+                aria-label="Section unit type"
+                value={section.unitTypeId}
+                onChange={event => updateSection(section.key, { unitTypeId: event.target.value })}
+              >
+                {draft.types.map(type => (
+                  <option key={type.key} value={type.id}>
+                    {type.name || 'Unnamed type'}
+                  </option>
+                ))}
+              </select>
+            </label>{' '}
+            <button type="button" disabled={busy} onClick={() => removeSection(section.key)}>
+              Remove section
             </button>
           </div>
         ))}
         <button
           type="button"
+          disabled={busy}
           onClick={() => setDraft(previous => ({
             ...previous,
-            doors: [...previous.doors, {
-              doorId: createDoorId(),
-              label: '',
-              housingId: previous.housings[0]?.housingId ?? '',
-              row: '',
-            }],
+            sections: [...previous.sections, newSectionForm(previous.types[0]?.id ?? '')],
           }))}
         >
-          Add door
+          Add section
         </button>
         <p>
           <button type="submit" disabled={busy}>

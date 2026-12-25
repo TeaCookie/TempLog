@@ -160,8 +160,8 @@ test('managers save immutable layout versions; recorders and anonymous users nev
   // The store holds only opaque envelope fields, never layout plaintext columns.
   for (const row of layouts) {
     assert.equal(row.ciphertext?.length, 87_403);
-    assert.equal(JSON.stringify(row).includes('doorId'), false);
-    assert.equal(JSON.stringify(row).includes('housingId'), false);
+    assert.equal(JSON.stringify(row).includes('unitTypeId'), false);
+    assert.equal(JSON.stringify(row).includes('fromRow'), false);
   }
 
   const list = await fetch(`${baseUrl}/api/layouts`, { headers: { Authorization: `Bearer ${managerToken}` } });

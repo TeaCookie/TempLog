@@ -16,8 +16,8 @@ import {
   type DayGridCell,
 } from './day-grid.js';
 
-const HOUSING_COLUMN = 1;
-const DOOR_COLUMN = 2;
+const SECTION_COLUMN = 1;
+const ROW_COLUMN = 2;
 const FIRST_HOUR_COLUMN = 3;
 
 function columnLetter(column: number): string {
@@ -46,7 +46,7 @@ const sectionEndBorder = {
   ...thinBorder,
   bottom: { style: 'medium' as const, color: { argb: 'FF153D4B' } },
 };
-const HOUSING_FILL = { type: 'pattern' as const, pattern: 'solid' as const, fgColor: { argb: 'FFE4F1F4' } };
+const SECTION_FILL = { type: 'pattern' as const, pattern: 'solid' as const, fgColor: { argb: 'FFE4F1F4' } };
 
 function applyBorders(sheet: ExcelJS.Worksheet, row: number, fromColumn: number, toColumn: number, border: Partial<ExcelJS.Borders>) {
   for (let column = fromColumn; column <= toColumn; column += 1) {
@@ -60,27 +60,27 @@ function buildSheet(workbook: ExcelJS.Workbook, grid: DayGridDay): void {
   const lastColumn = FIRST_HOUR_COLUMN + hourCount * 2 - 1;
   const lastLetter = columnLetter(lastColumn);
 
-  sheet.getColumn(HOUSING_COLUMN).width = 5;
-  sheet.getColumn(DOOR_COLUMN).width = 16;
+  sheet.getColumn(SECTION_COLUMN).width = 5;
+  sheet.getColumn(ROW_COLUMN).width = 16;
   for (let column = FIRST_HOUR_COLUMN; column <= lastColumn; column += 1) {
     sheet.getColumn(column).width = 6;
   }
 
   // Title and legend rows.
-  sheet.mergeCells(1, HOUSING_COLUMN, 1, lastColumn);
-  const title = sheet.getCell(1, HOUSING_COLUMN);
+  sheet.mergeCells(1, SECTION_COLUMN, 1, lastColumn);
+  const title = sheet.getCell(1, SECTION_COLUMN);
   title.value = `TempLog readings — ${grid.day}`;
   title.font = { bold: true, size: 14 };
-  sheet.mergeCells(2, HOUSING_COLUMN, 2, lastColumn);
-  const legend = sheet.getCell(2, HOUSING_COLUMN);
+  sheet.mergeCells(2, SECTION_COLUMN, 2, lastColumn);
+  const legend = sheet.getCell(2, SECTION_COLUMN);
   legend.value = DAY_GRID_LEGEND;
   legend.font = { italic: true, size: 9, color: { argb: 'FF4D5F76' } };
 
   // Header rows: hour merged over unit|prod, subheads below.
-  sheet.getCell(3, HOUSING_COLUMN).value = 'Housing';
-  sheet.getCell(3, DOOR_COLUMN).value = 'Door';
-  sheet.mergeCells(3, HOUSING_COLUMN, 4, HOUSING_COLUMN);
-  sheet.mergeCells(3, DOOR_COLUMN, 4, DOOR_COLUMN);
+  sheet.getCell(3, SECTION_COLUMN).value = 'Section';
+  sheet.getCell(3, ROW_COLUMN).value = 'Row';
+  sheet.mergeCells(3, SECTION_COLUMN, 4, SECTION_COLUMN);
+  sheet.mergeCells(3, ROW_COLUMN, 4, ROW_COLUMN);
   for (let index = 0; index < hourCount; index += 1) {
     const start = FIRST_HOUR_COLUMN + index * 2;
     sheet.mergeCells(3, start, 3, start + 1);
@@ -89,12 +89,12 @@ function buildSheet(workbook: ExcelJS.Workbook, grid: DayGridDay): void {
     sheet.getCell(4, start + 1).value = PROD_SUBCOLUMN_LABEL;
   }
   for (const headerRow of [3, 4]) {
-    applyBorders(sheet, headerRow, HOUSING_COLUMN, lastColumn, thinBorder);
-    for (let column = HOUSING_COLUMN; column <= lastColumn; column += 1) {
+    applyBorders(sheet, headerRow, SECTION_COLUMN, lastColumn, thinBorder);
+    for (let column = SECTION_COLUMN; column <= lastColumn; column += 1) {
       const cell = sheet.getCell(headerRow, column);
       cell.font = { bold: true, size: 9 };
       cell.alignment = { horizontal: 'center', vertical: 'middle', wrapText: true };
-      cell.fill = HOUSING_FILL;
+      cell.fill = SECTION_FILL;
     }
   }
   sheet.getRow(3).height = 18;
@@ -103,10 +103,10 @@ function buildSheet(workbook: ExcelJS.Workbook, grid: DayGridDay): void {
   let row = 5;
   for (const section of grid.sections) {
     const sectionStartRow = row;
-    for (const door of section.doors) {
-      sheet.getCell(row, DOOR_COLUMN).value = door.doorLabel;
-      sheet.getCell(row, DOOR_COLUMN).alignment = { horizontal: 'left', vertical: 'middle' };
-      door.hours.forEach((hour, index) => {
+    for (const gridRow of section.rows) {
+      sheet.getCell(row, ROW_COLUMN).value = gridRow.rowLabel;
+      sheet.getCell(row, ROW_COLUMN).alignment = { horizontal: 'left', vertical: 'middle' };
+      gridRow.hours.forEach((hour, index) => {
         const start = FIRST_HOUR_COLUMN + index * 2;
         const unitCell = sheet.getCell(row, start);
         const prodCell = sheet.getCell(row, start + 1);
@@ -123,30 +123,30 @@ function buildSheet(workbook: ExcelJS.Workbook, grid: DayGridDay): void {
       row += 1;
     }
     const sectionEndRow = row - 1;
-    if (section.doors.length > 0) {
-      if (section.doors.length > 1) {
-        sheet.mergeCells(sectionStartRow, HOUSING_COLUMN, sectionEndRow, HOUSING_COLUMN);
+    if (section.rows.length > 0) {
+      if (section.rows.length > 1) {
+        sheet.mergeCells(sectionStartRow, SECTION_COLUMN, sectionEndRow, SECTION_COLUMN);
       }
-      const housingCell = sheet.getCell(sectionStartRow, HOUSING_COLUMN);
-      housingCell.value = section.housingLabel ?? 'Unassigned';
-      housingCell.alignment = { textRotation: 90, horizontal: 'center', vertical: 'middle' };
-      housingCell.font = { bold: true, size: 10 };
-      housingCell.fill = HOUSING_FILL;
+      const sectionCell = sheet.getCell(sectionStartRow, SECTION_COLUMN);
+      sectionCell.value = section.sectionName ?? 'Unassigned';
+      sectionCell.alignment = { textRotation: 90, horizontal: 'center', vertical: 'middle' };
+      sectionCell.font = { bold: true, size: 10 };
+      sectionCell.fill = SECTION_FILL;
       for (let r = sectionStartRow; r <= sectionEndRow; r += 1) {
-        applyBorders(sheet, r, HOUSING_COLUMN, lastColumn, r === sectionEndRow ? sectionEndBorder : thinBorder);
+        applyBorders(sheet, r, SECTION_COLUMN, lastColumn, r === sectionEndRow ? sectionEndBorder : thinBorder);
       }
     }
   }
 
   // Blank initials row: merged over unit|prod per hour, never auto-filled.
   const initialsRow = row;
-  sheet.getCell(initialsRow, DOOR_COLUMN).value = INITIALS_ROW_LABEL;
-  sheet.getCell(initialsRow, DOOR_COLUMN).font = { bold: true, size: 10 };
+  sheet.getCell(initialsRow, ROW_COLUMN).value = INITIALS_ROW_LABEL;
+  sheet.getCell(initialsRow, ROW_COLUMN).font = { bold: true, size: 10 };
   for (let index = 0; index < hourCount; index += 1) {
     const start = FIRST_HOUR_COLUMN + index * 2;
     sheet.mergeCells(initialsRow, start, initialsRow, start + 1);
   }
-  applyBorders(sheet, initialsRow, HOUSING_COLUMN, lastColumn, thinBorder);
+  applyBorders(sheet, initialsRow, SECTION_COLUMN, lastColumn, thinBorder);
   sheet.getRow(initialsRow).height = 30;
 
   (sheet.pageSetup as { paperSize: number }).paperSize = 1; // Letter
