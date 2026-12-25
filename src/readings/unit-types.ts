@@ -15,6 +15,7 @@
 import {
   layoutEffectiveAt,
   sectionForRow,
+  sortLayoutVersions,
   type LayoutVersion,
   type LimitRange,
   type UnitType,
@@ -96,15 +97,20 @@ export function findUnitType(types: readonly UnitType[], typeId: string): UnitTy
 /**
  * The unit type governing one recorder row at one instant: the section
  * covering the row in the layout version effective then, resolved to
- * that version's type definition. Undefined before the first version,
- * for gap rows, and for dangling type ids.
+ * that version's type definition. Undefined before the first version
+ * (unless `fallbackToEarliest` resolves pre-first-version instants
+ * through the earliest version, as History graph threshold scoring
+ * does — matching the print-grid fallback in #177), for gap rows,
+ * and for dangling type ids.
  */
 export function unitTypeForRow(
   versions: readonly LayoutVersion[],
   rowNumber: number,
   hourSlot: string,
+  options?: { fallbackToEarliest?: boolean },
 ): UnitType | undefined {
-  const layout = layoutEffectiveAt(versions, hourSlot);
+  const layout = layoutEffectiveAt(versions, hourSlot)
+    ?? (options?.fallbackToEarliest ? sortLayoutVersions(versions)[0] : undefined);
   if (!layout) return undefined;
   const section = sectionForRow(layout, rowNumber);
   if (!section) return undefined;

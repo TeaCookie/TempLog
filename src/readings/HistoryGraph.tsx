@@ -370,9 +370,12 @@ export function HistoryGraph({ privateKeyPem, managerIdentityId, sharedSessions 
 
   // Upper limits resolve through the layout version effective at each
   // point's hour (#168 sections in the shared store), so historical
-  // limits apply to historical readings.
+  // limits apply to historical readings. Points before the first
+  // layout version fall back to the earliest version's type (matching
+  // the print-grid fallback in #177) so they still score excursions
+  // against the drawn limit lines instead of always reading zero.
   const thresholdMaxFor = React.useCallback((rowNumber: number, field: ReadingField, hourSlotMs: number): number | null => {
-    const type = unitTypeForRow(shared.layouts, rowNumber, new Date(hourSlotMs).toISOString());
+    const type = unitTypeForRow(shared.layouts, rowNumber, new Date(hourSlotMs).toISOString(), { fallbackToEarliest: true });
     return type?.limits[field].max ?? null;
   }, [shared.layouts]);
 
