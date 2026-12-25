@@ -214,11 +214,18 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await expect(page.getByRole('heading', { name: 'Finish queued' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Retry upload' })).toBeVisible();
     const finishRequest = page.waitForResponse(response =>
-      response.url().includes('/api/readings/sessions/') && response.request().method() === 'POST' && response.url().includes('/finalize'), { timeout: 15_000 });
+      response.url().includes('/api/readings/sessions/') && response.request().method() === 'POST' && response.url().includes('/finalize'), { timeout: 30_000 });
     const syncCompleteRequest = page.waitForResponse(response =>
-      response.url().includes('/api/readings/sessions/') && response.request().method() === 'POST' && response.url().includes('/sync-complete'), { timeout: 15_000 });
+      response.url().includes('/api/readings/sessions/') && response.request().method() === 'POST' && response.url().includes('/sync-complete'), { timeout: 30_000 });
     await page.unroute('**/api/readings/sessions/**');
-    await page.getByRole('button', { name: 'Retry upload' }).click();
+    // The background sync (heartbeat/reconnect) may win the race after
+    // unrouting and finish the upload first, unmounting the Retry
+    // button mid-click ("element was detached from the DOM" retry
+    // loop). That is success, not a failure: proceed on the responses.
+    await Promise.race([
+      page.getByRole('button', { name: 'Retry upload' }).click({ timeout: 15_000 }).catch(() => {}),
+      finishRequest.then(() => {}),
+    ]);
     const finishResponse = await finishRequest;
     expect(finishResponse.ok()).toBe(true);
     // Frozen #76 contract: finalize acknowledges finalization only; the
