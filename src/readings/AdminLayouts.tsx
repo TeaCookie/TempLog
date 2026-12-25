@@ -265,17 +265,20 @@ export function AdminLayouts({
         <h3>Unit types</h3>
         {draft.types.map(type => (
           <fieldset key={type.key} className="unit-type-fields">
-            <legend>
+            <legend>Unit type</legend>
+            <div className="unit-type-head">
               <label>
                 Type name{' '}
                 <input aria-label="Unit type name" value={type.name} onChange={event => updateType(type.key, { name: event.target.value })} />
-              </label>{' '}
+              </label>
               <button type="button" disabled={busy} onClick={() => removeType(type.key)}>Remove type</button>
-            </legend>
-            <label>Temp minimum °C <input aria-label={`${type.name} temp minimum`} inputMode="decimal" placeholder="No limit" value={type.tempMin} onChange={event => updateType(type.key, { tempMin: event.target.value })} /></label>
-            <label>Temp maximum °C <input aria-label={`${type.name} temp maximum`} inputMode="decimal" placeholder="No limit" value={type.tempMax} onChange={event => updateType(type.key, { tempMax: event.target.value })} /></label>
-            <label>Product minimum °C <input aria-label={`${type.name} product minimum`} inputMode="decimal" placeholder="No limit" value={type.productMin} onChange={event => updateType(type.key, { productMin: event.target.value })} /></label>
-            <label>Product maximum °C <input aria-label={`${type.name} product maximum`} inputMode="decimal" placeholder="No limit" value={type.productMax} onChange={event => updateType(type.key, { productMax: event.target.value })} /></label>
+            </div>
+            <div className="unit-type-limits">
+              <label>Temp minimum °C <input aria-label={`${type.name} temp minimum`} inputMode="decimal" placeholder="No limit" value={type.tempMin} onChange={event => updateType(type.key, { tempMin: event.target.value })} /></label>
+              <label>Temp maximum °C <input aria-label={`${type.name} temp maximum`} inputMode="decimal" placeholder="No limit" value={type.tempMax} onChange={event => updateType(type.key, { tempMax: event.target.value })} /></label>
+              <label>Product minimum °C <input aria-label={`${type.name} product minimum`} inputMode="decimal" placeholder="No limit" value={type.productMin} onChange={event => updateType(type.key, { productMin: event.target.value })} /></label>
+              <label>Product maximum °C <input aria-label={`${type.name} product maximum`} inputMode="decimal" placeholder="No limit" value={type.productMax} onChange={event => updateType(type.key, { productMax: event.target.value })} /></label>
+            </div>
           </fieldset>
         ))}
         <button
