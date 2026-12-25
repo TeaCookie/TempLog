@@ -372,18 +372,33 @@ export function rankRowSeries(
   });
 }
 
-/** Value bounds over every numeric point (voided included so faded markers stay on scale). */
+/**
+ * Value bounds over counted numeric points. Voided readings are
+ * excluded: they are often sign-flipped mistakes whose extremes would
+ * squish the counted range (charts clamp off-scale voided markers to
+ * the plot edge instead). When nothing counted exists but voided
+ * numerics do, fall back to voided bounds so a voids-only row still
+ * renders instead of vanishing.
+ */
 export function seriesValueBounds(...seriesList: readonly FieldSeries[]): { min: number; max: number } | null {
-  let min = Infinity;
-  let max = -Infinity;
+  let countedMin = Infinity;
+  let countedMax = -Infinity;
+  let voidedMin = Infinity;
+  let voidedMax = -Infinity;
   for (const series of seriesList) {
     for (const point of series.points) {
       if (point.value === null) continue;
-      if (point.value < min) min = point.value;
-      if (point.value > max) max = point.value;
+      if (point.kind === 'voided') {
+        if (point.value < voidedMin) voidedMin = point.value;
+        if (point.value > voidedMax) voidedMax = point.value;
+      } else if (point.kind === 'value') {
+        if (point.value < countedMin) countedMin = point.value;
+        if (point.value > countedMax) countedMax = point.value;
+      }
     }
   }
-  return min === Infinity ? null : { min, max };
+  if (countedMin !== Infinity) return { min: countedMin, max: countedMax };
+  return voidedMin === Infinity ? null : { min: voidedMin, max: voidedMax };
 }
 
 export type DecryptChunkOptions = {

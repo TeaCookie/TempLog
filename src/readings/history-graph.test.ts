@@ -14,6 +14,7 @@ import {
   rankRowSeries,
   seriesValueBounds,
   splitCountedRuns,
+  type FieldSeries,
   type GraphPoint,
   type GraphSession,
 } from './history-graph.js';
@@ -259,8 +260,21 @@ test('runs break at gaps, empties, and voided points; bounds ignore nulls but ke
   assert.deepEqual(runs.map(run => run.map(item => item.value)), [[-20, -19], [-18], [-17], [-16]]);
 
   const series = buildRowSeries(twoRecorderSessions(), 1, 'hourly', SLOT_RANGE);
-  assert.deepEqual(seriesValueBounds(series.temp, series.product), { min: -11, max: -9 });
+  // Counted bounds only: the voided -9 must not extend the max.
+  assert.deepEqual(seriesValueBounds(series.temp, series.product), { min: -11, max: -11 });
   assert.equal(seriesValueBounds(buildRowSeries([], 1, 'hourly', SLOT_RANGE).temp), null);
+});
+
+test('seriesValueBounds falls back to voided bounds when nothing is counted', () => {
+  const voidedOnly: FieldSeries = {
+    field: 'temp',
+    points: [{ tMs: 0, hourSlotMs: 0, value: 16.4, kind: 'voided' }],
+    counted: 0,
+    voided: 1,
+    empty: 0,
+    missing: 0,
+  };
+  assert.deepEqual(seriesValueBounds(voidedOnly), { min: 16.4, max: 16.4 });
 });
 
 test('invalid rows are rejected', () => {

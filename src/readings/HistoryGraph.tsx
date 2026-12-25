@@ -157,12 +157,18 @@ function HistoryMiniChart({ series, thresholds, range }: {
   if (!bounds) return <p className="history-muted">No readings</p>;
   const x = (tMs: number) => MINI_PAD.left + ((tMs - range.fromMs) / Math.max(1, range.toMs - range.fromMs)) * (MINI_WIDTH - MINI_PAD.left - MINI_PAD.right);
   const y = (value: number) => MINI_PAD.top + (1 - (value - bounds.min) / (bounds.max - bounds.min)) * (MINI_HEIGHT - MINI_PAD.top - MINI_PAD.bottom);
+  const clampedY = (value: number) => Math.min(Math.max(y(value), MINI_PAD.top), MINI_HEIGHT - MINI_PAD.bottom);
   const line = (run: GraphPoint[], color: string, key: string) => run.length === 1
     ? <circle key={key} cx={x(run[0].tMs)} cy={y(run[0].value as number)} r={1.8} fill={color} />
     : <polyline key={key} fill="none" stroke={color} strokeWidth={1} strokeLinejoin="round" points={run.map(point => `${x(point.tMs).toFixed(1)},${y(point.value as number).toFixed(1)}`).join(' ')} />;
   const excursionDots = (points: readonly GraphPoint[], threshold: number | null, keyPrefix: string) => threshold === null ? [] : points.flatMap((point, index) => (
     point.kind === 'value' && point.value !== null && point.value > threshold
       ? <circle key={`${keyPrefix}-exc-${index}`} cx={x(point.tMs)} cy={y(point.value)} r={2} fill={THRESHOLD_COLOR} />
+      : []
+  ));
+  const voidedDots = (points: readonly GraphPoint[], color: string, keyPrefix: string) => points.flatMap((point, index) => (
+    point.kind === 'voided' && point.value !== null
+      ? <circle key={`${keyPrefix}-void-${index}`} cx={x(point.tMs)} cy={clampedY(point.value)} r={1.8} fill={color} opacity={0.3} />
       : []
   ));
   return (
@@ -174,6 +180,8 @@ function HistoryMiniChart({ series, thresholds, range }: {
       {productRuns.map((run, index) => line(run, PRODUCT_COLOR, `mini-product-${index}`))}
       {excursionDots(series.temp.points, thresholds.tempMax, 'temp')}
       {excursionDots(series.product.points, thresholds.productMax, 'product')}
+      {voidedDots(series.temp.points, TEMP_COLOR, 'temp')}
+      {voidedDots(series.product.points, PRODUCT_COLOR, 'product')}
       <text x={2} y={MINI_PAD.top + 3} fontSize={9} fill="#536178">{bounds.max.toFixed(0)}°</text>
       <text x={2} y={MINI_HEIGHT - MINI_PAD.bottom + 3} fontSize={9} fill="#536178">{bounds.min.toFixed(0)}°</text>
     </svg>
@@ -206,6 +214,7 @@ function HistoryDetailChart({ series, thresholds, range }: {
   if (!bounds) return <p>No readings for row {series.rowNumber} in this range.</p>;
   const x = (tMs: number) => toChartXY({ tMs, hourSlotMs: tMs, value: 0, kind: 'value' }, range, bounds).x;
   const y = (value: number) => toChartXY({ tMs: range.fromMs, hourSlotMs: range.fromMs, value, kind: 'value' }, range, bounds).y;
+  const clampedY = (value: number) => Math.min(Math.max(y(value), PAD.top), CHART_HEIGHT - PAD.bottom);
   const baselineY = CHART_HEIGHT - PAD.bottom - 7;
   const cursorTemp = cursorMs !== null ? tempByTime.get(cursorMs) : undefined;
   const cursorProduct = cursorMs !== null ? productByTime.get(cursorMs) : undefined;
@@ -259,7 +268,9 @@ function HistoryDetailChart({ series, thresholds, range }: {
 
   const markers = (fieldSeries: FieldSeries, color: string, label: string, keyPrefix: string) => fieldSeries.points.flatMap((point, index) => {
     if (point.kind === 'voided' && point.value !== null) {
-      return <circle key={`${keyPrefix}-void-${index}`} cx={x(point.tMs)} cy={y(point.value)} r={3.5} fill={color} opacity={0.3}><title>{`${label} voided reading excluded`}</title></circle>;
+      const cy = clampedY(point.value);
+      const offScale = cy !== y(point.value);
+      return <circle key={`${keyPrefix}-void-${index}`} cx={x(point.tMs)} cy={cy} r={3.5} fill={color} opacity={0.3}><title>{`${label} voided reading ${point.value.toFixed(1)} °C excluded${offScale ? ' (off scale)' : ''}`}</title></circle>;
     }
     if (point.kind === 'empty') {
       return <circle key={`${keyPrefix}-empty-${index}`} cx={x(point.tMs)} cy={baselineY} r={3.5} fill={color}><title>{`${label} empty`}</title></circle>;
@@ -298,7 +309,7 @@ function HistoryDetailChart({ series, thresholds, range }: {
             <text x={cursorLabelX} y={PAD.top - 4} fontSize={11} fontWeight={600} fill="#1d2939" textAnchor="middle">{cursorLabel}</text>
             {([{ point: cursorTemp, color: TEMP_COLOR, name: 'Unit' }, { point: cursorProduct, color: PRODUCT_COLOR, name: 'Product' }]).map(({ point, color, name }, index) => {
               if (!point || (point.value === null && point.kind !== 'empty')) return null;
-              const cy = point.kind === 'empty' ? baselineY : y(point.value as number);
+              const cy = point.kind === 'empty' ? baselineY : clampedY(point.value as number);
               const cx = x(cursorMs);
               const labelOnRight = cx < PAD.left + 140;
               return (
