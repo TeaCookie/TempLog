@@ -1,8 +1,8 @@
 import { expect, test } from '@playwright/test';
 
 // Print output is a generated standalone document (print-document.ts)
-// printed through a hidden iframe in the current page (print-frame.ts)
-// — the Sessions page has no inline print preview to print or hide,
+// printed in a popup tab (print-frame.ts; hidden iframe fallback) —
+// the Sessions page has no inline print preview to print or hide,
 // and the app page itself must stay hidden in print media.
 test('sessions controls have a Print button, no preview grids, and print media hides the page', async ({ page }) => {
   await page.goto('/');

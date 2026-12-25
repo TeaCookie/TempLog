@@ -66,11 +66,9 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, sharedSessions
   const [layouts, setLayouts] = React.useState<LayoutVersion[]>([]);
   const [view, setView] = React.useState<'exact' | 'hourly'>('exact');
   const [hourlyRow, setHourlyRow] = React.useState(1);
-  const [printFrom, setPrintFrom] = React.useState(() => localDayKey(new Date().toISOString()) ?? '');
-  const [printTo, setPrintTo] = React.useState(() => localDayKey(new Date().toISOString()) ?? '');
-  const [printLoading, setPrintLoading] = React.useState(false);
-  const [printStatus, setPrintStatus] = React.useState('');
-  const [printHalf, setPrintHalf] = React.useState<PrintHourHalf>('first');
+  // Print/export controls own their range/half/loading state
+  // (PrintExportControls below) so toggling them re-renders only that
+  // section, not the readings table.
   async function loadSessions() {
     // The shared store owns the fetch/decrypt; deriving below picks the
     // result up. Reloading (button, backfill submit) is a refresh there.
@@ -93,7 +91,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, sharedSessions
       .filter((day): day is string => day !== null)
       .sort()
       .pop();
-    if (latestDay) { setTableDay(latestDay); setPrintFrom(latestDay); setPrintTo(latestDay); }
+    if (latestDay) { setTableDay(latestDay); }
     // Join current void annotations at presentation time. The list payload
     // carries them; fall back to the per-session endpoint for older servers.
     void (async () => {
@@ -156,168 +154,8 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, sharedSessions
     finally { setBusyCell(''); }
   }
 
-  const DAY_MS = 24 * 60 * 60 * 1000;
-  const exportMenuRef = React.useRef<HTMLDetailsElement | null>(null);
 
-  // Day-grid inputs (voids as a key set) for loaded sessions inside a range,
-  // fetching per-session voids only for older servers that omit them.
-  async function inputsForRange(
-    loaded: Array<{ record: EncryptedSessionRecord; payload: SessionPayload }>,
-    range: { fromMs: number; toMs: number },
-  ) {
-    const inRange = loaded.filter(({ record }) => {
-      const ms = Date.parse(record.hourSlot);
-      return ms >= range.fromMs && ms < range.toMs;
-    });
-    const needsToken = inRange.some(({ record }) => !Array.isArray(record.voids));
-    const token = needsToken ? await getApiToken() : null;
-    return Promise.all(inRange.map(async ({ record, payload }) => {
-      let voids: VoidAnnotation[] | undefined = record.voids;
-      if (!Array.isArray(voids)) {
-        if (!token) {
-          voids = [];
-        } else {
-          try {
-            const voidsResponse = await fetch(`/api/sessions/${record.id}/cells/voids`, { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' });
-            const voidsResult = await voidsResponse.json() as { voids?: VoidAnnotation[] };
-            voids = voidsResponse.ok && Array.isArray(voidsResult.voids) ? voidsResult.voids : [];
-          } catch { voids = []; }
-        }
-      }
-      return { sessionId: record.id, hourSlot: record.hourSlot, payload, voids: voidKeySet(voids) };
-    }));
-  }
 
-  function fillAllRange(loaded: Array<{ record: EncryptedSessionRecord }>) {
-    const days = loaded
-      .map(({ record }) => localDayKey(record.hourSlot))
-      .filter((day): day is string => day !== null)
-      .sort();
-    if (days.length === 0) {
-      setPrintStatus('No sessions loaded yet. Load sessions first.');
-      return;
-    }
-    setPrintFrom(days[0]);
-    setPrintTo(days[days.length - 1]);
-  }
-
-  // Export is save-as only (CSV / JSON / Excel): it downloads files
-  // built on this device from the shared decrypted store and never
-  // opens a print dialog. Printing lives on the Print button below.
-  async function exportRange(format: 'csv' | 'json' | 'excel') {
-    exportMenuRef.current?.removeAttribute('open');
-    const requested = localDateRangeToMs(printFrom, printTo);
-    if (!requested) {
-      setPrintStatus('Choose a valid day range with the from date on or before the to date.');
-      return;
-    }
-    const loadedSessions = shared.loaded;
-    if (loadedSessions === null) {
-      setPrintStatus('No sessions loaded yet. Load sessions first.');
-      return;
-    }
-    setPrintLoading(true);
-    setPrintStatus('');
-    try {
-      if (format === 'csv' || format === 'json') {
-        const exportedAt = new Date().toISOString();
-        const inputs = loadedSessions
-          .filter(({ record }) => {
-            const ms = Date.parse(record.hourSlot);
-            return ms >= requested.fromMs && ms < requested.toMs;
-          })
-          .map(({ record, payload }) => ({
-            sessionId: record.id,
-            hourSlot: record.hourSlot,
-            payload,
-            voids: voidsBySession[record.id] ?? record.voids,
-          }));
-        const content = format === 'csv'
-          ? buildCsvExport(inputs, { exportedAt })
-          : buildJsonExport(inputs, { exportedAt });
-        downloadExport(
-          content,
-          exportFilename(format, exportedAt),
-          format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8',
-        );
-        setPrintStatus(`Exported ${inputs.length} session${inputs.length === 1 ? '' : 's'} as ${format.toUpperCase()} for ${printFrom} to ${printTo} on this device. Nothing was sent to the server.`);
-        return;
-      }
-      const inputs = await inputsForRange(loadedSessions, requested);
-      const grids = buildDayGrids(inputs, shared.layouts, { fromDay: printFrom, toDay: printTo });
-      if (grids.length === 0) {
-        setPrintStatus('No days in this range to export. Pick another range or load sessions first.');
-        return;
-      }
-      const { downloadDayGridExcel } = await import('./day-grid-excel');
-      await downloadDayGridExcel(grids);
-      setPrintStatus(`Exported ${grids.length} day${grids.length === 1 ? '' : 's'} as Excel for ${printFrom} to ${printTo} on this device. Nothing was sent to the server.`);
-    } catch (error) {
-      setPrintStatus(error instanceof Error ? error.message : 'Could not export the selected range.');
-    } finally { setPrintLoading(false); }
-  }
-
-  // Print builds the day grids straight from the shared decrypted
-  // store for the picked range (no reload, no on-screen preview) and
-  // prints the generated standalone document through a hidden iframe.
-  // The reserve popup is opened synchronously in the click gesture so
-  // the fallback route stays available if iframe printing fails.
-  async function printRange() {
-    const requested = localDateRangeToMs(printFrom, printTo);
-    if (!requested) {
-      setPrintStatus('Choose a valid date range with the from date on or before the to date.');
-      return;
-    }
-    const range = clampHistoryRange(requested.fromMs, requested.toMs, Date.now());
-    const clamped = clampPrintDayRange(printFrom, printTo);
-    if (range.fromMs >= range.toMs || clamped.days.length === 0) {
-      setPrintStatus('That range is outside the retained history, so there is nothing to print.');
-      return;
-    }
-    const loadedSessions = shared.loaded;
-    if (loadedSessions === null) {
-      setPrintStatus('No sessions loaded yet. Load sessions first.');
-      return;
-    }
-    const popup = window.open('', '_blank');
-    setPrintLoading(true);
-    setPrintStatus('');
-    try {
-      // Only a token may be needed for the older-server per-session
-      // voids fallback inside inputsForRange.
-      const inputs = await inputsForRange(loadedSessions, range);
-      const grids = buildDayGrids(inputs, shared.layouts, { fromDay: printFrom, toDay: printTo });
-      if (grids.length === 0) {
-        popup?.close();
-        setPrintStatus('No days in this range to print. Pick another range or load sessions first.');
-        return;
-      }
-      const html = buildPrintDocumentHtml(grids, { hourHalf: printHalf });
-      const clampNote = clamped.clamped
-        ? ` Range limited to ${MAX_PRINT_DAYS} days inside the retained history.`
-        : '';
-      const summary = `${inputs.length} session${inputs.length === 1 ? '' : 's'} decrypted in range. ${grids.length} day${grids.length === 1 ? '' : 's'} ready.${clampNote}`;
-      setPrintStatus(summary + ' Opening the print dialog; choose Save as PDF there.');
-      try {
-        const via = await printStandaloneHtml(html, { popup });
-        setPrintStatus(
-          summary + (via === 'popup'
-            ? ' Hidden-frame printing was unavailable, so the print document opened in a tab that closes after printing; choose Save as PDF there.'
-            : ' Print dialog opened; choose Save as PDF there.'),
-        );
-      } catch {
-        // No print surface available (the reserve popup was blocked
-        // or already used): preserve the old blocked-popup behaviour
-        // by downloading the document as HTML the user can print.
-        try { popup?.close(); } catch { /* already closed */ }
-        downloadExport(html, 'templog-readings-' + printFrom + '-to-' + printTo + '.html', 'text/html;charset=utf-8');
-        setPrintStatus(summary + ' Could not open the print dialog here, so the print document was downloaded as HTML instead; open it and print to PDF.');
-      }
-    } catch (error) {
-      try { popup?.close(); } catch { /* already closed */ }
-      setPrintStatus(error instanceof Error ? error.message : 'Could not print the selected range.');
-    } finally { setPrintLoading(false); }
-  }
 
   async function rewrapForAllManagers() {
     if (!managerIdentityId || rewrapping) return;
@@ -388,76 +226,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, sharedSessions
           )}
         </button>
       </div>
-      <section className="print-controls" aria-label="Select day range">
-        <h3>Select day range</h3>
-        <p>Pick a day range, or All for every loaded session. Print opens the browser print dialog (Save as PDF) at 11pt, landscape pages of 30 rows and 12 hour slots, with an assignee sign-off row at the end of each day — use First half / Second half when a day has more than 12 slots. Export only downloads files (CSV, JSON, or Excel) generated on this device.</p>
-        <div className="day-graph-controls">
-          <label htmlFor="print-from">From</label>
-          <input
-            id="print-from"
-            type="date"
-            value={printFrom}
-            min={localDayKey(new Date(Date.now() - 90 * DAY_MS).toISOString()) ?? ''}
-            max={localDayKey(new Date().toISOString()) ?? ''}
-            onChange={event => setPrintFrom(event.target.value)}
-          />
-          <label htmlFor="print-to">To</label>
-          <input
-            id="print-to"
-            type="date"
-            value={printTo}
-            min={localDayKey(new Date(Date.now() - 90 * DAY_MS).toISOString()) ?? ''}
-            max={localDayKey(new Date().toISOString()) ?? ''}
-            onChange={event => setPrintTo(event.target.value)}
-          />
-        </div>
-        <div className="toolbar-row">
-          <button type="button" disabled={printLoading} onClick={() => void printRange()}>Print</button>
-          <button
-            type="button"
-            disabled={printLoading}
-            onClick={() => {
-              if (shared.loaded) {
-                fillAllRange(shared.loaded);
-              } else {
-                void shared.refresh().then(result => fillAllRange(result.sessions));
-              }
-            }}
-          >
-            All
-          </button>
-          <span className="print-half-toggle" role="group" aria-label="PDF hour slots">
-            <span>PDF hours:</span>
-            <button
-              type="button"
-              className={printHalf === 'first' ? 'print-half-active' : undefined}
-              aria-pressed={printHalf === 'first'}
-              disabled={printLoading}
-              onClick={() => setPrintHalf('first')}
-            >
-              First half
-            </button>
-            <button
-              type="button"
-              className={printHalf === 'second' ? 'print-half-active' : undefined}
-              aria-pressed={printHalf === 'second'}
-              disabled={printLoading}
-              onClick={() => setPrintHalf('second')}
-            >
-              Second half
-            </button>
-          </span>
-          <details className="export-dropdown" ref={exportMenuRef}>
-            <summary>Export</summary>
-            <div className="export-menu" role="menu" aria-label="Export file type">
-              <button type="button" role="menuitem" disabled={printLoading} onClick={() => void exportRange('csv')}>CSV</button>
-              <button type="button" role="menuitem" disabled={printLoading} onClick={() => void exportRange('json')}>JSON</button>
-              <button type="button" role="menuitem" disabled={printLoading} onClick={() => void exportRange('excel')}>Excel</button>
-            </div>
-          </details>
-        </div>
-        <p role="status">{printStatus}</p>
-      </section>
+      <PrintExportControls shared={shared} voidsBySession={voidsBySession} />
       {managerIdentityId && (
         <button type="button" disabled={rewrapping} onClick={() => void rewrapForAllManagers()}>
           {rewrapping ? 'Rewrappingâ€¦' : 'Rewrap retained sessions for all current managers (owner)'}
@@ -522,6 +291,285 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, sharedSessions
           />
         )}
       </section>
+    </section>
+  );
+}
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+// Print/export controls (range picker, Print, Export). Owns its range /
+// hour-half / busy state so edits re-render only this section instead of
+// the whole AdminReadings tree (readings table included). Sessions and
+// layouts come from the shared store; first Print/Export lazy-loads via
+// ensureLoaded, later ones hit the decrypt cache.
+function PrintExportControls({ shared, voidsBySession }: {
+  shared: SharedSessions;
+  voidsBySession: Record<string, VoidAnnotation[]>;
+}) {
+  const [printFrom, setPrintFrom] = React.useState(() => localDayKey(new Date().toISOString()) ?? '');
+  const [printTo, setPrintTo] = React.useState(() => localDayKey(new Date().toISOString()) ?? '');
+  // Reentrancy guard only: controls stay enabled while printing or
+  // exporting (the status line reports progress); a second click while
+  // busy is ignored instead of locking the UI behind a stuck flag.
+  const busyRef = React.useRef(false);
+  const [printStatus, setPrintStatus] = React.useState('');
+  const [printHalf, setPrintHalf] = React.useState<PrintHourHalf>('first');
+  const exportMenuRef = React.useRef<HTMLDetailsElement | null>(null);
+
+  // Default the range to the local day of the newest loaded session
+  // whenever the shared dataset (re)loads.
+  React.useEffect(() => {
+    if (!shared.loaded) return;
+    const latestDay = shared.loaded
+      .map(({ record }) => localDayKey(record.hourSlot))
+      .filter((day): day is string => day !== null)
+      .sort()
+      .pop();
+    if (latestDay) { setPrintFrom(latestDay); setPrintTo(latestDay); }
+  }, [shared.loaded]);
+
+  // Day-grid inputs (voids as a key set) for loaded sessions inside a range,
+  // fetching per-session voids only for older servers that omit them.
+  async function inputsForRange(
+    loaded: Array<{ record: EncryptedSessionRecord; payload: SessionPayload }>,
+    range: { fromMs: number; toMs: number },
+  ) {
+    const inRange = loaded.filter(({ record }) => {
+      const ms = Date.parse(record.hourSlot);
+      return ms >= range.fromMs && ms < range.toMs;
+    });
+    const needsToken = inRange.some(({ record }) => !Array.isArray(record.voids));
+    const token = needsToken ? await getApiToken() : null;
+    return Promise.all(inRange.map(async ({ record, payload }) => {
+      let voids: VoidAnnotation[] | undefined = record.voids;
+      if (!Array.isArray(voids)) {
+        if (!token) {
+          voids = [];
+        } else {
+          try {
+            const voidsResponse = await fetch(`/api/sessions/${record.id}/cells/voids`, { headers: { Authorization: 'Bearer ' + token }, cache: 'no-store' });
+            const voidsResult = await voidsResponse.json() as { voids?: VoidAnnotation[] };
+            voids = voidsResponse.ok && Array.isArray(voidsResult.voids) ? voidsResult.voids : [];
+          } catch { voids = []; }
+        }
+      }
+      return { sessionId: record.id, hourSlot: record.hourSlot, payload, voids: voidKeySet(voids) };
+    }));
+  }
+
+  function fillAllRange(loaded: Array<{ record: EncryptedSessionRecord }>) {
+    const days = loaded
+      .map(({ record }) => localDayKey(record.hourSlot))
+      .filter((day): day is string => day !== null)
+      .sort();
+    if (days.length === 0) {
+      setPrintStatus('No sessions found yet, so there is no range to fill.');
+      return;
+    }
+    setPrintFrom(days[0]);
+    setPrintTo(days[days.length - 1]);
+  }
+
+  // Export is save-as only (CSV / JSON / Excel): it downloads files
+  // built on this device from the shared decrypted store and never
+  // opens a print dialog. Printing lives on the Print button below.
+  async function exportRange(format: 'csv' | 'json' | 'excel') {
+    if (busyRef.current) return;
+    exportMenuRef.current?.removeAttribute('open');
+    const requested = localDateRangeToMs(printFrom, printTo);
+    if (!requested) {
+      setPrintStatus('Choose a valid day range with the from date on or before the to date.');
+      return;
+    }
+    busyRef.current = true;
+    setPrintStatus('Loading sessions for the selected range…');
+    try {
+      // Lazy-load on first use: Export no longer requires a prior manual
+      // Load; ensureLoaded returns the cache once sessions are loaded.
+      const loadResult = await shared.ensureLoaded();
+      const loadedSessions = loadResult.sessions;
+      if (loadedSessions.length === 0 && loadResult.status && loadResult.status !== 'No sessions stored yet.') {
+        setPrintStatus(loadResult.status);
+        return;
+      }
+      setPrintStatus('');
+      if (format === 'csv' || format === 'json') {
+        const exportedAt = new Date().toISOString();
+        const inputs = loadedSessions
+          .filter(({ record }) => {
+            const ms = Date.parse(record.hourSlot);
+            return ms >= requested.fromMs && ms < requested.toMs;
+          })
+          .map(({ record, payload }) => ({
+            sessionId: record.id,
+            hourSlot: record.hourSlot,
+            payload,
+            voids: voidsBySession[record.id] ?? record.voids,
+          }));
+        const content = format === 'csv'
+          ? buildCsvExport(inputs, { exportedAt })
+          : buildJsonExport(inputs, { exportedAt });
+        downloadExport(
+          content,
+          exportFilename(format, exportedAt),
+          format === 'csv' ? 'text/csv;charset=utf-8' : 'application/json;charset=utf-8',
+        );
+        setPrintStatus(`Exported ${inputs.length} session${inputs.length === 1 ? '' : 's'} as ${format.toUpperCase()} for ${printFrom} to ${printTo} on this device. Nothing was sent to the server.`);
+        return;
+      }
+      const inputs = await inputsForRange(loadedSessions, requested);
+      const grids = buildDayGrids(inputs, loadResult.layouts, { fromDay: printFrom, toDay: printTo });
+      if (grids.length === 0) {
+        setPrintStatus('No days in this range to export. Pick another range.');
+        return;
+      }
+      const { downloadDayGridExcel } = await import('./day-grid-excel');
+      await downloadDayGridExcel(grids);
+      setPrintStatus(`Exported ${grids.length} day${grids.length === 1 ? '' : 's'} as Excel for ${printFrom} to ${printTo} on this device. Nothing was sent to the server.`);
+    } catch (error) {
+      setPrintStatus(error instanceof Error ? error.message : 'Could not export the selected range.');
+    } finally { busyRef.current = false; }
+  }
+  // Print builds the day grids straight from the shared decrypted
+  // store for the picked range (no reload, no on-screen preview) and
+  // prints the generated standalone document in a popup tab (see
+  // print-frame.ts for why popup-first). The popup is opened
+  // synchronously in the click gesture so popup blockers allow it.
+  async function printRange() {
+    if (busyRef.current) return;
+    if (import.meta.env?.DEV) console.log('[templog-print] printRange start');
+    const requested = localDateRangeToMs(printFrom, printTo);
+    if (!requested) {
+      setPrintStatus('Choose a valid date range with the from date on or before the to date.');
+      return;
+    }
+    const range = clampHistoryRange(requested.fromMs, requested.toMs, Date.now());
+    const clamped = clampPrintDayRange(printFrom, printTo);
+    if (range.fromMs >= range.toMs || clamped.days.length === 0) {
+      setPrintStatus('That range is outside the retained history, so there is nothing to print.');
+      return;
+    }
+    // Reserve the popup synchronously in the click gesture (before any
+    // await) so the fallback route stays available; the lazy session
+    // load happens after, behind the busy guard.
+    const popup = window.open('', '_blank');
+    busyRef.current = true;
+    setPrintStatus('Loading sessions for the selected range…');
+    try {
+      const loadResult = await shared.ensureLoaded();
+      const loadedSessions = loadResult.sessions;
+      if (loadedSessions.length === 0 && loadResult.status && loadResult.status !== 'No sessions stored yet.') {
+        popup?.close();
+        setPrintStatus(loadResult.status);
+        return;
+      }
+      setPrintStatus('');
+      if (import.meta.env?.DEV) console.log('[templog-print] sessions ready:', loadedSessions.length);
+      // Only a token may be needed for the older-server per-session
+      // voids fallback inside inputsForRange.
+      const inputs = await inputsForRange(loadedSessions, range);
+      const grids = buildDayGrids(inputs, loadResult.layouts, { fromDay: printFrom, toDay: printTo });
+      if (grids.length === 0) {
+        popup?.close();
+        setPrintStatus('No days in this range to print. Pick another range.');
+        return;
+      }
+      const html = buildPrintDocumentHtml(grids, { hourHalf: printHalf });
+      const clampNote = clamped.clamped
+        ? ` Range limited to ${MAX_PRINT_DAYS} days inside the retained history.`
+        : '';
+      const summary = `${inputs.length} session${inputs.length === 1 ? '' : 's'} decrypted in range. ${grids.length} day${grids.length === 1 ? '' : 's'} ready.${clampNote}`;
+      setPrintStatus(summary + ' Opening the print dialog; choose Save as PDF there.');
+      if (import.meta.env?.DEV) console.log('[templog-print] built grids/html, calling transport, html chars:', html.length);
+      try {
+        const via = await printStandaloneHtml(html, { popup, preferPopup: true });
+        if (import.meta.env?.DEV) console.log('[templog-print] transport resolved via', via);
+        setPrintStatus(
+          summary + (via === 'popup'
+            ? ' Print document opened in a tab that closes after printing; choose Save as PDF there.'
+            : ' Print dialog opened; choose Save as PDF there.'),
+        );
+      } catch {
+        // No print surface available (the reserve popup was blocked
+        // or already used): preserve the old blocked-popup behaviour
+        // by downloading the document as HTML the user can print.
+        try { popup?.close(); } catch { /* already closed */ }
+        downloadExport(html, 'templog-readings-' + printFrom + '-to-' + printTo + '.html', 'text/html;charset=utf-8');
+        setPrintStatus(summary + ' Could not open the print dialog here, so the print document was downloaded as HTML instead; open it and print to PDF.');
+      }
+    } catch (error) {
+      try { popup?.close(); } catch { /* already closed */ }
+      setPrintStatus(error instanceof Error ? error.message : 'Could not print the selected range.');
+    } finally { busyRef.current = false; }
+  }
+
+  return (
+    <section className="print-controls" aria-label="Select day range">
+      <h3>Select day range</h3>
+      <p>Pick a day range, or All for every loaded session. Print opens the browser print dialog (Save as PDF) at 11pt, landscape pages of 30 rows and 12 hour slots, with an assignee sign-off row at the end of each day — use First half / Second half when a day has more than 12 slots. Export only downloads files (CSV, JSON, or Excel) generated on this device.</p>
+      <div className="day-graph-controls">
+        <label htmlFor="print-from">From</label>
+        <input
+          id="print-from"
+          type="date"
+          value={printFrom}
+          min={localDayKey(new Date(Date.now() - 90 * DAY_MS).toISOString()) ?? ''}
+          max={localDayKey(new Date().toISOString()) ?? ''}
+          onChange={event => setPrintFrom(event.target.value)}
+        />
+        <label htmlFor="print-to">To</label>
+        <input
+          id="print-to"
+          type="date"
+          value={printTo}
+          min={localDayKey(new Date(Date.now() - 90 * DAY_MS).toISOString()) ?? ''}
+          max={localDayKey(new Date().toISOString()) ?? ''}
+          onChange={event => setPrintTo(event.target.value)}
+        />
+      </div>
+      <div className="toolbar-row">
+        <button type="button" onClick={() => void printRange()}>Print</button>
+        <button
+          type="button"
+          onClick={() => {
+            if (shared.loaded) {
+              fillAllRange(shared.loaded);
+            } else {
+              void shared.ensureLoaded().then(result => fillAllRange(result.sessions));
+            }
+          }}
+        >
+          All
+        </button>
+        <span className="print-half-toggle" role="group" aria-label="PDF hour slots">
+          <span>PDF hours:</span>
+          <button
+            type="button"
+            className={printHalf === 'first' ? 'print-half-active' : undefined}
+            aria-pressed={printHalf === 'first'}
+            onClick={() => setPrintHalf('first')}
+          >
+            First half
+          </button>
+          <button
+            type="button"
+            className={printHalf === 'second' ? 'print-half-active' : undefined}
+            aria-pressed={printHalf === 'second'}
+            onClick={() => setPrintHalf('second')}
+          >
+            Second half
+          </button>
+        </span>
+        <details className="export-dropdown" ref={exportMenuRef}>
+          <summary>Export</summary>
+          <div className="export-menu" role="menu" aria-label="Export file type">
+            <button type="button" role="menuitem" onClick={() => void exportRange('csv')}>CSV</button>
+            <button type="button" role="menuitem" onClick={() => void exportRange('json')}>JSON</button>
+            <button type="button" role="menuitem" onClick={() => void exportRange('excel')}>Excel</button>
+          </div>
+        </details>
+      </div>
+      <p role="status">{printStatus}</p>
     </section>
   );
 }

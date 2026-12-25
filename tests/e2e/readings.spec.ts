@@ -5,7 +5,10 @@ const { Pool } = pg;
 const database = new Pool({ connectionString: process.env.DATABASE_URL ?? 'postgres://templog:templog@localhost:5432/templog' });
 
 test('recorder uploads one fixed-size encrypted session and admin decrypts it', async ({ page, browser }) => {
-  test.setTimeout(60_000);
+  // Heavyweight crypto flow (two admin-key generations, repeated 87 KB
+  // envelope operations, recovery rotation): 60 s proved marginal on
+  // loaded 2-worker CI runners, so allow 120 s like the web server.
+  test.setTimeout(120_000);
   let sessionId: string | undefined;
   let recoveryKey = '';
   let freshContext: Awaited<ReturnType<typeof browser.newContext>> | undefined;
@@ -314,10 +317,15 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await expect(productDetails.getByText('Reading history')).toBeVisible();
     await expect(productDetails.locator('.manager-grid-history p')).toHaveCount(1);
   } finally {
-    if (freshContext) await freshContext.close();
-    if (sessionId) await database.query('DELETE FROM sessions WHERE id=$1', [sessionId]);
-    await database.query("DELETE FROM sessions WHERE account_uid = 'recorder@example.test'");
-    await database.query('DELETE FROM manager_identities');
+    if (freshContext) await freshContext.close().catch(() => {});
+    // Best-effort cleanup: on test timeout, afterAll may already have
+    // ended the pool, and a pool error here must not mask the real
+    // failure. CI databases are ephemeral per run.
+    try {
+      if (sessionId) await database.query('DELETE FROM sessions WHERE id=$1', [sessionId]);
+      await database.query("DELETE FROM sessions WHERE account_uid = 'recorder@example.test'");
+      await database.query('DELETE FROM manager_identities');
+    } catch { /* pool already ended on the timeout path */ }
   }
 });
 
