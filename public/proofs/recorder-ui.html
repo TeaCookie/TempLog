@@ -205,6 +205,33 @@
       }
       .voice-hint, .voice-error { margin: 0; color: var(--muted); line-height: 1.45; text-align: center; }
 
+      .voice-experiments {
+        margin: 0;
+        padding: 0.9rem 1rem;
+        background: #fff;
+        border: 1px solid var(--line);
+        border-radius: 0.6rem;
+        display: grid;
+        gap: 0.6rem;
+      }
+      .voice-experiments legend { font-weight: 700; padding: 0 0.3rem; }
+      .experiments-note { margin: 0; color: var(--muted); line-height: 1.45; }
+      .experiments-grid { display: flex; flex-wrap: wrap; gap: 0.6rem 1.25rem; align-items: center; }
+      .experiments-grid label { display: inline-flex; align-items: center; gap: 0.4rem; font-weight: 600; }
+      .experiments-grid select {
+        font: inherit;
+        min-height: 2.75rem;
+        padding: 0.4rem 0.5rem;
+        border: 1px solid var(--line-strong);
+        border-radius: 0.4rem;
+        background: #fff;
+        color: var(--ink);
+      }
+      .experiments-grid input[type="checkbox"] { width: 1.25rem; height: 1.25rem; margin: 0; }
+      .voice-readout, .voice-counts { margin: 0; font-variant-numeric: tabular-nums; }
+      .voice-readout { font-weight: 600; }
+      .voice-counts { color: var(--muted); }
+
       @media (max-width: 34rem) {
         .keypad { grid-template-columns: 1fr; justify-items: center; }
         .dpad { width: 100%; grid-template-columns: repeat(4, 1fr); grid-template-areas: "left up down right"; }
@@ -224,6 +251,43 @@
         and recognized numbers go into the focused cell. Open this page over
         HTTPS or on localhost so the browser allows the microphone.
       </p>
+
+      <fieldset class="voice-experiments" id="voice-experiments">
+        <legend>Voice experiments — twenty-something errors (#174)</legend>
+        <p class="experiments-note">
+          Defaults match the current app. Noise suppression, sample rate, grammar, and word
+          confidence are captured when you press Start voice entry (stop and restart to re-apply);
+          the energy gate applies live. Tally exact / wrong-value / reject per setting using the
+          readout and counters below.
+        </p>
+        <div class="experiments-grid">
+          <label><input type="checkbox" id="exp-noise" checked /> Noise suppression</label>
+          <label><input type="checkbox" id="exp-16k" /> Force 16 kHz audio</label>
+          <label>Energy gate
+            <select id="exp-gate">
+              <option value="0.008" selected>Current (0.008)</option>
+              <option value="0.002">Low (0.002)</option>
+              <option value="0">Off</option>
+            </select>
+          </label>
+          <label>Grammar
+            <select id="exp-grammar">
+              <option value="app" selected>App (twenty/thirty only)</option>
+              <option value="legacy">Legacy (+forty/fifty/sixty)</option>
+              <option value="no-thirty">No thirty</option>
+            </select>
+          </label>
+          <label>Word confidence
+            <select id="exp-conf">
+              <option value="off" selected>Off</option>
+              <option value="show">Show only</option>
+              <option value="gate">Reject tens word &lt; 0.40</option>
+            </select>
+          </label>
+        </div>
+        <p class="voice-readout" id="voice-readout" role="status">Last heard: —</p>
+        <p class="voice-counts" id="voice-counts">Saved: 0 · Rejected: 0</p>
+      </fieldset>
 
       <section class="recorder" id="recorder" aria-labelledby="reading-title">
         <h2 id="reading-title">Record a session</h2>
@@ -307,6 +371,7 @@
           negative: true,
           skipProduct: false,
           rejectCount: 0,
+          savedCount: 0,
           voice: "idle", // idle | starting | listening
           loadPhase: "idle",
           voiceUnsupported: false,
@@ -333,6 +398,9 @@
           numpad: $("numpad"), dpadCenter: $("dpad-center"), markEmptyBtn: $("mark-empty-btn"),
           clearBtn: $("clear-btn"), saveBtn: $("save-btn"), statusText: $("status-text"),
           recorder: $("recorder"),
+          expNoise: $("exp-noise"), exp16k: $("exp-16k"), expGate: $("exp-gate"),
+          expGrammar: $("exp-grammar"), expConf: $("exp-conf"),
+          voiceReadout: $("voice-readout"), voiceCounts: $("voice-counts"),
         };
 
         function fieldIndex(field) { return FIELDS.indexOf(field); }
@@ -541,14 +609,42 @@
         // progress, engine load via Model load/error events (createModel
         // alone never settles on worker errors), 60 s timeout per attempt,
         // blob URL with direct-URL fallback, model cached across starts.
-        const GRAMMAR_WORDS = [
-          "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
-          "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
-          "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty",
-          "sixty", "point", "negative", "positive", "[unk]",
-        ];
+        // Grammar variants for the #166 follow-up experiments (#174). The
+        // "app" variant matches src/readings/voice-entry.ts after #166
+        // (no forty/fifty/sixty); "legacy" is the pre-#166 list kept for
+        // before/after comparison; "no-thirty" tests whether removing the
+        // nearest rival word helps or just shifts errors elsewhere.
+        const GRAMMAR_VARIANTS = {
+          app: [
+            "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+            "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+            "seventeen", "eighteen", "nineteen", "twenty", "thirty",
+            "point", "negative", "positive", "[unk]",
+          ],
+          legacy: [
+            "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+            "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+            "seventeen", "eighteen", "nineteen", "twenty", "thirty", "forty", "fifty",
+            "sixty", "point", "negative", "positive", "[unk]",
+          ],
+          "no-thirty": [
+            "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+            "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
+            "seventeen", "eighteen", "nineteen", "twenty",
+            "point", "negative", "positive", "[unk]",
+          ],
+        };
+        const TENS_WORD_SET = new Set(["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"]);
+        const CONFIDENCE_GATE = 0.4;
         const MODEL_URL = new URL("../vendor/vosk-model-small-en-us-0.15.tar.gz", window.location.href).href;
         const VOICE_WARM_UP_MS = 1000;
+        // PINNED (#174): do not lower this gate to chase quiet onsets. At
+        // 0.002 (with 16 kHz forcing also on) a quiet room's fan/typing
+        // filled the form with phantom -1.0 saves — noise bursts hallucinate
+        // "one" and the numbers-only grammar saves it. The gate is
+        // load-bearing (see commit 64239c9 in the app); the planned fix is
+        // an adaptive noise floor + hangover, not a lower fixed threshold.
+        // Parked for the next session — see #174.
         const VOICE_ENERGY_THRESHOLD = 0.008;
         function audioRms(channelData) {
           if (channelData.length === 0) return 0;
@@ -821,15 +917,18 @@
           state.loadPhase = "idle";
           hideVoiceError();
           renderVoice();
+          // Experiment toggles (#174): noise suppression and sample rate are
+          // captured here, at Start; the energy gate is read live below.
+          const experimentNoiseSuppression = els.expNoise.checked;
           const requestMicrophone = () => navigator.mediaDevices.getUserMedia({
-            audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
+            audio: { channelCount: 1, echoCancellation: true, noiseSuppression: experimentNoiseSuppression },
           });
           try {
             const AudioCtor = window.AudioContext || window.webkitAudioContext;
             if (!AudioCtor || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
               throw new Error("On-device voice is unavailable in this browser.");
             }
-            const ctx = new AudioCtor();
+            const ctx = els.exp16k.checked ? new AudioCtor({ sampleRate: 16000 }) : new AudioCtor();
             voiceContext = ctx;
             try { await ctx.resume(); } catch { /* the state check below reports it */ }
             if (gen !== voiceGen) { cleanupVoice(); return; }
@@ -847,13 +946,19 @@
             const mediaStream = await requestMicrophone();
             voiceStream = mediaStream;
             if (gen !== voiceGen) { cleanupVoice(); return; }
-            const recognizer = new model.KaldiRecognizer(ctx.sampleRate, JSON.stringify(GRAMMAR_WORDS));
+            const grammarWords = GRAMMAR_VARIANTS[els.expGrammar.value] || GRAMMAR_VARIANTS.app;
+            const recognizer = new model.KaldiRecognizer(ctx.sampleRate, JSON.stringify(grammarWords));
             voiceRecognizer = recognizer;
             voiceRecognizerStartedAtMs = Date.now();
+            if (els.expConf.value !== "off") {
+              try { if (typeof recognizer.setWords === "function") recognizer.setWords(true); } catch { /* readout shows text only */ }
+            }
             recognizer.on("result", (message) => {
               if (isVoiceWarmUp(voiceRecognizerStartedAtMs, Date.now())) return;
-              const text = message.result && message.result.text ? message.result.text.trim() : "";
-              if (text && gen === voiceGen) handleWords(text);
+              const result = message.result || {};
+              const text = result.text ? result.text.trim() : "";
+              const words = Array.isArray(result.words) ? result.words : null;
+              if (text && gen === voiceGen) handleWords(text, words);
             });
             const source = ctx.createMediaStreamSource(mediaStream);
             voiceSource = source;
@@ -862,7 +967,8 @@
             node.onaudioprocess = (event) => {
               if (gen !== voiceGen) return;
               const input = event.inputBuffer;
-              if (audioRms(input.getChannelData(0)) < VOICE_ENERGY_THRESHOLD) {
+              const energyThreshold = Number(els.expGate.value);
+              if (energyThreshold > 0 && audioRms(input.getChannelData(0)) < energyThreshold) {
                 if (!voiceSilentBuffer || voiceSilentBuffer.length !== input.length || voiceSilentBuffer.sampleRate !== input.sampleRate) {
                   voiceSilentBuffer = ctx.createBuffer(1, input.length, input.sampleRate);
                 }
@@ -922,6 +1028,7 @@
           playRejectBeep();
           state.rejectCount += 1;
           els.voiceBtn.dataset.voiceRejectCount = String(state.rejectCount);
+          renderCounts();
           els.voiceBtn.classList.add("is-rejected");
           const focused = cellButton(state.focused.row, state.focused.field);
           if (focused) focused.classList.add("is-voice-rejected");
@@ -933,14 +1040,51 @@
           }, 900);
         }
 
-        function handleWords(raw) {
+        function renderCounts() {
+          els.voiceCounts.textContent =
+            "Saved: " + state.savedCount + " · Rejected: " + state.rejectCount +
+            " (counts utterances heard after the 1 s warm-up)";
+        }
+
+        function confidenceSuffix(words) {
+          if (!words || words.length === 0) return "";
+          const parts = words.map((entry) => {
+            const conf = typeof entry.conf === "number" ? entry.conf : (typeof entry.confidence === "number" ? entry.confidence : null);
+            return conf === null ? String(entry.word) : String(entry.word) + ":" + conf.toFixed(2);
+          });
+          return " [" + parts.join(" ") + "]";
+        }
+
+        function lowTensConfidence(words) {
+          if (!words) return null;
+          for (const entry of words) {
+            const conf = typeof entry.conf === "number" ? entry.conf : (typeof entry.confidence === "number" ? entry.confidence : null);
+            if (conf !== null && conf < CONFIDENCE_GATE && TENS_WORD_SET.has(String(entry.word).toLowerCase())) {
+              return { word: entry.word, conf };
+            }
+          }
+          return null;
+        }
+
+        function handleWords(raw, words) {
           const transcript = raw.trim();
           if (!transcript) return;
           const value = parseReadingWords(transcript, state.negative);
+          const suffix = confidenceSuffix(words);
           if (value === null) {
+            els.voiceReadout.textContent = "Last heard: \"" + transcript + "\" → rejected (not a number)" + suffix;
             handleReject();
             return;
           }
+          const gated = els.expConf.value === "gate" ? lowTensConfidence(words) : null;
+          if (gated) {
+            els.voiceReadout.textContent = "Last heard: \"" + transcript + "\" → " + value + " rejected (low confidence on \"" + gated.word + "\": " + gated.conf.toFixed(2) + ")" + suffix;
+            handleReject();
+            return;
+          }
+          els.voiceReadout.textContent = "Last heard: \"" + transcript + "\" → " + value + " (saved)" + suffix;
+          state.savedCount += 1;
+          renderCounts();
           applyReading(value);
         }
 
@@ -1009,6 +1153,7 @@
           renderDisplay();
           renderFocus();
           renderVoice();
+          renderCounts();
         }
 
         init();
