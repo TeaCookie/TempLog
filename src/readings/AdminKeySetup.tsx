@@ -129,6 +129,8 @@ function envelopeHasWrapFor(envelope: EncryptedSession, managerIdentityId: strin
 export type AdminKeyContext = {
   privateKeyPem: string;
   managerIdentityId?: string;
+  /** Issue #188: designated-owner flag for owner-only controls (e.g. the migration rewrap button in AdminReadings). */
+  isOwner?: boolean;
   onLock: () => void;
   keyPage: React.ReactNode;
   /** Issue #144: sign and publish the next manager-directory version (owner only; no-op without the signing key). */
@@ -1011,6 +1013,7 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
     const managerContext: AdminKeyContext = {
       privateKeyPem,
       managerIdentityId: storedKey?.managerIdentityId,
+      isOwner: isOwner || storedKey?.isOwner === true,
       onLock: lockKey,
       keyPage,
       onManagerDirectoryChanged: republishManagerDirectory,

@@ -8,7 +8,9 @@ import {
 import {
   PRINT_MAX_HOUR_SLOTS,
   PRINT_ROWS_PER_PAGE,
+  SECTION_NAME_MIN_FONT_PT,
   buildPrintDocumentHtml,
+  fitSectionName,
   printHourSlots,
 } from './print-document.js';
 import { localDayHourSlots } from './day-graph.js';
@@ -141,6 +143,27 @@ test('print document is standalone with tight print styling and theme colours', 
   assert.ok(!/https?:\/\//.test(html), 'no external assets');
 });
 
+test('print document forces exact background colours so PDF keeps voided grey (#189)', () => {
+  const { grids } = gridsWithSessions();
+  const html = buildPrintDocumentHtml(grids);
+  assert.ok(html.includes('-webkit-print-color-adjust: exact;'), 'webkit-prefixed exact colour adjustment present');
+  assert.ok(html.includes('print-color-adjust: exact;'), 'standard exact colour adjustment present');
+  // Browsers strip backgrounds in print/PDF unless exact is set:
+  // each background-carrying rule must opt in, not just .is-voided.
+  for (const [selector, pattern] of [
+    ['.hour-head', /\.hour-head \{[^}]*-webkit-print-color-adjust: exact; print-color-adjust: exact; \}/],
+    ['.sub-temp', /\.sub-temp \{[^}]*-webkit-print-color-adjust: exact; print-color-adjust: exact; \}/],
+    ['.sub-product', /\.sub-product \{[^}]*-webkit-print-color-adjust: exact; print-color-adjust: exact; \}/],
+    ['.row-label', /\.row-label \{[^}]*-webkit-print-color-adjust: exact; print-color-adjust: exact; \}/],
+    ['.is-empty', /\.is-empty \{[^}]*-webkit-print-color-adjust: exact; print-color-adjust: exact; \}/],
+    ['.is-voided', /\.is-voided \{[^}]*-webkit-print-color-adjust: exact; print-color-adjust: exact; \}/],
+    ['.is-empty.is-voided', /\.is-empty\.is-voided \{[^}]*-webkit-print-color-adjust: exact; print-color-adjust: exact; \}/],
+  ] as const) {
+    assert.match(html, pattern, `${selector} keeps its background in PDF output`);
+  }
+  assert.ok(html.includes('background-color: #bfc9d4'), 'voided grey unchanged');
+});
+
 test('print document renders section names, faded voids and crossed-out empties, and escapes labels', () => {
   const { grids } = gridsWithSessions();
   const html = buildPrintDocumentHtml(grids);
@@ -148,7 +171,10 @@ test('print document renders section names, faded voids and crossed-out empties,
   assert.ok(!html.includes('section-label'), 'no separate section column');
   assert.ok(html.includes('section-name-cell is-named'), 'named section gets an outside bracket cell');
   assert.ok(html.includes('border-left: 3px solid #0f766e'), 'bracket spine and arms are thick teal');
-  assert.ok(html.includes('>Freezer &lt;A&gt;</span>'), 'layout section name renders as the section name (escaped)');
+  // One-row segment (21px minus padding): the name cannot fit even
+  // at the 6pt floor, so it truncates instead of overflowing (#186).
+  assert.ok(html.includes('font-size:6pt">Fr…</span>'), 'over-long name on a one-row segment truncates at 6pt');
+  assert.ok(!html.includes('Freezer &lt;A&gt;</span>'), 'truncated name is not printed whole');
   assert.ok(!html.includes('<span>Freezer <A></span>'), 'raw section name absent');
   assert.ok(html.includes('.row-head { text-align: right'), 'Row header right-aligned with the labels');
   assert.ok(html.includes('text-align: right'), 'row labels are right-aligned');
@@ -232,9 +258,74 @@ test('print document omits not-entered rows, keeps gap rows unnamed, and shows n
   const html = buildPrintDocumentHtml(grids);
   assert.ok(html.includes('<th class="row-label" scope="row">1</th>'), 'entered section row renders');
   assert.ok(html.includes('<th class="row-label" scope="row">3</th>'), 'gap row with data still renders (not dropped)');
-  assert.ok(html.includes('>Freezer</span>'), 'layout section name renders for its row');
+  assert.ok(html.includes('font-size:6pt">Fr…</span>'),
+    'layout section name renders truncated to its one-row segment (#186)');
   assert.ok(!html.includes('<th class="row-label" scope="row">2</th>'), 'row with nothing entered is omitted');
   assert.ok(!html.includes('Unassigned'), 'no unassigned band row');
   assert.equal(html.split('section-name-cell is-named').length - 1, 1,
     'only the Freezer segment is named (gap segment stays unnamed)');
+});
+
+function gridsWithSectionName(name: string, rowCount: number) {
+  const namedLayout: LayoutVersion = {
+    version: 2,
+    layoutVersion: 1,
+    effectiveFrom: '2026-12-01T00:00:00.000Z',
+    unitTypes: printUnitTypes,
+    sections: [{ name, fromRow: 1, toRow: rowCount, unitTypeId: 'freezer-type' }],
+  };
+  const slot = localDayHourSlots(DAY)[12];
+  return buildDayGrids([
+    session('s1', slot, Array.from({ length: rowCount }, (_, index) => ({
+      number: index + 1,
+      temp: [valueAt(-16, slot)],
+      product: [] as CellChange[],
+    }))),
+  ], [namedLayout], { fromDay: DAY, toDay: DAY }, { nowMs: NOW });
+}
+
+test('fitSectionName leaves short names at the normal size (#186)', () => {
+  assert.deepEqual(fitSectionName('Freezer', 5), { text: 'Freezer', fontSizePt: 11 });
+  assert.deepEqual(fitSectionName('', 1), { text: '', fontSizePt: 11 });
+});
+
+test('fitSectionName shrinks a long name to fit its segment, floor 6pt (#186)', () => {
+  assert.equal(SECTION_NAME_MIN_FONT_PT, 6);
+  const shrunk = fitSectionName('ABCDEFGHIJKLMNOPQR', 5);
+  assert.equal(shrunk.text, 'ABCDEFGHIJKLMNOPQR', 'name still fits whole once shrunk');
+  assert.ok(shrunk.fontSizePt < 11 && shrunk.fontSizePt >= SECTION_NAME_MIN_FONT_PT,
+    'font shrinks below normal but not under the floor');
+  assert.equal(shrunk.fontSizePt, 7);
+});
+
+test('fitSectionName truncates at 6pt when the name still does not fit (#186)', () => {
+  const truncated = fitSectionName('A'.repeat(40), 2);
+  assert.equal(truncated.fontSizePt, SECTION_NAME_MIN_FONT_PT);
+  assert.equal(truncated.text, 'AAAAAA…');
+  assert.ok(truncated.text.endsWith('…'), 'truncation is marked with an ellipsis');
+});
+
+test('print document emits shrunk/truncated section names per segment (#186)', () => {
+  const shortHtml = buildPrintDocumentHtml(gridsWithSectionName('Freezer', 5));
+  assert.ok(shortHtml.includes('<span>Freezer</span>'), 'short name unchanged at normal size');
+  assert.ok(!shortHtml.includes('style="font-size:'), 'no shrink style on a fitting name');
+
+  const shrunkHtml = buildPrintDocumentHtml(gridsWithSectionName('ABCDEFGHIJKLMNOPQR', 5));
+  assert.ok(shrunkHtml.includes('rowspan="5"'), 'segment spans its five rows');
+  assert.ok(shrunkHtml.includes('style="font-size:7pt">ABCDEFGHIJKLMNOPQR</span>'),
+    'long name shrinks to fit the five-row segment');
+
+  const longName = 'A'.repeat(40);
+  const truncatedHtml = buildPrintDocumentHtml(gridsWithSectionName(longName, 2));
+  assert.ok(truncatedHtml.includes('style="font-size:6pt">AAAAAA…</span>'),
+    'name that cannot fit at 6pt truncates on a two-row segment');
+  assert.ok(!truncatedHtml.includes(longName), 'full over-long name never prints');
+
+  // The same name fits the 28-row first page at full size but
+  // truncates on the 2-row continuation segment: fit is per segment.
+  const paginatedHtml = buildPrintDocumentHtml(gridsWithSectionName('ABCDEFGHIJKLMNOPQR', 30));
+  assert.ok(paginatedHtml.includes('<span>ABCDEFGHIJKLMNOPQR</span>'),
+    'first-page segment keeps the full name at normal size');
+  assert.ok(paginatedHtml.includes('style="font-size:6pt">ABCDEF…</span>'),
+    'continuation segment truncates the same name');
 });

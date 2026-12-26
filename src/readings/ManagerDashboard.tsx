@@ -5,10 +5,12 @@ import { AdminLayouts } from './AdminLayouts';
 import { AdminReadings } from './AdminReadings';
 import { HistoryGraph } from './HistoryGraph';
 import { ManagerRecorders } from './ManagerRecorders';
+import { ReadingForm } from './ReadingForm';
 import { useSharedSessions } from './shared-sessions';
 
 const MANAGER_PAGES = [
   { id: 'sessions', label: 'Sessions' },
+  { id: 'live-session', label: 'Live session' },
   { id: 'history', label: 'History graph' },
   { id: 'layouts', label: 'Layouts' },
   { id: 'recorders', label: 'Recorders' },
@@ -35,6 +37,8 @@ function pageFromHash(): ManagerPageId {
 export function ManagerDashboard(props: {
   privateKeyPem: string;
   managerIdentityId?: string;
+  /** Issue #188: designated-owner flag forwarded to owner-only controls in AdminReadings. */
+  isOwner?: boolean;
   onLock: () => void;
   keyPage: React.ReactNode;
   /** Issue #144: republish the signed manager directory after a key reset or manager delete. */
@@ -76,8 +80,14 @@ export function ManagerDashboard(props: {
           <AdminReadings
             privateKeyPem={props.privateKeyPem}
             managerIdentityId={props.managerIdentityId}
+            isOwner={props.isOwner}
             sharedSessions={sharedSessions}
           />
+        )}
+        {page === 'live-session' && (
+          <div className="page-narrow">
+            <ReadingForm requireKeyVerification />
+          </div>
         )}
         {page === 'history' && (
           <HistoryGraph privateKeyPem={props.privateKeyPem} managerIdentityId={props.managerIdentityId} sharedSessions={sharedSessions} />

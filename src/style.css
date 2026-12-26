@@ -1014,17 +1014,6 @@ button[type="submit"]:hover:not(:disabled) {
   border-radius: 0.4rem;
 }
 
-.hourly-gap {
-  color: var(--danger);
-  font-weight: 700;
-}
-
-.hourly-backfilled {
-  background: var(--accent-soft);
-  border-radius: 0.3rem;
-  padding: 0.1rem 0.3rem;
-}
-
 .backfill-form {
   display: grid;
   gap: 0.65rem;
@@ -1200,11 +1189,6 @@ button[type="submit"]:hover:not(:disabled) {
 
 .backfill-section {
   margin-top: 1rem;
-}
-
-.day-graph-note {
-  color: var(--muted);
-  font-style: italic;
 }
 
 .export-dropdown {
@@ -1591,9 +1575,23 @@ button[type="submit"]:hover:not(:disabled) {
   position: sticky;
   left: 0;
   z-index: 2;
+  overflow: hidden;
   background: #f4f7f9;
   color: var(--muted);
   font-size: 0.78rem;
+}
+
+/* First row of a named section (#190): thicker top divider across the
+   full width, sticky row header included. The print grid's
+   `.section-start` is the paper equivalent. */
+.manager-grid-table tr.manager-grid-section-start th,
+.manager-grid-table tr.manager-grid-section-start td {
+  border-top: 3px solid var(--brand);
+}
+
+.manager-grid-table tbody th[data-section-header][tabindex]:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: -3px;
 }
 
 .manager-grid-table .manager-grid-cell {
@@ -1702,6 +1700,25 @@ button[type="submit"]:hover:not(:disabled) {
   border-radius: 0.55rem;
   background: #fff;
   box-shadow: 0 12px 36px #17203333;
+}
+
+/* Section-name popup (#190): visual-only label for the row header
+   (the full name also lives in the header's aria-label/title). */
+.manager-grid-section-popup {
+  position: fixed;
+  z-index: 20;
+  max-width: min(25rem, calc(100vw - 2rem));
+  transform: translateY(-50%);
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 0.45rem;
+  background: #fff;
+  box-shadow: 0 12px 36px #17203333;
+  color: var(--ink);
+  font-size: 0.9rem;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  pointer-events: none;
 }
 
 .manager-grid-popup-header,

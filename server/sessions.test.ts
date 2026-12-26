@@ -423,8 +423,84 @@ test('server creation assigns the UTC slot and deadline and resumes drafts', asy
   });
   assert.equal(invalid.status, 400);
 
+  // #184: a manager (the owner carries this role too) can start their own
+  // live session for the same slot — per-(account, hour slot) uniqueness
+  // keeps it a separate session from the recorder's.
   const manager = await login('manager@example.test', 'manager-password');
-  assert.equal((await createSession(manager, deviceA)).status, 403);
+  const managerCreated = await createSession(manager, deviceA);
+  assert.equal(managerCreated.status, 201);
+  const managerBody = await managerCreated.json() as { resumed: boolean; session: { id: string; hourSlot: string } };
+  assert.equal(managerBody.resumed, false);
+  assert.equal(managerBody.session.hourSlot, '2026-12-07T12:00:00.000Z');
+  assert.notEqual(managerBody.session.id, currentSessionId);
+});
+
+test('manager drives their own live session end to end; cross-account writes stay refused (#184)', async () => {
+  await setClock('2026-12-07T12:34:56.000Z');
+  const managerToken = await login('manager2@example.test', 'manager2-password');
+  const recorderToken = await login('recorder@example.test', 'recorder-password');
+
+  // Frozen-contract mount: manager create succeeds for the current slot.
+  const created = await frozenCreate(managerToken, { hourSlotUtc: '2026-12-07T12:00:00.000Z' });
+  assert.equal(created.status, 201);
+  const createdBody = await created.json() as { resumed: boolean; id: string; hourSlotUtc: string; deadline: string };
+  assert.equal(createdBody.resumed, false);
+  assert.equal(createdBody.hourSlotUtc, '2026-12-07T12:00:00.000Z');
+  assert.equal(createdBody.deadline, '2026-12-07T14:00:00.000Z');
+  const managerSessionId = createdBody.id;
+
+  // Legacy mount resumes the same manager session for the slot.
+  const resumed = await createSession(managerToken, deviceA);
+  assert.equal(resumed.status, 200);
+  const resumedBody = await resumed.json() as { resumed: boolean; session: { id: string } };
+  assert.equal(resumedBody.resumed, true);
+  assert.equal(resumedBody.session.id, managerSessionId);
+
+  // Previous-hour live start works for a manager too.
+  const previous = await createSession(managerToken, deviceA, true);
+  assert.equal(previous.status, 201);
+  const previousBody = await previous.json() as { session: { id: string; hourSlot: string } };
+  assert.equal(previousBody.session.hourSlot, '2026-12-07T11:00:00.000Z');
+  assert.notEqual(previousBody.session.id, managerSessionId);
+
+  const draft = (token: string, sessionId: string, version: number, character: string) => fetch(`${baseUrl}/api/sessions/${sessionId}/draft`, {
+    method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId: deviceA, snapshotVersion: version, envelope: envelope(character) }),
+  });
+  // Cross-account writes are refused: handlers bind sessions to the caller.
+  assert.equal((await draft(recorderToken, managerSessionId, 1, 'A')).status, 404);
+  assert.equal((await draft(managerToken, currentSessionId, 1, 'A')).status, 404);
+
+  const putDraft = await draft(managerToken, managerSessionId, 1, 'A');
+  assert.equal(putDraft.status, 200);
+  assert.equal((await putDraft.json() as Record<string, unknown>).ack, 'draft');
+
+  const state = await fetch(`${baseUrl}/api/sessions/${managerSessionId}/state?deviceId=${deviceA}`, {
+    headers: { Authorization: `Bearer ${managerToken}` },
+  });
+  assert.equal(state.status, 200);
+  assert.equal((await state.json() as { snapshotVersion: number }).snapshotVersion, 1);
+
+  const finalize = await fetch(`${baseUrl}/api/sessions/${managerSessionId}/finalize`, {
+    method: 'POST', headers: { Authorization: `Bearer ${managerToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId: deviceA, snapshotVersion: 2, envelope: envelope('B') }),
+  });
+  assert.equal(finalize.status, 200);
+  const finalizeBody = await finalize.json() as Record<string, unknown>;
+  assert.equal(finalizeBody.recordingStatus, 'finalized');
+  assert.equal(finalizeBody.finalizationReason, 'finish');
+
+  const syncComplete = await fetch(`${baseUrl}/api/sessions/${managerSessionId}/sync-complete`, {
+    method: 'POST', headers: { Authorization: `Bearer ${managerToken}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ deviceId: deviceA }),
+  });
+  assert.equal(syncComplete.status, 200);
+  assert.equal((await syncComplete.json() as Record<string, unknown>).syncCompleteAck, true);
+
+  // Recorder create is unchanged: the recorder resumes their own draft.
+  const recorderResumed = await createSession(recorderToken, deviceA);
+  assert.equal(recorderResumed.status, 200);
+  assert.equal((await recorderResumed.json() as { session: { id: string } }).session.id, currentSessionId);
 });
 
 test('snapshot versions guard drafts; finalize and sync-complete are independent', async () => {
