@@ -31,13 +31,16 @@ export function sectionStartRows(sectionNames: readonly (string | null)[]): Set<
 export type PopupAnchorRect = { left: number; top: number; width: number; height: number };
 
 /**
- * Center position for the section-name popup anchored just right of
- * its row header, clamped fully inside the viewport with the same
- * inset math as the cell-details popup (`showCellPopup`): the center
- * stays between `inset` and `viewport - inset` on both axes, where
- * the inset is half the popup size plus 16px (capped at half the
- * viewport). The popup element itself is centered on the returned
- * point (translate(-50%, -50%)).
+ * Position for the section-name popup anchored just right of its row
+ * header. `left` is the popup element's left edge (the element is
+ * only vertically centered, via CSS translateY(-50%)): it sits 8px
+ * right of the header unless that would push a max-width popup past
+ * the viewport's right edge, in which case it shifts left — possibly
+ * overlapping the row column on narrow screens — while staying fully
+ * inside the viewport. `top` is the vertical center, clamped with
+ * the same inset math as the cell-details popup (`showCellPopup`).
+ * Width/height are the popup's maximum size; the rendered element
+ * may be narrower for short section names.
  */
 export function clampSectionPopupPosition(
   rect: PopupAnchorRect,
@@ -48,12 +51,12 @@ export function clampSectionPopupPosition(
 ): { left: number; top: number } {
   const width = Math.max(0, viewportWidth);
   const height = Math.max(0, viewportHeight);
-  const horizontalInset = Math.min(width / 2, Math.max(0, popupWidth) / 2 + 16);
   const verticalInset = Math.min(height / 2, Math.max(0, popupHeight) / 2 + 16);
-  const idealLeft = rect.left + rect.width + 8 + Math.max(0, popupWidth) / 2;
+  const desiredLeft = rect.left + rect.width + 8;
+  const maxLeft = Math.max(16, width - Math.max(0, popupWidth) - 16);
   const centerY = rect.top + rect.height / 2;
   return {
-    left: Math.max(horizontalInset, Math.min(width - horizontalInset, idealLeft)),
+    left: Math.min(Math.max(desiredLeft, 16), maxLeft),
     top: Math.max(verticalInset, Math.min(height - verticalInset, centerY)),
   };
 }
