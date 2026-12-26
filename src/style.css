@@ -1014,17 +1014,6 @@ button[type="submit"]:hover:not(:disabled) {
   border-radius: 0.4rem;
 }
 
-.hourly-gap {
-  color: var(--danger);
-  font-weight: 700;
-}
-
-.hourly-backfilled {
-  background: var(--accent-soft);
-  border-radius: 0.3rem;
-  padding: 0.1rem 0.3rem;
-}
-
 .backfill-form {
   display: grid;
   gap: 0.65rem;
@@ -1200,11 +1189,6 @@ button[type="submit"]:hover:not(:disabled) {
 
 .backfill-section {
   margin-top: 1rem;
-}
-
-.day-graph-note {
-  color: var(--muted);
-  font-style: italic;
 }
 
 .export-dropdown {
