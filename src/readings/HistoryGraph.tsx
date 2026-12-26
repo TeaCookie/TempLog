@@ -161,11 +161,6 @@ function HistoryMiniChart({ series, thresholds, range }: {
   const line = (run: GraphPoint[], color: string, key: string) => run.length === 1
     ? <circle key={key} cx={x(run[0].tMs)} cy={y(run[0].value as number)} r={1.8} fill={color} />
     : <polyline key={key} fill="none" stroke={color} strokeWidth={1} strokeLinejoin="round" points={run.map(point => `${x(point.tMs).toFixed(1)},${y(point.value as number).toFixed(1)}`).join(' ')} />;
-  const excursionDots = (points: readonly GraphPoint[], threshold: number | null, keyPrefix: string) => threshold === null ? [] : points.flatMap((point, index) => (
-    point.kind === 'value' && point.value !== null && point.value > threshold
-      ? <circle key={`${keyPrefix}-exc-${index}`} cx={x(point.tMs)} cy={y(point.value)} r={2} fill={THRESHOLD_COLOR} />
-      : []
-  ));
   const voidedDots = (points: readonly GraphPoint[], color: string, keyPrefix: string) => points.flatMap((point, index) => (
     point.kind === 'voided' && point.value !== null
       ? <circle key={`${keyPrefix}-void-${index}`} cx={x(point.tMs)} cy={clampedY(point.value)} r={1.8} fill={color} opacity={0.3} />
@@ -178,8 +173,6 @@ function HistoryMiniChart({ series, thresholds, range }: {
       {thresholds.productMax !== null && <line x1={MINI_PAD.left} x2={MINI_WIDTH - MINI_PAD.right} y1={y(thresholds.productMax)} y2={y(thresholds.productMax)} stroke={PRODUCT_COLOR} strokeWidth={1.2} strokeDasharray="2 3" strokeLinecap="round" opacity={0.75} />}
       {tempRuns.map((run, index) => line(run, TEMP_COLOR, `mini-temp-${index}`))}
       {productRuns.map((run, index) => line(run, PRODUCT_COLOR, `mini-product-${index}`))}
-      {excursionDots(series.temp.points, thresholds.tempMax, 'temp')}
-      {excursionDots(series.product.points, thresholds.productMax, 'product')}
       {voidedDots(series.temp.points, TEMP_COLOR, 'temp')}
       {voidedDots(series.product.points, PRODUCT_COLOR, 'product')}
       <text x={2} y={MINI_PAD.top + 3} fontSize={9} fill="#536178">{bounds.max.toFixed(0)}°</text>

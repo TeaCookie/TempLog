@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import {
   HOUR_MS,
@@ -354,4 +355,40 @@ test('a full 90-day sample builds hourly and exact series without exceeding slot
   assert.equal(exact.temp.counted, totalSlots - gaps - voidedSlots);
   assert.equal(exact.temp.voided, voidedSlots);
   assert.equal(exact.product.empty, hourly.product.empty);
+});
+
+test('History mini charts draw no per-point excursion dots; limits, counts, detail shading, and legend stay honest', () => {
+  const source = readFileSync(new URL('./HistoryGraph.tsx', import.meta.url), 'utf8');
+  const miniStart = source.indexOf('function HistoryMiniChart');
+  const detailStart = source.indexOf('function HistoryDetailChart');
+  assert.ok(miniStart >= 0 && detailStart > miniStart, 'mini and detail chart components located');
+  const mini = source.slice(miniStart, detailStart);
+
+  // #185: no red per-point excursion dots on the mini (sparkline) charts.
+  assert.doesNotMatch(mini, /excursionDots/, 'mini chart must not build per-point excursion dots');
+  assert.doesNotMatch(mini, /-exc-/, 'mini chart must not render excursion-dot circles');
+  assert.doesNotMatch(mini, /fill=\{THRESHOLD_COLOR\}/, 'mini chart must not fill dots with the threshold colour');
+
+  // Dashed upper-limit lines and faded voided dots stay on the mini charts.
+  assert.match(mini, /thresholds\.tempMax !== null/);
+  assert.match(mini, /thresholds\.productMax !== null/);
+  assert.match(mini, /strokeDasharray="2 3"/);
+  assert.match(mini, /voidedDots/);
+
+  // Detail chart keeps its red above-limit shading.
+  const detail = source.slice(detailStart);
+  assert.match(detail, /aboveThresholdAreas/);
+  assert.match(detail, /fill=\{THRESHOLD_COLOR\}/);
+
+  // Excursion counts stay in the ranked/card text.
+  assert.match(source, /points above limit/);
+  assert.match(source, /\$\{rank\.excursions\} over/);
+
+  // The legend describes the detail chart shading; it must not claim
+  // red excursion dots (which the mini charts no longer draw).
+  const legendStart = source.indexOf('history-legend');
+  assert.ok(legendStart >= 0, 'chart legend located');
+  const legend = source.slice(legendStart, legendStart + 800);
+  assert.doesNotMatch(legend, /red dot/i, 'legend must not claim red excursion dots');
+  assert.match(legend, /red shading is above the limit/);
 });
