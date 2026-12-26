@@ -10,7 +10,7 @@ import {
 } from './voiding';
 import { countOutOfRangeReadings, highlightForRow } from './unit-types';
 import { resolveRowSection, type LayoutVersion } from './layouts';
-import { selectionRectangle, shouldStartCellDrag, type CellCoordinate } from './manager-readings-table';
+import { clampSectionPopupPosition, sectionStartRows, selectionRectangle, shouldStartCellDrag, type CellCoordinate } from './manager-readings-table';
 import { localDayKey } from './day-graph';
 
 export type ManagerTableSession = {
@@ -47,9 +47,15 @@ const cellId = (sessionId: string, row: number, field: ReadingField) => `${sessi
 export function ManagerReadingsTable(props: Props) {
   const [selected, setSelected] = React.useState<Set<string>>(new Set());
   const [popup, setPopup] = React.useState<{ key: string; left: number; top: number } | null>(null);
+  // Section-name popup (#190): row header shows the number only; the
+  // full name appears here on hover/tap/focus of a section header.
+  const [sectionPopup, setSectionPopup] = React.useState<{ row: number; name: string; left: number; top: number } | null>(null);
   const cellElements = React.useRef(new Map<string, HTMLButtonElement>());
   const gesture = React.useRef<{ pointerId: number; start: CellCoordinate; x: number; y: number; dragging: boolean; additive: boolean } | null>(null);
   const scrollRef = React.useRef<HTMLDivElement>(null);
+  // Last pointer type on a section header, so a touch tap (which also
+  // focuses the header) toggles instead of double-showing/hiding.
+  const sectionPointer = React.useRef<{ type: string; at: number } | null>(null);
 
   const sessions = React.useMemo(() => props.sessions.filter(session => localDayKey(session.record.hourSlot) === props.day).sort((a, b) =>
     a.record.hourSlot.localeCompare(b.record.hourSlot) || a.record.id.localeCompare(b.record.id),
@@ -145,6 +151,18 @@ export function ManagerReadingsTable(props: Props) {
     setPopup({ key, left, top });
   }
 
+  function showSectionPopup(rowNumber: number, sectionName: string, anchor: HTMLElement) {
+    const rect = anchor.getBoundingClientRect();
+    const popupWidth = Math.min(400, Math.max(0, window.innerWidth - 32));
+    const popupHeight = 96;
+    const { left, top } = clampSectionPopupPosition(rect, window.innerWidth, window.innerHeight, popupWidth, popupHeight);
+    setSectionPopup({ row: rowNumber, name: sectionName, left, top });
+  }
+
+  function hideSectionPopup(rowNumber?: number) {
+    setSectionPopup(current => (current && (rowNumber === undefined || current.row === rowNumber) ? null : current));
+  }
+
   function onPointerDown(event: React.PointerEvent<HTMLDivElement>) {
     const target = (event.target as HTMLElement).closest<HTMLElement>('[data-table-row][data-table-column]');
     if (!target) return;
@@ -217,6 +235,13 @@ export function ManagerReadingsTable(props: Props) {
   const sectionNameForRow = (rowNumber: number, hourSlot: string): string | null =>
     props.layouts?.length ? resolveRowSection(props.layouts, hourSlot, rowNumber)?.sectionName ?? null : null;
   const headerHourSlot = sessions[sessions.length - 1]?.record.hourSlot;
+  // Section per row for the row headers/dividers (#190), resolved at
+  // the header hour like the inline name used to be. Index 0 = row 1.
+  const rowSections = React.useMemo(
+    () => Array.from({ length: 50 }, (_, index) => (headerHourSlot ? sectionNameForRow(index + 1, headerHourSlot) : null)),
+    [headerHourSlot, props.layouts],
+  );
+  const sectionStarts = React.useMemo(() => sectionStartRows(rowSections), [rowSections]);
   const popupSession = popup ? selectedItems.find(item => item.key === popup.key)?.session : undefined;
   const popupItem = popup ? selectedItems.find(item => item.key === popup.key) : undefined;
   const popupRow = popupItem?.session.payload.rows.find(row => row.number === popupItem.row);
@@ -229,18 +254,41 @@ export function ManagerReadingsTable(props: Props) {
   React.useEffect(() => {
     setSelected(new Set());
     setPopup(null);
+    setSectionPopup(null);
   }, [props.day, props.sessions]);
+
+  // Tap/press elsewhere dismisses the section popup (#190). Header
+  // presses are handled by the header itself (hover/tap/focus), so
+  // they are ignored here; Escape is covered too when focus has
+  // already left the grid section.
+  React.useEffect(() => {
+    if (!sectionPopup) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (!(event.target instanceof Element) || !event.target.closest('[data-section-header]')) {
+        setSectionPopup(null);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSectionPopup(null);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [sectionPopup]);
 
   React.useEffect(() => {
     if (popupItem) void props.onAudit(popupItem.session.record.id, popupItem.row, popupItem.field);
   }, [popup?.key]);
 
   return (
-    <section className="manager-readings-grid" aria-label="Readings table" onKeyDown={event => { if (event.key === 'Escape') { gesture.current = null; setSelected(new Set()); setPopup(null); } }}>
+    <section className="manager-readings-grid" aria-label="Readings table" onKeyDown={event => { if (event.key === 'Escape') { gesture.current = null; setSelected(new Set()); setPopup(null); setSectionPopup(null); } }}>
       <div className="manager-grid-controls">
         <label>
           Day
-          <input type="date" value={props.day} onChange={event => { setSelected(new Set()); setPopup(null); props.onDayChange(event.target.value); }} />
+          <input type="date" value={props.day} onChange={event => { setSelected(new Set()); setPopup(null); setSectionPopup(null); props.onDayChange(event.target.value); }} />
         </label>
         <span className="manager-grid-hint">Teal = unit · Amber = product · Click a value to select it · Ctrl/Cmd-click to add · Drag to select a rectangle (both values)</span>
       </div>
@@ -255,7 +303,7 @@ export function ManagerReadingsTable(props: Props) {
         <span aria-live="polite">{selectedItems.length ? `${selectedItems.length} selected` : 'No cells selected'}</span>
         <button type="button" disabled={!toVoid.length || !!props.busyCell} onClick={() => void runVoid(toVoid, true)}>Void selected</button>
         <button type="button" disabled={!toRestore.length || !!props.busyCell} onClick={() => void runVoid(toRestore, false)}>Restore selected</button>
-        <button type="button" disabled={!selected.size} onClick={() => { setSelected(new Set()); setPopup(null); }}>Clear</button>
+        <button type="button" disabled={!selected.size} onClick={() => { setSelected(new Set()); setPopup(null); setSectionPopup(null); }}>Clear</button>
       </div>
       <div
         className="manager-grid-scroll"
@@ -281,9 +329,35 @@ export function ManagerReadingsTable(props: Props) {
             </tr>
           </thead>
           <tbody>
-            {Array.from({ length: 50 }, (_, index) => index + 1).map(rowNumber => (
-              <tr key={rowNumber}>
-                <th scope="row">{rowNumber}{headerHourSlot && sectionNameForRow(rowNumber, headerHourSlot) ? <span className="manager-grid-section">{` · ${sectionNameForRow(rowNumber, headerHourSlot)}`}</span> : null}</th>
+            {Array.from({ length: 50 }, (_, index) => index + 1).map(rowNumber => {
+              const sectionName = rowSections[rowNumber - 1] ?? null;
+              return (
+              <tr key={rowNumber} className={sectionStarts.has(rowNumber) ? 'manager-grid-section-start' : undefined}>
+                <th
+                  scope="row"
+                  aria-label={sectionName ? `Row ${rowNumber} · ${sectionName}` : `Row ${rowNumber}`}
+                  title={sectionName ?? undefined}
+                  tabIndex={sectionName ? 0 : undefined}
+                  data-section-header={sectionName ? rowNumber : undefined}
+                  onPointerDown={sectionName ? event => { sectionPointer.current = { type: event.pointerType, at: Date.now() }; } : undefined}
+                  onMouseEnter={sectionName ? event => showSectionPopup(rowNumber, sectionName, event.currentTarget) : undefined}
+                  onMouseLeave={sectionName ? () => hideSectionPopup(rowNumber) : undefined}
+                  onFocus={sectionName ? event => {
+                    const last = sectionPointer.current;
+                    if (last && last.type !== 'mouse' && Date.now() - last.at < 1000) return;
+                    showSectionPopup(rowNumber, sectionName, event.currentTarget);
+                  } : undefined}
+                  onBlur={sectionName ? () => hideSectionPopup(rowNumber) : undefined}
+                  onClick={sectionName ? event => {
+                    const last = sectionPointer.current;
+                    if (event.detail > 0 && last?.type === 'mouse') {
+                      showSectionPopup(rowNumber, sectionName, event.currentTarget);
+                      return;
+                    }
+                    if (sectionPopup?.row === rowNumber) hideSectionPopup(rowNumber);
+                    else showSectionPopup(rowNumber, sectionName, event.currentTarget);
+                  } : undefined}
+                >{rowNumber}</th>
                 {columns.map(({ key: columnKey, session }, column) => {
                   if (!session) {
                     return <td key={columnKey} className="manager-grid-empty-hour" data-table-row={rowNumber} data-table-column={column} aria-label={`Row ${rowNumber}, ${columnKey}, no upload`}><span>—</span></td>;
@@ -335,7 +409,8 @@ export function ManagerReadingsTable(props: Props) {
                   );
                 })}
               </tr>
-            ))}
+              );
+            })}
           </tbody>
         </table>
       </div>
@@ -376,6 +451,9 @@ export function ManagerReadingsTable(props: Props) {
             )) : <p>No void changes recorded.</p> : <p>Audit history is unavailable. Check the manager status message.</p>}
           </div>
         </div>
+      )}
+      {sectionPopup && (
+        <div className="manager-grid-section-popup" aria-hidden="true" style={{ left: sectionPopup.left, top: sectionPopup.top }}>{sectionPopup.name}</div>
       )}
     </section>
   );
