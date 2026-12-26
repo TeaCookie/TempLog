@@ -143,6 +143,27 @@ test('print document is standalone with tight print styling and theme colours', 
   assert.ok(!/https?:\/\//.test(html), 'no external assets');
 });
 
+test('print document forces exact background colours so PDF keeps voided grey (#189)', () => {
+  const { grids } = gridsWithSessions();
+  const html = buildPrintDocumentHtml(grids);
+  assert.ok(html.includes('-webkit-print-color-adjust: exact;'), 'webkit-prefixed exact colour adjustment present');
+  assert.ok(html.includes('print-color-adjust: exact;'), 'standard exact colour adjustment present');
+  // Browsers strip backgrounds in print/PDF unless exact is set:
+  // each background-carrying rule must opt in, not just .is-voided.
+  for (const [selector, pattern] of [
+    ['.hour-head', /\.hour-head \{[^}]*-webkit-print-color-adjust: exact; print-color-adjust: exact; \}/],
+    ['.sub-temp', /\.sub-temp \{[^}]*-webkit-print-color-adjust: exact; print-color-adjust: exact; \}/],
+    ['.sub-product', /\.sub-product \{[^}]*-webkit-print-color-adjust: exact; print-color-adjust: exact; \}/],
+    ['.row-label', /\.row-label \{[^}]*-webkit-print-color-adjust: exact; print-color-adjust: exact; \}/],
+    ['.is-empty', /\.is-empty \{[^}]*-webkit-print-color-adjust: exact; print-color-adjust: exact; \}/],
+    ['.is-voided', /\.is-voided \{[^}]*-webkit-print-color-adjust: exact; print-color-adjust: exact; \}/],
+    ['.is-empty.is-voided', /\.is-empty\.is-voided \{[^}]*-webkit-print-color-adjust: exact; print-color-adjust: exact; \}/],
+  ] as const) {
+    assert.match(html, pattern, `${selector} keeps its background in PDF output`);
+  }
+  assert.ok(html.includes('background-color: #bfc9d4'), 'voided grey unchanged');
+});
+
 test('print document renders section names, faded voids and crossed-out empties, and escapes labels', () => {
   const { grids } = gridsWithSessions();
   const html = buildPrintDocumentHtml(grids);

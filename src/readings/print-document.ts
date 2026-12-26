@@ -82,6 +82,10 @@ export function printHourSlots(grid: DayGridDay, half: PrintHourHalf = 'first'):
   return rest.length > 0 ? rest : compacted;
 }
 
+// `print-color-adjust: exact` (with the `-webkit-` prefix) on every
+// rule carrying a background: browsers strip background colours and
+// images from print/PDF output by default, which dropped the grey
+// voided cells (#189) even though the on-screen tab showed them.
 const PRINT_CSS = `
 @page { size: Letter landscape; margin: 6mm; }
 * { box-sizing: border-box; }
@@ -99,20 +103,20 @@ th, td { border: 1px solid #d0d7de; padding: 1px; text-align: center; overflow: 
 .section-name-cell { background: transparent; border-right: none; vertical-align: middle; padding: 2px 1px; }
 .section-name-cell.is-named { border-left: 3px solid #0f766e; border-top: 3px solid #0f766e; border-bottom: 3px solid #0f766e; }
 .section-name-cell span { display: inline-block; writing-mode: vertical-rl; transform: rotate(180deg); color: #0f766e; font-weight: 700; overflow: hidden; }
-.hour-head { background: #eef2f5; font-weight: 700; }
-.sub-temp { background: #e6f4f1; color: #0f766e; font-weight: 700; }
-.sub-product { background: #fdf3e3; color: #92400e; font-weight: 700; }
-.row-label { background: #f8fafc; text-align: right; padding-right: 4px; font-weight: 600; }
+.hour-head { background: #eef2f5; font-weight: 700; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.sub-temp { background: #e6f4f1; color: #0f766e; font-weight: 700; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.sub-product { background: #fdf3e3; color: #92400e; font-weight: 700; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.row-label { background: #f8fafc; text-align: right; padding-right: 4px; font-weight: 600; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 .section-start th, .section-start td { border-top: 2px solid #0f766e; }
 .section-end th, .section-end td { border-bottom: 2px solid #0f766e; }
 .cell-temp { color: #0f766e; font-weight: 600; }
 .cell-product { color: #92400e; font-weight: 600; }
-.is-empty { background-image: linear-gradient(to bottom right, transparent calc(50% - 0.5px), #98a2b3 calc(50% - 0.5px), #98a2b3 calc(50% + 0.5px), transparent calc(50% + 0.5px)), linear-gradient(to top right, transparent calc(50% - 0.5px), #98a2b3 calc(50% - 0.5px), #98a2b3 calc(50% + 0.5px), transparent calc(50% + 0.5px)); }
-.is-voided { background-color: #bfc9d4; }
-.is-empty.is-voided { background-image: linear-gradient(to bottom right, transparent calc(50% - 0.5px), #667085 calc(50% - 0.5px), #667085 calc(50% + 0.5px), transparent calc(50% + 0.5px)), linear-gradient(to top right, transparent calc(50% - 0.5px), #667085 calc(50% - 0.5px), #667085 calc(50% + 0.5px), transparent calc(50% + 0.5px)); }
+.is-empty { background-image: linear-gradient(to bottom right, transparent calc(50% - 0.5px), #98a2b3 calc(50% - 0.5px), #98a2b3 calc(50% + 0.5px), transparent calc(50% + 0.5px)), linear-gradient(to top right, transparent calc(50% - 0.5px), #98a2b3 calc(50% - 0.5px), #98a2b3 calc(50% + 0.5px), transparent calc(50% + 0.5px)); -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.is-voided { background-color: #bfc9d4; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.is-empty.is-voided { background-image: linear-gradient(to bottom right, transparent calc(50% - 0.5px), #667085 calc(50% - 0.5px), #667085 calc(50% + 0.5px), transparent calc(50% + 0.5px)), linear-gradient(to top right, transparent calc(50% - 0.5px), #667085 calc(50% - 0.5px), #667085 calc(50% + 0.5px), transparent calc(50% + 0.5px)); -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 .is-missing { color: #c3ccd4; }
 .assignee-table { margin: 0; }
-.assignee-label { background: #f8fafc; text-align: right; padding-right: 4px; font-weight: 600; }
+.assignee-label { background: #f8fafc; text-align: right; padding-right: 4px; font-weight: 600; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 .assignee-cell { height: 42px; }
 `;
 
