@@ -158,6 +158,11 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
     await recordEvent({ actorUid: actor.uid, actorEmail: actor.email, targetUid: actor.uid, action: 'envelope.fetch', outcome });
   }));
   const sessionsRouter = createSessionsRouter(database, requireManagerUser, requireRole(auth, database, 'recorder'), () => clock.now(), {
+    // #184: live-session start/drive accepts managers (owner included —
+    // the owner carries the manager role) and recorders. requireUser already
+    // restricts callers to active manager/recorder accounts; recorder-only
+    // routes inside the sessions router keep their own guards.
+    requireManagerOrRecorder: requireAuthenticatedUser,
     onSessionArrival: async (sessionId) => { await notifyManagerNewUpload(database, sessionId, pushDeps); },
     recordAuditEvent: recordEventBestEffort,
   });

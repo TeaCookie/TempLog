@@ -186,6 +186,10 @@ function sessionJson(row: SessionRow) {
 }
 
 export type SessionsRouterOptions = {
+  // Live-session guard (#184): managers (owner included — the owner's role
+  // is 'manager') and recorders may start and drive their own live session.
+  // Defaults to requireRecorder for direct mounts that pass no override.
+  requireManagerOrRecorder?: RequestHandler;
   // Fired once when a session's first encrypted snapshot is stored, so the
   // push layer can send the #33 new-upload alert. Best effort: failures are
   // logged and never fail the upload.
@@ -197,6 +201,17 @@ export type SessionsRouterOptions = {
 
 export function createSessionsRouter(pool: Pool, requireManager: RequestHandler, requireRecorder: RequestHandler, now: () => Date = () => new Date(), options: SessionsRouterOptions = {}): Router {
   const router = Router();
+  // #184 live-session guard: create/state/draft/finalize/sync-complete run
+  // under this guard. Every handler binds the session to the caller's own
+  // account_uid, so a manager can only drive sessions they started; the
+  // per-(account, hour slot) uniqueness model is unchanged. Backfill
+  // (#145), manager replacement/reverts/voids and the session list stay
+  // requireManager below. Recorder-only by design (unchanged): the single
+  // active recorder device stamp (server/app.ts requireUser) and the
+  // hourly push assignments/reminders (server/push/router.ts, keyed to
+  // recorder_uid); device registration stays manager-only and daily-SMS
+  // validity is enforced by auth verification for both roles.
+  const requireLiveSession: RequestHandler = options.requireManagerOrRecorder ?? requireRecorder;
   let schemaReady: Promise<unknown> | undefined;
   const ensureSchema: RequestHandler = async (_request, response, next) => {
     schemaReady ??= (async () => {
@@ -371,8 +386,9 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
   // purge measured from the hour slot (#35). An expired slot is refused
   // here even if the purge DELETE has not run yet, and an unparsable slot
   // fails closed. There is no fixed 48-hour limit and no upload-only
-  // permission: every write below still passes requireRecorder, which
-  // requires a currently valid daily-SMS sign-in on an active account.
+  // permission: every write below still passes the live-session guard
+  // (requireLiveSession, #184), which requires a currently valid
+  // daily-SMS sign-in on an active account.
   function isExpiredSlot(hourSlot: Date | string, nowDate: Date): boolean {
     try { return isSessionExpired(hourSlot, nowDate); } catch { return true; }
   }
@@ -551,8 +567,8 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
       response.status(503).json({ error: 'Could not start the session' });
     }
   };
-  router.post('/create', requireRecorder, enforceRetention, handleCreate);
-  router.post('/', requireRecorder, enforceRetention, handleCreate);
+  router.post('/create', requireLiveSession, enforceRetention, handleCreate);
+  router.post('/', requireLiveSession, enforceRetention, handleCreate);
 
   // Manager backfill (#145): enter one wholly missed past hour from paper.
   // Manager-only (owner included, recorders refused by requireManager).
@@ -708,7 +724,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
       });
     } catch { response.status(503).json({ error: 'Could not load the session state' }); }
   };
-  router.get('/:id/state', requireRecorder, enforceRetention, handleState);
+  router.get('/:id/state', requireLiveSession, enforceRetention, handleState);
 
   async function storeSnapshot(id: string, accountUid: string, snapshot: NormalizedSnapshot, nowDate: Date): Promise<SessionRow | undefined> {
     const result = await pool.query<SessionRow>(`
@@ -764,7 +780,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
       response.set('Cache-Control', 'no-store').json(draftAckBody(updated));
     } catch { response.status(503).json({ error: 'Could not save the encrypted session draft' }); }
   };
-  router.put('/:id/draft', requireRecorder, enforceRetention, handleDraft);
+  router.put('/:id/draft', requireLiveSession, enforceRetention, handleDraft);
 
   const handleFinalize: RequestHandler = async (request, response) => {
     const id = request.params.id;
@@ -814,7 +830,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
       response.set('Cache-Control', 'no-store').json(finalizeAckBody(row));
     } catch { response.status(503).json({ error: 'Could not finalize the encrypted session' }); }
   };
-  router.post('/:id/finalize', requireRecorder, enforceRetention, handleFinalize);
+  router.post('/:id/finalize', requireLiveSession, enforceRetention, handleFinalize);
 
   const handleSyncComplete: RequestHandler = async (request, response) => {
     const id = request.params.id;
@@ -859,7 +875,7 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
       });
     } catch { response.status(503).json({ error: 'Could not confirm synchronization' }); }
   };
-  router.post('/:id/sync-complete', requireRecorder, enforceRetention, handleSyncComplete);
+  router.post('/:id/sync-complete', requireLiveSession, enforceRetention, handleSyncComplete);
 
   // Manager reverts (#30, spec Section 8.5): a revert rewrites the live
   // session blob, distinct from a void annotation (#72). The manager browser

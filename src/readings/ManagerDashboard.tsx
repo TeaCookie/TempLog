@@ -5,10 +5,12 @@ import { AdminLayouts } from './AdminLayouts';
 import { AdminReadings } from './AdminReadings';
 import { HistoryGraph } from './HistoryGraph';
 import { ManagerRecorders } from './ManagerRecorders';
+import { ReadingForm } from './ReadingForm';
 import { useSharedSessions } from './shared-sessions';
 
 const MANAGER_PAGES = [
   { id: 'sessions', label: 'Sessions' },
+  { id: 'live-session', label: 'Live session' },
   { id: 'history', label: 'History graph' },
   { id: 'layouts', label: 'Layouts' },
   { id: 'recorders', label: 'Recorders' },
@@ -78,6 +80,11 @@ export function ManagerDashboard(props: {
             managerIdentityId={props.managerIdentityId}
             sharedSessions={sharedSessions}
           />
+        )}
+        {page === 'live-session' && (
+          <div className="page-narrow">
+            <ReadingForm requireKeyVerification />
+          </div>
         )}
         {page === 'history' && (
           <HistoryGraph privateKeyPem={props.privateKeyPem} managerIdentityId={props.managerIdentityId} sharedSessions={sharedSessions} />
