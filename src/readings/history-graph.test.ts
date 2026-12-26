@@ -15,6 +15,7 @@ import {
   rankRowSeries,
   seriesValueBounds,
   splitCountedRuns,
+  unitLimitLabelSide,
   type FieldSeries,
   type GraphPoint,
   type GraphSession,
@@ -391,4 +392,23 @@ test('History mini charts draw no per-point excursion dots; limits, counts, deta
   const legend = source.slice(legendStart, legendStart + 800);
   assert.doesNotMatch(legend, /red dot/i, 'legend must not claim red excursion dots');
   assert.match(legend, /red shading is above the limit/);
+});
+
+test('unitLimitLabelSide: unit label moves left only when it would overlap the product label', () => {
+  // Close or equal chart Y positions overlap at the right edge.
+  assert.equal(unitLimitLabelSide(100, 108), 'left');
+  assert.equal(unitLimitLabelSide(108, 100), 'left');
+  assert.equal(unitLimitLabelSide(100, 100), 'left');
+  assert.equal(unitLimitLabelSide(100, 113), 'left');
+  // Apart, or either label absent, the unit label stays on the right.
+  assert.equal(unitLimitLabelSide(100, 114), 'right');
+  assert.equal(unitLimitLabelSide(100, 130), 'right');
+  assert.equal(unitLimitLabelSide(null, 100), 'right');
+  assert.equal(unitLimitLabelSide(100, null), 'right');
+  assert.equal(unitLimitLabelSide(null, null), 'right');
+
+  // The detail chart wires the placement into its threshold labels.
+  const source = readFileSync(new URL('./HistoryGraph.tsx', import.meta.url), 'utf8');
+  const detail = source.slice(source.indexOf('function HistoryDetailChart'));
+  assert.match(detail, /unitLimitLabelSide\(/);
 });

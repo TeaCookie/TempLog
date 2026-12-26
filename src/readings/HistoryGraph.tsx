@@ -9,6 +9,7 @@ import {
   rankRowSeries,
   seriesValueBounds,
   splitCountedRuns,
+  unitLimitLabelSide,
   type FieldSeries,
   type GraphMode,
   type GraphPoint,
@@ -286,12 +287,18 @@ function HistoryDetailChart({ series, thresholds, range }: {
         {renderField(series.temp, tempRuns, thresholds.tempMax, TEMP_COLOR, 'temp', 'Unit temp')}
         {renderField(series.product, productRuns, thresholds.productMax, PRODUCT_COLOR, 'product', 'Product temp')}
         {([
-          { threshold: thresholds.tempMax, color: TEMP_COLOR, label: 'unit limit' },
-          { threshold: thresholds.productMax, color: PRODUCT_COLOR, label: 'product limit' },
-        ]).filter((line): line is { threshold: number; color: string; label: string } => line.threshold !== null).map(line => (
+          {
+            threshold: thresholds.tempMax, color: TEMP_COLOR, label: 'unit limit',
+            side: unitLimitLabelSide(
+              thresholds.tempMax !== null ? y(thresholds.tempMax) : null,
+              thresholds.productMax !== null ? y(thresholds.productMax) : null,
+            ),
+          },
+          { threshold: thresholds.productMax, color: PRODUCT_COLOR, label: 'product limit', side: 'right' as const },
+        ]).filter((line): line is { threshold: number; color: string; label: string; side: 'left' | 'right' } => line.threshold !== null).map(line => (
           <g key={line.label}>
             <line x1={PAD.left} x2={CHART_WIDTH - PAD.right} y1={y(line.threshold)} y2={y(line.threshold)} stroke={line.color} strokeWidth={1.4} strokeDasharray="2 4" strokeLinecap="round" />
-            <text x={CHART_WIDTH - PAD.right - 2} y={y(line.threshold) - 4} fontSize={10} fill={line.color} textAnchor="end">{`${line.label} ${line.threshold} °C`}</text>
+            <text x={line.side === 'left' ? PAD.left + 2 : CHART_WIDTH - PAD.right - 2} y={y(line.threshold) - 4} fontSize={10} fill={line.color} textAnchor={line.side === 'left' ? 'start' : 'end'}>{`${line.label} ${line.threshold} °C`}</text>
           </g>
         ))}
         {markers(series.temp, TEMP_COLOR, 'Unit temp', 'temp')}
