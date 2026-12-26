@@ -20,6 +20,7 @@ import {
   updatePassphraseEnvelope,
   updateRecoveryEnvelope,
   uploadRewrapWraps,
+  IdentityServiceError,
   type KeyEnvelope,
 } from './manager-identities.js';
 
@@ -381,6 +382,22 @@ test('only the designated owner may prepare a rewrap operation', async () => {
       sessionIds: [SESSION_1],
     }),
     (error: unknown) => error instanceof Error && error.message.includes('Only the designated owner'),
+  );
+});
+
+test('a non-owner manager cannot prepare a migration rewrap operation (#188)', async () => {
+  const store = fakeStore();
+  const owner = await createIdentity(store, 'owner-uid', 'A');
+  const second = await createIdentity(store, 'second-uid', 'B');
+  await assert.rejects(
+    prepareRewrapOperation(store.database, 'second-uid', {
+      kind: 'migration',
+      targetManagerIdentityIds: [owner.managerIdentityId, second.managerIdentityId],
+      sessionIds: [SESSION_1],
+    }),
+    (error: unknown) => error instanceof IdentityServiceError
+      && error.status === 403
+      && error.message.includes('Only the designated owner'),
   );
 });
 

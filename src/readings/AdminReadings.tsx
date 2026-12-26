@@ -46,9 +46,11 @@ import { useSharedSessions, type SessionListRecord, type SharedSessions } from '
 
 type EncryptedSessionRecord = SessionListRecord;
 
-export function AdminReadings({ privateKeyPem, managerIdentityId, sharedSessions }: {
+export function AdminReadings({ privateKeyPem, managerIdentityId, isOwner, sharedSessions }: {
   privateKeyPem: string;
   managerIdentityId?: string;
+  /** Issue #188: only the designated owner may run the migration rewrap; defaults to non-owner (hidden/no-op). */
+  isOwner?: boolean;
   /** Dashboard-owned shared dataset (Sessions + History tabs, incl. layouts); falls back to a private store standalone. */
   sharedSessions?: SharedSessions;
 }) {
@@ -158,7 +160,9 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, sharedSessions
 
 
   async function rewrapForAllManagers() {
-    if (!managerIdentityId || rewrapping) return;
+    // Defense in depth (#188): the server also 403s non-owners, but never
+    // start a migration rewrap from a non-owner session.
+    if (!isOwner || !managerIdentityId || rewrapping) return;
     setRewrapping(true);
     setStatus('');
     try {
@@ -227,7 +231,7 @@ export function AdminReadings({ privateKeyPem, managerIdentityId, sharedSessions
         </button>
       </div>
       <PrintExportControls shared={shared} voidsBySession={voidsBySession} />
-      {managerIdentityId && (
+      {isOwner && managerIdentityId && (
         <button type="button" disabled={rewrapping} onClick={() => void rewrapForAllManagers()}>
           {rewrapping ? 'Rewrappingâ€¦' : 'Rewrap retained sessions for all current managers (owner)'}
         </button>
