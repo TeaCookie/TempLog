@@ -8,3 +8,4 @@ same-day sessions.
 - [session-2026-12-12-2-summary.md](session-2026-12-12-2-summary.md) — (2) Overnight workflow run; PRs #91–#98 merged.
 - [session-2026-12-12-3-summary.md](session-2026-12-12-3-summary.md) — (3) Overnight workflow run; PRs #99–#112 stacked on the #21 branch, landing as #113.
 - [session-2026-12-21-summary.md](session-2026-12-21-summary.md) — 2026-12-21 overnight issues run and sequential merges; PRs #150–#154 merged.
+- [session-2026-12-26-summary.md](session-2026-12-26-summary.md) — 2026-12-26 issues #184–#190 filed, overnight run (PRs #191–#196), manual mock testing, held #187 implemented; all landed via PR #197 (merged).
