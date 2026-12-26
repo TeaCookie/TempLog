@@ -13,10 +13,12 @@
 // section name runs vertically in the margin outside the grid's left
 // edge, centered over the section's rows inside a bracket whose arms
 // run into the thicker divider lines at the section boundaries (its
-// row range); rows outside every section print in an unnamed trailing
-// group. Voided readings sit on a grey cell; empty readings are
-// crossed out. Rows with nothing entered in the printed slots are
-// omitted. Backfill provenance is never shown in print/export.
+// row range); a name too long for its page segment shrinks toward
+// 6pt and then truncates (#186). Rows outside every section print
+// in an unnamed trailing group. Voided readings sit on a grey
+// cell; empty readings are crossed out. Rows with nothing entered
+// in the printed slots are omitted. Backfill provenance is never
+// shown in print/export.
 import {
   PROD_SUBCOLUMN_LABEL,
   UNIT_SUBCOLUMN_LABEL,
@@ -34,6 +36,21 @@ const ASSIGNEE_ROW_UNITS = 2;
 
 /** Hour slots that fit one landscape page at 11pt without clipping readings. */
 export const PRINT_MAX_HOUR_SLOTS = 12;
+
+/** Normal (body) print size; section names start here and shrink to fit. */
+export const SECTION_NAME_NORMAL_FONT_PT = 11;
+
+/** Smallest section-name size before the name is truncated instead (#186). */
+export const SECTION_NAME_MIN_FONT_PT = 6;
+
+const SECTION_NAME_FONT_STEP_PT = 0.5;
+const SECTION_NAME_ELLIPSIS = '…';
+/** Grid row height in px (the `height: 21px` on table cells below). */
+const PRINT_ROW_HEIGHT_PX = 21;
+/** Vertical cell padding of `.section-name-cell` (2px top + 2px bottom). */
+const SECTION_NAME_CELL_PADDING_PX = 4;
+/** Average glyph advance off-browser, in em; canvas measurement wins in a browser. */
+const SECTION_NAME_FALLBACK_CHAR_WIDTH_EM = 0.6;
 
 export type PrintHourHalf = 'first' | 'second';
 
@@ -81,7 +98,7 @@ th, td { border: 1px solid #d0d7de; padding: 1px; text-align: center; overflow: 
 .section-name-head { border: none; background: transparent; }
 .section-name-cell { background: transparent; border-right: none; vertical-align: middle; padding: 2px 1px; }
 .section-name-cell.is-named { border-left: 3px solid #0f766e; border-top: 3px solid #0f766e; border-bottom: 3px solid #0f766e; }
-.section-name-cell span { display: inline-block; writing-mode: vertical-rl; transform: rotate(180deg); color: #0f766e; font-weight: 700; }
+.section-name-cell span { display: inline-block; writing-mode: vertical-rl; transform: rotate(180deg); color: #0f766e; font-weight: 700; overflow: hidden; }
 .hour-head { background: #eef2f5; font-weight: 700; }
 .sub-temp { background: #e6f4f1; color: #0f766e; font-weight: 700; }
 .sub-product { background: #fdf3e3; color: #92400e; font-weight: 700; }
@@ -127,6 +144,78 @@ function measureRowLabelsPx(labels: readonly string[]): number | null {
   if (!ctx) return null;
   ctx.font = '600 11pt system-ui, -apple-system, "Segoe UI", sans-serif';
   return labels.reduce((max, label) => Math.max(max, ctx.measureText(label).width), 0);
+}
+
+let sectionNameMeasureContext: CanvasRenderingContext2D | null | undefined;
+
+/**
+ * Rendered width in CSS px of text at a bold print size, measured on
+ * a canvas in the browser (same pattern as `measureRowLabelsPx`).
+ * Off-browser (tests) falls back to a per-character estimate so the
+ * shrink/truncate decision still runs deterministically.
+ */
+function measureSectionNamePx(text: string, fontSizePt: number): number {
+  const characters = [...text];
+  if (characters.length === 0) return 0;
+  if (typeof document !== 'undefined') {
+    sectionNameMeasureContext ??= document.createElement('canvas').getContext('2d');
+    const ctx = sectionNameMeasureContext;
+    if (ctx) {
+      ctx.font = `700 ${fontSizePt}pt system-ui, -apple-system, "Segoe UI", sans-serif`;
+      return ctx.measureText(text).width;
+    }
+  }
+  return characters.length * fontSizePt * (96 / 72) * SECTION_NAME_FALLBACK_CHAR_WIDTH_EM;
+}
+
+function formatFontSizePt(fontSizePt: number): string {
+  return Number.isInteger(fontSizePt) ? String(fontSizePt) : fontSizePt.toFixed(1);
+}
+
+/**
+ * Fit a vertical section name into one page segment (#186): shrink
+ * from the normal 11pt in 0.5pt steps down to a 6pt floor so the
+ * rendered length fits the segment height (segment rows × 21px
+ * minus the cell's vertical padding); at 6pt, truncate with an
+ * ellipsis instead of overflowing. Fit is per segment, since the
+ * name is re-emitted on every page. A name that fits at 11pt is
+ * returned unchanged at the normal size.
+ */
+export function fitSectionName(
+  name: string,
+  segmentRows: number,
+): { text: string; fontSizePt: number } {
+  if (!name) return { text: name, fontSizePt: SECTION_NAME_NORMAL_FONT_PT };
+  const availablePx = Math.max(
+    0,
+    segmentRows * PRINT_ROW_HEIGHT_PX - SECTION_NAME_CELL_PADDING_PX,
+  );
+  const steps = Math.round(
+    (SECTION_NAME_NORMAL_FONT_PT - SECTION_NAME_MIN_FONT_PT) / SECTION_NAME_FONT_STEP_PT,
+  );
+  for (let step = 0; step <= steps; step += 1) {
+    const fontSizePt = SECTION_NAME_NORMAL_FONT_PT - step * SECTION_NAME_FONT_STEP_PT;
+    if (measureSectionNamePx(name, fontSizePt) <= availablePx) {
+      return { text: name, fontSizePt };
+    }
+  }
+  const characters = [...name];
+  let prefixLength = characters.length;
+  while (
+    prefixLength > 0 &&
+    measureSectionNamePx(
+      `${characters.slice(0, prefixLength).join('')}${SECTION_NAME_ELLIPSIS}`,
+      SECTION_NAME_MIN_FONT_PT,
+    ) > availablePx
+  ) {
+    prefixLength -= 1;
+  }
+  const text = prefixLength > 0
+    ? `${characters.slice(0, prefixLength).join('')}${SECTION_NAME_ELLIPSIS}`
+    : measureSectionNamePx(SECTION_NAME_ELLIPSIS, SECTION_NAME_MIN_FONT_PT) <= availablePx
+      ? SECTION_NAME_ELLIPSIS
+      : '';
+  return { text, fontSizePt: SECTION_NAME_MIN_FONT_PT };
 }
 
 function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
@@ -226,7 +315,11 @@ function daySectionHtml(grid: DayGridDay, hourHalf: PrintHourHalf): string {
           segmentLength += 1;
         }
         const namedClass = entry.section.sectionName !== null ? ' is-named' : '';
-        sectionCellHtml = `<td class="section-name-cell${namedClass}" rowspan="${segmentLength}"><span>${escapeHtml(entry.section.sectionName ?? '')}</span></td>`;
+        const fitted = fitSectionName(entry.section.sectionName ?? '', segmentLength);
+        const nameStyle = fitted.fontSizePt < SECTION_NAME_NORMAL_FONT_PT
+          ? ` style="font-size:${formatFontSizePt(fitted.fontSizePt)}pt"`
+          : '';
+        sectionCellHtml = `<td class="section-name-cell${namedClass}" rowspan="${segmentLength}"><span${nameStyle}>${escapeHtml(fitted.text)}</span></td>`;
       }
       return gridRowHtml(entry, sectionCellHtml);
     }));
