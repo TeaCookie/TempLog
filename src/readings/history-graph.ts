@@ -401,6 +401,20 @@ export function seriesValueBounds(...seriesList: readonly FieldSeries[]): { min:
   return voidedMin === Infinity ? null : { min: voidedMin, max: voidedMax };
 }
 
+/** Minimum chart-space gap (px) between the unit/product limit labels before they overlap. */
+const LIMIT_LABEL_MIN_GAP_PX = 14;
+
+/**
+ * Side for the unit-limit label in the detail chart: both limit labels
+ * are right-anchored by default, so when the unit and product limit
+ * lines sit closer than the label height the unit label moves to the
+ * left end of its line instead of colliding with the product label.
+ */
+export function unitLimitLabelSide(unitY: number | null, productY: number | null): 'left' | 'right' {
+  if (unitY === null || productY === null) return 'right';
+  return Math.abs(unitY - productY) < LIMIT_LABEL_MIN_GAP_PX ? 'left' : 'right';
+}
+
 export type DecryptChunkOptions = {
   chunkSize?: number;
   onProgress?: (done: number, total: number) => void;
