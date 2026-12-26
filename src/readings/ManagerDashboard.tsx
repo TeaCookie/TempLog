@@ -35,6 +35,8 @@ function pageFromHash(): ManagerPageId {
 export function ManagerDashboard(props: {
   privateKeyPem: string;
   managerIdentityId?: string;
+  /** Issue #188: designated-owner flag forwarded to owner-only controls in AdminReadings. */
+  isOwner?: boolean;
   onLock: () => void;
   keyPage: React.ReactNode;
   /** Issue #144: republish the signed manager directory after a key reset or manager delete. */
@@ -76,6 +78,7 @@ export function ManagerDashboard(props: {
           <AdminReadings
             privateKeyPem={props.privateKeyPem}
             managerIdentityId={props.managerIdentityId}
+            isOwner={props.isOwner}
             sharedSessions={sharedSessions}
           />
         )}
