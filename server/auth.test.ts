@@ -130,7 +130,7 @@ test('multiple active managers have identical access to encrypted sessions', asy
     assert.deepEqual(await response.json(), { sessions: [] });
   }
 });
-test('active recorders can create encrypted drafts but managers cannot upload them', async () => {
+test("active recorders can create encrypted drafts but managers cannot upload a recorder's draft (#184)", async () => {
   const envelope = { version: 1, wrappedKey: 'A'.repeat(342), iv: 'A'.repeat(16), ciphertext: 'A'.repeat(87_403) };
   const deviceId = '123e4567-e89b-42d3-a456-426614174000';
   const recorder = await login('recorder@example.test', 'recorder-password');
@@ -165,7 +165,10 @@ test('active recorders can create encrypted drafts but managers cannot upload th
   const forbidden = await fetch(`${baseUrl}/api/sessions/123e4567-e89b-42d3-a456-426614174001/draft`, {
     method: 'PUT', headers: { Authorization: `Bearer ${manager}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ deviceId, snapshotVersion: 1, envelope }),
   });
-  assert.equal(forbidden.status, 403);
+  // #184: managers may drive their own live sessions, but a recorder's
+  // session is bound to the recorder account, so a manager upload to it is
+  // refused as not found (ownership binding, not the role guard).
+  assert.equal(forbidden.status, 404);
 });
 test('unknown and disabled accounts cannot upload encrypted sessions', async () => {
   const envelope = { version: 1, wrappedKey: 'A'.repeat(342), iv: 'A'.repeat(16), ciphertext: 'A'.repeat(87_403) };

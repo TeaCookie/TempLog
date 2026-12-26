@@ -340,6 +340,7 @@ test('session API assigns slots, resumes drafts, and guards snapshot versions', 
   const account = 'recorder2@example.test';
   const deviceA = '123e4567-e89b-42d3-a456-426614174100';
   const deviceB = '123e4567-e89b-42d3-a456-426614174101';
+  let managerSessionId: string | undefined;
   const envelope = (character: string) => ({
     version: 1, wrappedKey: 'W'.repeat(342), iv: 'I'.repeat(16), ciphertext: character.repeat(87_403),
   });
@@ -396,10 +397,25 @@ test('session API assigns slots, resumes drafts, and guards snapshot versions', 
       headers: headers(token), data: { deviceId: deviceA, previousHour: 'yes' },
     });
     expect(invalid.status()).toBe(400);
+    // #184: managers (owner included) can start their own live session.
+    // Per-(account, hour slot) uniqueness keeps it separate from the
+    // recorder's session for the same slot.
     const managerCreate = await request.post('/api/readings/sessions/create', {
       headers: headers(managerToken), data: { deviceId: deviceA },
     });
-    expect(managerCreate.status()).toBe(403);
+    expect(managerCreate.status()).toBe(201);
+    const managerBody = await managerCreate.json();
+    expect(managerBody.resumed).toBe(false);
+    expect(managerBody.session.id).not.toBe(sessionId);
+    expect(managerBody.session.hourSlot).toBe(createdBody.session.hourSlot);
+    managerSessionId = managerBody.session.id as string;
+    // Cross-account writes stay refused: a manager cannot drive the
+    // recorder's session (the ownership binding returns 404, not 403).
+    const managerDraft = await request.put(`/api/readings/sessions/${sessionId}/draft`, {
+      headers: headers(managerToken),
+      data: { deviceId: deviceA, snapshotVersion: 1, envelope: envelope('A') },
+    });
+    expect(managerDraft.status()).toBe(404);
 
     const putDraft = (version: number, character: string) => request.put(`/api/readings/sessions/${sessionId}/draft`, {
       headers: headers(token), data: { deviceId: deviceA, snapshotVersion: version, envelope: envelope(character) },
@@ -447,6 +463,7 @@ test('session API assigns slots, resumes drafts, and guards snapshot versions', 
     expect((await recreate.json()).code).toBe('slot-finalized');
   } finally {
     await database.query('DELETE FROM sessions WHERE account_uid = $1', [account]);
+    if (managerSessionId) await database.query('DELETE FROM sessions WHERE id = $1', [managerSessionId]);
   }
 });
 
