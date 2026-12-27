@@ -140,11 +140,19 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     await page.getByRole('button', { name: '4', exact: true }).click();
     await page.getByRole('button', { name: '.', exact: true }).click();
     await page.getByRole('button', { name: '4', exact: true }).click();
+    // Painted cells do not prove the encrypted local save landed: local
+    // commits paint first and persist behind the coalescing saver. The
+    // debounced sync PUT only fires after its pending-envelope save has
+    // been awaited, so awaiting the (aborted) PUT attempt makes the
+    // reload below deterministic instead of racing the saver.
+    const resyncAttempt = page.waitForRequest(request =>
+      request.url().includes('/api/readings/sessions/') && request.method() === 'PUT', { timeout: 15_000 });
     await page.getByRole('button', { name: 'Save & next' }).click();
     await expect(page.getByRole('button', { name: 'Row 1 temperature: -14.4 degrees' })).toBeVisible();
+    await resyncAttempt;
 
     await page.reload();
-    await expect(page.getByRole('heading', { name: 'Resume session' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Resume session' })).toBeVisible({ timeout: 15_000 });
     await expect(page.getByRole('button', { name: 'Row 1 temperature: -14.4 degrees' })).toBeVisible();
     const resync = page.waitForResponse(response =>
       response.url().includes('/api/readings/sessions/') && response.request().method() === 'PUT', { timeout: 15_000 });
@@ -208,10 +216,19 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
       .toHaveAttribute('data-voice-listening', 'false');
 
     await page.route('**/api/readings/sessions/**', route => route.abort());
+    // The heading paints from memory before the queued Finish is written
+    // to encrypted local storage, so reloading on the heading alone can
+    // interrupt the save and lose finishRequested (the CI flake: heading
+    // never reappears after reload). finishSession awaits the local save
+    // before syncing, so the finalize attempt firing (and being aborted)
+    // proves the queued Finish is durable; wait for it before reloading.
+    const finishAttempted = page.waitForRequest(request =>
+      request.url().includes('/api/readings/sessions/') && request.method() === 'POST' && request.url().includes('/finalize'), { timeout: 15_000 });
     await page.getByRole('button', { name: 'Finish' }).click();
     await expect(page.getByRole('heading', { name: 'Finish queued' })).toBeVisible();
+    await finishAttempted;
     await page.reload();
-    await expect(page.getByRole('heading', { name: 'Finish queued' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Finish queued' })).toBeVisible({ timeout: 15_000 });
     await expect(page.getByRole('button', { name: 'Retry upload' })).toBeVisible();
     const finishRequest = page.waitForResponse(response =>
       response.url().includes('/api/readings/sessions/') && response.request().method() === 'POST' && response.url().includes('/finalize'), { timeout: 30_000 });
