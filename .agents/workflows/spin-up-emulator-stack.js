@@ -14,6 +14,10 @@
 //     Header: Authorization: Bearer owner
 // This workflow never calls those endpoints, never reads their
 // output, and triggers no codes — listing them is all it does.
+// Both endpoints are also returned top-level as `urls.emailVerificationCodes`
+// and `urls.smsCodes`, as `endpointRows`, and as an `endpointTable` Markdown
+// table for the final summary table; if a synthesis summary ever drops
+// one, the return step appends the missing row(s) deterministically.
 // Fallback the user can use themselves: the emulator container logs
 // (`docker compose --profile emulator logs firebase-emulator`) print
 // verify links and "use the code ..." lines to stdout.
@@ -139,7 +143,7 @@ export default async function workflow(host) {
       "Write the final summary of the emulator-stack spin-up from this evidence (refs: " + refs.join(", ") + "):",
       JSON.stringify({ evidence, unresolved, notes: reportNotes }),
       "",
-      "The summary MUST include a section titled 'Email verification & SMS code endpoints' that lists these endpoints only (verbatim URLs):",
+      "The summary MUST include a Markdown table row for each code endpoint in a section titled 'Email verification & SMS code endpoints' (shape: | label | GET <verbatim URL> | header |; the next two lines give the verbatim URLs and headers — list these endpoints only):",
       `- Email verification codes: GET ${codeEndpoints.emailVerificationCodes.url} (header: Authorization: Bearer owner)`,
       `- SMS codes: GET ${codeEndpoints.smsCodes.url} (header: Authorization: Bearer owner)`,
       "List the endpoints so the user can open them directly. Do NOT fetch or read those endpoints, do NOT trigger any codes, and include NO codes, links, or endpoint output in the summary — the user opens them themselves.",
@@ -176,6 +180,33 @@ export default async function workflow(host) {
     : ["synthesis unavailable or incomplete"];
   const allUnresolved = [...unresolved, ...synthesisUnresolved.filter((u) => !unresolved.includes(u))];
 
+  // Guaranteed code-endpoint table: both endpoints belong in the final
+  // summary table the user sees, even if the synthesis summary drops
+  // one or lists it only in prose.
+  const endpointRows = [
+    { label: "Email verification codes (oobCodes)", method: "GET", url: codeEndpoints.emailVerificationCodes.url, header: codeEndpoints.emailVerificationCodes.header },
+    { label: "SMS codes (verificationCodes)", method: "GET", url: codeEndpoints.smsCodes.url, header: codeEndpoints.smsCodes.header },
+  ];
+  const rowLine = (r) => `| ${r.label} | ${r.method} ${r.url} | ${r.header} |`;
+  const endpointTable = [
+    "| Code endpoint | Method & URL | Header |",
+    "| --- | --- | --- |",
+    ...endpointRows.map(rowLine),
+  ].join("\n");
+  let finalSummary = synthesisData?.summary ?? null;
+  const inTableRow = (r) => !!finalSummary && finalSummary.split("\n").some((line) => line.includes(r.url) && line.includes("|"));
+  const missingRows = endpointRows.filter((r) => !inTableRow(r));
+  if (missingRows.length) {
+    const append = [
+      "",
+      "## Email verification & SMS code endpoints",
+      "| Code endpoint | Method & URL | Header |",
+      "| --- | --- | --- |",
+      ...missingRows.map(rowLine),
+    ].join("\n");
+    finalSummary = `${finalSummary ?? "Emulator stack spin-up complete."}${append}`;
+  }
+
   return {
     status: allUnresolved.length ? "partial" : "complete",
     args: { build },
@@ -185,9 +216,13 @@ export default async function workflow(host) {
       authEmulator: "http://localhost:9099",
       emulatorUi: "http://localhost:4000",
       dbHostPort: 5438,
+      emailVerificationCodes: codeEndpoints.emailVerificationCodes.url,
+      smsCodes: codeEndpoints.smsCodes.url,
     },
     codeEndpoints,
-    summary: synthesisData?.summary ?? null,
+    endpointRows,
+    endpointTable,
+    summary: finalSummary,
     synthesis: { ref: synthesis?.ref ?? null, notes: notesFor(synthesis, "synthesis"), error_kind: synthesis?.error_kind ?? null },
     evidence,
     unresolved: allUnresolved,
