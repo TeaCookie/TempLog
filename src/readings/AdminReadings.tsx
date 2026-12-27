@@ -262,7 +262,7 @@ function PrintExportControls({ shared, voidsBySession }: {
   // busy is ignored instead of locking the UI behind a stuck flag.
   const busyRef = React.useRef(false);
   const [printStatus, setPrintStatus] = React.useState('');
-  const [printHalf, setPrintHalf] = React.useState<PrintHourHalf>('first');
+  const [printMode, setPrintMode] = React.useState<PrintHourHalf>('first');
   const exportMenuRef = React.useRef<HTMLDetailsElement | null>(null);
 
   // Default the range to the local day of the newest loaded session
@@ -423,7 +423,7 @@ function PrintExportControls({ shared, voidsBySession }: {
         setPrintStatus('No days in this range to print. Pick another range.');
         return;
       }
-      const html = buildPrintDocumentHtml(grids, { hourHalf: printHalf });
+      const html = buildPrintDocumentHtml(grids, { hourHalf: printMode });
       const clampNote = clamped.clamped
         ? ` Range limited to ${MAX_PRINT_DAYS} days inside the retained history.`
         : '';
@@ -455,7 +455,7 @@ function PrintExportControls({ shared, voidsBySession }: {
   return (
     <section className="print-controls" aria-label="Select day range">
       <h3>Select day range</h3>
-      <p>Pick a day range, or All for every loaded session. Print opens the browser print dialog (Save as PDF) at 11pt, landscape pages of 30 rows and 12 hour slots, with an assignee sign-off row at the end of each day — use First half / Second half when a day has more than 12 slots. Export only downloads files (CSV, JSON, or Excel) generated on this device.</p>
+      <p>Pick a day range, or All for every loaded session. Print opens the browser print dialog (Save as PDF) at 11pt, landscape pages of 30 rows and 12 hour columns, with an assignee sign-off row at the end of each day. Print hours: First 12 prints the first 12 hour columns of the day; Remaining prints the rest (or the whole day when it fits in 12); 2 hr mode is for days recorded every other hour — it prints recorded hours at most 2 hours apart so the day fits in one pass, marking any recorded hour it skips above a thick divider and showing gaps over 3 hours as a blank-headed empty column. Export only downloads files (CSV, JSON, or Excel) generated on this device.</p>
       <div className="day-graph-controls">
         <label htmlFor="print-from">From</label>
         <input
@@ -490,23 +490,31 @@ function PrintExportControls({ shared, voidsBySession }: {
         >
           All
         </button>
-        <span className="print-half-toggle" role="group" aria-label="PDF hour slots">
-          <span>PDF hours:</span>
+        <span className="print-half-toggle" role="group" aria-label="Print hours">
+          <span>Print hours:</span>
           <button
             type="button"
-            className={printHalf === 'first' ? 'print-half-active' : undefined}
-            aria-pressed={printHalf === 'first'}
-            onClick={() => setPrintHalf('first')}
+            className={printMode === 'first' ? 'print-half-active' : undefined}
+            aria-pressed={printMode === 'first'}
+            onClick={() => setPrintMode('first')}
           >
-            First half
+            First 12
           </button>
           <button
             type="button"
-            className={printHalf === 'second' ? 'print-half-active' : undefined}
-            aria-pressed={printHalf === 'second'}
-            onClick={() => setPrintHalf('second')}
+            className={printMode === 'second' ? 'print-half-active' : undefined}
+            aria-pressed={printMode === 'second'}
+            onClick={() => setPrintMode('second')}
           >
-            Second half
+            Remaining
+          </button>
+          <button
+            type="button"
+            className={printMode === 'twoHour' ? 'print-half-active' : undefined}
+            aria-pressed={printMode === 'twoHour'}
+            onClick={() => setPrintMode('twoHour')}
+          >
+            2 hr mode
           </button>
         </span>
         <details className="export-dropdown" ref={exportMenuRef}>
