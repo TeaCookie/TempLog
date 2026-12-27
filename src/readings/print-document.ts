@@ -82,7 +82,9 @@ export type PrintColumnSelection = {
   cutOffCount: number;
 };
 
-const PRINT_LEGEND = '| = empty\u00A0\u00A0\u00A0\u00A0\u00A0— = not recorded\u00A0\u00A0\u00A0\u00A0\u00A0grey cell = voided';
+/** Wide non-breaking gaps between legend entries (plain spaces would collapse in HTML). */
+const LEGEND_GAP = String.fromCharCode(160).repeat(3);
+const PRINT_LEGEND = `| = empty${LEGEND_GAP}— = not recorded${LEGEND_GAP}grey cell = voided`;
 
 function escapeHtml(value: string): string {
   return value

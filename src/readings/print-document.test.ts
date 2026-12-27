@@ -202,7 +202,8 @@ test('print document renders section names, faded voids, vertical-dash empties a
   assert.ok(html.includes('<div class="day-head">'), 'day header wraps title and legend');
   assert.match(html, /\.legend \{[^}]*text-align: right/, 'legend sits top-right (#200)');
   assert.match(html, /\.legend \{[^}]*white-space: nowrap/, 'legend fits on the title line');
-  assert.ok(html.includes('| = empty\u00A0\u00A0\u00A0— = not recorded\u00A0\u00A0\u00A0grey cell = voided'), 'legend is the one-line mark key, wide gaps, = signs');
+  const legendGap = String.fromCharCode(160).repeat(3);
+  assert.ok(html.includes(`| = empty${legendGap}— = not recorded${legendGap}grey cell = voided`), 'legend is the one-line mark key, wide gaps, = signs');
   assert.ok(!html.includes(':empty'), 'legend drops colon separators');
   assert.ok(!html.includes('cell:voided'), 'legend drops colon separators');
   assert.ok(!html.includes('crossed-out'), 'legend says nothing about cross-outs or the new marks');
