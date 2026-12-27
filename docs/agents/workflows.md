@@ -65,8 +65,11 @@ when that is the intent. With no `prs`, it discovers the currently open PRs.
 Flow: ensure the Docker daemon is up (starts Docker Desktop if needed) →
 `docker compose --profile emulator up` (app + Postgres + Firebase Auth
 emulator; `compose.override.yaml` supplies the Firebase env and the 5438 db
-port) → wait for 5173/3001/9099/4000 → independent verify pass → final summary. The summary lists the
-code endpoints (also returned top-level as `codeEndpoints`) so you can open
+port) → wait for 5173/3001/9099/4000 → independent verify pass → final summary. The summary table always
+includes rows for both code endpoints below (also returned top-level as
+`codeEndpoints`, `urls.emailVerificationCodes`/`urls.smsCodes`, `endpointRows`,
+and an `endpointTable`; any row the synthesis summary drops is appended
+deterministically) so you can open
 them directly. The workflow never calls those endpoints, never reads their
 output, and triggers no codes:
 
