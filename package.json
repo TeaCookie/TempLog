@@ -19,7 +19,8 @@
     "mock:seed": "tsx scripts/mock-seed.ts",
     "mock:appoint": "tsx scripts/mock-seed.ts appoint",
     "mock:sync-auth": "tsx scripts/mock-auth-sync.ts",
-    "mock:onboarding": "tsx scripts/mock-onboarding.ts"
+    "mock:onboarding": "tsx scripts/mock-onboarding.ts",
+    "mock:issue202": "tsx scripts/mock-issue202.ts"
   },
   "dependencies": {
     "exceljs": "^4.4.0",
