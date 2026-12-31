@@ -36,6 +36,14 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     expect(vault.rowCount).toBe(1);
     expect(vault.rows[0].public_key_pem).toContain('BEGIN PUBLIC KEY');
     expect(vault.rows[0].encrypted_private_key).not.toContain('BEGIN PRIVATE KEY');
+    // #203: this manager is not the designated owner, so their new identity
+    // starts unadmitted and recorders would not be offered it. Admit it
+    // directly (the signed-directory-publish equivalent for this fixture)
+    // so the recorder offered set below contains the manager, as before.
+    const admitted = await database.query(
+      "UPDATE manager_identities SET admitted = TRUE WHERE status = 'current' RETURNING id",
+    );
+    expect(admitted.rowCount).toBe(1);
     await page.getByRole('button', { name: "I've stored my recovery key" }).click();
     await expect(page.getByRole('button', { name: 'Lock admin key' })).toBeVisible();
     // The fingerprint a recorder must enter comes from the manager's own
