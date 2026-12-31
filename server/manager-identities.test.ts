@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
 import { test } from 'node:test';
 import {
+  applyDirectoryAdmission,
   commitRewrapOperation,
   computeKeyId,
   createManagerIdentity,
@@ -98,6 +99,7 @@ function fakeStore() {
       const [id, firebase_uid, public_key_pem, key_id, is_owner, encrypted, salt, iv, kdf, rEnc, rSalt, rIv, rKdf] = values;
       const row: IdentityRow = {
         id, firebase_uid, public_key_pem, key_id, is_owner, status: 'current',
+        admitted: values[17] === true,
         encrypted_private_key: encrypted, salt, iv, kdf_iterations: kdf,
         recovery_encrypted_private_key: rEnc, recovery_salt: rSalt, recovery_iv: rIv, recovery_kdf_iterations: rKdf,
         created_at: new Date(), retired_at: null,
@@ -138,7 +140,14 @@ function fakeStore() {
       const row = identities.find(item => item.id === values[0] && item.status === 'current');
       if (!row) return { rows: [], rowCount: 0 };
       row.is_owner = true;
+      row.admitted = true;
       return { rows: [], rowCount: 1 };
+    }
+    if (sql.includes('SET admitted = $1')) {
+      const row = identities.find(item => item.id === values[1] && item.status === 'current');
+      if (!row) return { rows: [], rowCount: 0 };
+      row.admitted = values[0] === true;
+      return { rows: [{ id: row.id }], rowCount: 1 };
     }
     if (sql.includes("SET status = 'retired'")) {
       const row = sql.includes('WHERE firebase_uid')
@@ -352,6 +361,10 @@ test('each manager has an independent identity record with owner flag from provi
   const second = await createIdentity(store, 'second-uid', 'B');
   assert.equal(owner.isOwner, true);
   assert.equal(second.isOwner, false);
+  // #203: the owner identity starts admitted (genesis invariant); a later
+  // manager's identity starts unadmitted until a directory publish lists it.
+  assert.equal(owner.admitted, true);
+  assert.equal(second.admitted, false);
   assert.notEqual(owner.managerIdentityId, second.managerIdentityId);
   assert.equal((await getCurrentIdentityForUser(store.database, 'owner-uid'))?.managerIdentityId, owner.managerIdentityId);
   assert.equal((await getCurrentIdentityForUser(store.database, 'second-uid'))?.managerIdentityId, second.managerIdentityId);
@@ -408,6 +421,10 @@ test('onboarding rewrap stages, verifies, and commits without touching old wraps
   const wrap = (sessionId: string, identity: typeof owner) => ({
     sessionId, managerIdentityId: identity.managerIdentityId, keyId: identity.keyId, wrappedKey: WRAPPED,
   });
+  // #203 publish-before-rewrap: the onboarding rewrap runs only after a
+  // signed-directory publish admitted both managers (the owner is admitted
+  // from creation, so only the joiner flips here).
+  await applyDirectoryAdmission(store.database, 'owner-uid', [owner.managerIdentityId, second.managerIdentityId]);
   const operation = await prepareRewrapOperation(store.database, 'owner-uid', {
     kind: 'onboarding',
     targetManagerIdentityIds: [owner.managerIdentityId, second.managerIdentityId],
@@ -490,6 +507,67 @@ test('onboarding rewrap stages, verifies, and commits without touching old wraps
 
   const again = await commitRewrapOperation(store.pool, 'owner-uid', operation.id);
   assert.equal(again.alreadyCommitted, true);
+});
+
+test('directory admission flips admitted flags with audit events, and onboarding prepare is gated on admission (#203)', async () => {
+  const store = fakeStore();
+  const owner = await createIdentity(store, 'owner-uid', 'A');
+  const second = await createIdentity(store, 'second-uid', 'B');
+
+  // The joiner is unadmitted: an onboarding rewrap targeting them is
+  // rejected with 409 directing the owner to publish first.
+  await assert.rejects(
+    prepareRewrapOperation(store.database, 'owner-uid', {
+      kind: 'onboarding',
+      targetManagerIdentityIds: [owner.managerIdentityId, second.managerIdentityId],
+      sessionIds: [SESSION_1],
+    }),
+    (error: unknown) => error instanceof IdentityServiceError
+      && error.status === 409
+      && /not admitted yet/.test(error.message)
+      && /Publish a signed manager directory/.test(error.message),
+  );
+  // Migration is ungated: it may target the unadmitted joiner.
+  const migration = await prepareRewrapOperation(store.database, 'owner-uid', {
+    kind: 'migration',
+    targetManagerIdentityIds: [owner.managerIdentityId, second.managerIdentityId],
+    sessionIds: [SESSION_1],
+  });
+  assert.equal(migration.state, 'prepared');
+
+  // Publish-equivalent admission: exactly the listed identities flip.
+  const admittedResult = await applyDirectoryAdmission(
+    store.database, 'owner-uid', [owner.managerIdentityId, second.managerIdentityId],
+  );
+  assert.deepEqual(admittedResult, { admitted: [second.managerIdentityId], unadmitted: [] });
+  assert.equal((await getCurrentIdentityForUser(store.database, 'second-uid'))?.admitted, true);
+  assert.ok(store.events.some(event =>
+    event.action === 'manager.admission' && event.outcome === 'admitted' && event.target === 'second-uid'));
+
+  // After admission the onboarding rewrap prepares normally.
+  const operation = await prepareRewrapOperation(store.database, 'owner-uid', {
+    kind: 'onboarding',
+    targetManagerIdentityIds: [owner.managerIdentityId, second.managerIdentityId],
+    sessionIds: [SESSION_1],
+  });
+  assert.equal(operation.state, 'prepared');
+
+  // A later publish excluding the joiner unadmits them (audited), while the
+  // owner invariant keeps the owner admitted even when not listed.
+  const unadmittedResult = await applyDirectoryAdmission(store.database, 'owner-uid', []);
+  assert.deepEqual(unadmittedResult, { admitted: [], unadmitted: [second.managerIdentityId] });
+  assert.equal((await getCurrentIdentityForUser(store.database, 'second-uid'))?.admitted, false);
+  assert.equal((await getCurrentIdentityForUser(store.database, 'owner-uid'))?.admitted, true);
+  assert.ok(store.events.some(event =>
+    event.action === 'manager.admission' && event.outcome === 'unadmitted' && event.target === 'second-uid'));
+
+  // Re-applying the same admission state is a no-op with no new events.
+  const eventCount = store.events.length;
+  assert.deepEqual(
+    await applyDirectoryAdmission(store.database, 'owner-uid', []),
+    { admitted: [], unadmitted: [] },
+  );
+  assert.equal(store.events.length, eventCount);
 });
 
 test('manager removal disables the account at prepare, retiring the identity only after a verified commit that survives a crash', async () => {

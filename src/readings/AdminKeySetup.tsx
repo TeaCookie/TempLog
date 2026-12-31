@@ -462,7 +462,11 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
   }
 
   async function fetchOfferableManagersWithKeys(): Promise<Array<{ managerIdentityId: string; publicKeyPem: string; keyId?: string }>> {
-    const response = await apiRequest('/api/readings/public-key');
+    // Owner-only full set (#203): rewrap targets include managers whose
+    // identities exist but are not admitted yet (e.g. a reset manager's
+    // new identity), so this must not read the recorder-facing
+    // admitted-only listing.
+    const response = await apiRequest('/api/readings/public-key/all');
     if (!response.ok) throw new Error(((await response.json()) as { error?: string }).error ?? 'Could not load the manager keys.');
     return ((await response.json()) as {
       managers: Array<{ managerIdentityId: string; publicKeyPem: string; keyId?: string }>;
@@ -767,12 +771,21 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
     }
   }
 
-  async function fetchOfferableManagers(): Promise<Array<{ managerIdentityId: string; keyId: string }>> {
-    const keysResponse = await apiRequest('/api/readings/public-key');
+  async function fetchOfferableManagers(): Promise<Array<{ managerIdentityId: string; keyId: string; isOwner?: boolean; admitted?: boolean }>> {
+    // Owner-only full set (#203): the signed directory is built from every
+    // current identity of an active manager, admitted or not — publishing
+    // it is the admission decision. The recorder-facing /public-key
+    // listing (admitted only) would never let a new manager in.
+    const keysResponse = await apiRequest('/api/readings/public-key/all');
     if (!keysResponse.ok) throw new Error(((await keysResponse.json()) as { error?: string }).error ?? 'Could not load the manager keys.');
     return ((await keysResponse.json()) as {
-      managers: Array<{ managerIdentityId: string; keyId: string }>;
-    }).managers.map(manager => ({ managerIdentityId: manager.managerIdentityId, keyId: manager.keyId }));
+      managers: Array<{ managerIdentityId: string; keyId: string; isOwner?: boolean; admitted?: boolean }>;
+    }).managers.map(manager => ({
+      managerIdentityId: manager.managerIdentityId,
+      keyId: manager.keyId,
+      isOwner: manager.isOwner,
+      admitted: manager.admitted,
+    }));
   }
 
   async function publishDirectoryVersion(
@@ -787,18 +800,25 @@ export function AdminKeySetup({ children }: { children?: (context: AdminKeyConte
     setDirectoryVersion(version);
   }
 
-  // Automatic publish (#138): the directory content is a deterministic
-  // function of the current manager set and the server re-verifies
-  // signature + set equality + monotonic version, so publishing on
-  // unlock when the set changed adds no trust risk. Manual publish
-  // below remains as a force/repair path.
+  // Automatic publish (#138, admission #203): the directory content is a
+  // deterministic function of the owner full set and the server re-verifies
+  // signature + per-entry identity/key + monotonic version, so publishing
+  // on unlock when the set changed adds no trust risk — and because the
+  // offered set only flips at publish, recorders keep recording between a
+  // joiner creating their identity and this publish admitting them.
+  // Manual publish below remains as a force/repair path.
   async function maybePublishDirectory(signingPem: string) {
     try {
-      const managers = await fetchOfferableManagers();
+      const fullSet = await fetchOfferableManagers();
       const existing = await apiRequest('/api/readings/manager-directory');
       let latest: { version: number; directory: string } | null = null;
       if (existing.ok) latest = await existing.json() as { version: number; directory: string };
       setDirectoryVersion(latest?.version ?? null);
+      // Genesis (#203): the first published directory is exactly {owner};
+      // the owner's identity is admitted from creation, so /public-key
+      // serves {owner} even before this v1 exists. Later managers are
+      // admitted by subsequent publishes listing them.
+      const managers = latest ? fullSet : fullSet.filter(manager => manager.isOwner);
       if (latest && canonicalManagerDirectory(latest.version, managers) === latest.directory) return;
       const nextVersion = (latest?.version ?? 0) + 1;
       await publishDirectoryVersion(signingPem, nextVersion, managers);

@@ -42,7 +42,7 @@ export const OWNER_RECOVERY_DISCLOSURE_VERSION = 'master-recovery-v1';
 export const SESSION_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const SUCCESSOR_COLUMNS = 'id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations,master_recovery_encrypted_private_key,master_recovery_salt,master_recovery_iv,master_recovery_kdf_iterations,created_at,retired_at';
+const SUCCESSOR_COLUMNS = 'id,firebase_uid,public_key_pem,key_id,is_owner,status,admitted,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations,master_recovery_encrypted_private_key,master_recovery_salt,master_recovery_iv,master_recovery_kdf_iterations,created_at,retired_at';
 
 export const OWNER_RECOVERY_SCHEMA_SQL = [
   `CREATE TABLE IF NOT EXISTS owner_recovery_agreements (
@@ -339,8 +339,8 @@ export async function createSuccessorOwnerIdentity(
   const recovery = isValidKeyEnvelope(input.recoveryEnvelope) ? input.recoveryEnvelope : null;
   const master = isValidKeyEnvelope(input.masterEnvelope) ? input.masterEnvelope : null;
   const result = await database.query(
-    `INSERT INTO manager_identities (id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations,master_recovery_encrypted_private_key,master_recovery_salt,master_recovery_iv,master_recovery_kdf_iterations)
-     VALUES ($1,$2,$3,$4,TRUE,'pending',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING ${SUCCESSOR_COLUMNS}`,
+    `INSERT INTO manager_identities (id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations,master_recovery_encrypted_private_key,master_recovery_salt,master_recovery_iv,master_recovery_kdf_iterations,admitted)
+     VALUES ($1,$2,$3,$4,TRUE,'pending',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,TRUE) RETURNING ${SUCCESSOR_COLUMNS}`,
     [
       randomUUID(), ownerUid, input.publicKeyPem, keyId,
       input.passphraseEnvelope.encryptedPrivateKey, input.passphraseEnvelope.salt, input.passphraseEnvelope.iv, input.passphraseEnvelope.kdfIterations,

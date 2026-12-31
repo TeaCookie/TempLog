@@ -66,7 +66,7 @@ test('security taxonomy classifies significant actions as retained indefinitely'
   assert.equal(securityEventClass('recovery.key-rotated'), 'significant');
   assert.equal(securityEventClass('owner.bootstrapped'), 'significant');
   assert.equal(securityEventClass('owner.recovery-agreement'), 'significant');
-  for (const action of ['manager.onboarded', 'manager.removed', 'compromise.reported', 'owner.recovery', 'owner.recovery-agreement', 'owner.bootstrapped', 'rewrap.started', 'rewrap.committed', 'key.rotation', 'recovery.key-rotated', 'device.revoked', 'company.deleted']) {
+  for (const action of ['manager.onboarded', 'manager.removed', 'manager.admission', 'compromise.reported', 'owner.recovery', 'owner.recovery-agreement', 'owner.bootstrapped', 'rewrap.started', 'rewrap.committed', 'key.rotation', 'recovery.key-rotated', 'device.revoked', 'company.deleted']) {
     assert.ok(SIGNIFICANT_SECURITY_ACTIONS.includes(action as never), action);
   }
   assert.throws(() => securityEventClass('login.whatever'), /Unknown security event action/);

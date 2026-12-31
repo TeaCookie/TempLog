@@ -1,7 +1,8 @@
 // #136 mock harness: the full second-manager onboarding assertion without
 // Docker or Firebase. The owner identity exists first; a recorder session
 // is encrypted for the owner only; a second manager is provisioned and
-// publishes a key; the owner runs the onboarding rewrap
+// creates a key (unadmitted, #203); the owner publishes a signed directory
+// admitting them, then runs the onboarding rewrap
 // (runRewrapOperation) through a RewrapApi adapter backed by the real
 // server rewrap functions (prepare/upload/verify/commit in
 // manager-identities.ts) over an in-memory store; the second manager
@@ -13,6 +14,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  applyDirectoryAdmission,
   commitRewrapOperation,
   computeKeyId,
   createManagerIdentity,
@@ -104,12 +106,19 @@ function fakeStore() {
       const [id, firebase_uid, public_key_pem, key_id, is_owner, encrypted, salt, iv, kdf, rEnc, rSalt, rIv, rKdf] = values;
       const row: IdentityRow = {
         id, firebase_uid, public_key_pem, key_id, is_owner, status: 'current',
+        admitted: values[17] === true,
         encrypted_private_key: encrypted, salt, iv, kdf_iterations: kdf,
         recovery_encrypted_private_key: rEnc, recovery_salt: rSalt, recovery_iv: rIv, recovery_kdf_iterations: rKdf,
         created_at: new Date(), retired_at: null,
       };
       identities.push(row);
       return { rows: [row], rowCount: 1 };
+    }
+    if (sql.includes('SET admitted = $1')) {
+      const row = identities.find(item => item.id === values[1] && item.status === 'current');
+      if (!row) return { rows: [], rowCount: 0 };
+      row.admitted = values[0] === true;
+      return { rows: [{ id: row.id }], rowCount: 1 };
     }
     if (sql.includes('FROM manager_identities WHERE firebase_uid') && sql.includes("status = 'current'")) {
       const rows = identities.filter(row => row.firebase_uid === values[0] && row.status === 'current');
@@ -324,6 +333,9 @@ test('mock onboarding: owner provisions second manager, triggers rewrap, second 
     recoveryEnvelope: envelope('b'),
   });
   assert.equal(secondIdentity.isOwner, false);
+  // #203: the joiner's identity exists but is unadmitted until the owner
+  // publishes a signed directory listing them; recorders are unaffected.
+  assert.equal(secondIdentity.admitted, false);
   const secondRecipient: SessionKeyRecipient = {
     managerIdentityId: secondIdentity.managerIdentityId,
     publicKeyPem: secondKeys.publicKeyPem,
@@ -332,6 +344,12 @@ test('mock onboarding: owner provisions second manager, triggers rewrap, second 
   await assert.rejects(
     decryptSession(ownerOnlyEnvelope, secondKeys.privateKeyPem, { managerIdentityId: secondIdentity.managerIdentityId }),
   );
+
+  // Owner publishes the directory admitting the joiner (publish-before-
+  // rewrap #203), then runs the onboarding rewrap for retained history.
+  await applyDirectoryAdmission(store.database, 'owner-uid', [
+    ownerIdentity.managerIdentityId, secondIdentity.managerIdentityId,
+  ]);
 
   const api = new MockRewrapApi(store);
   const retained = [{ id: SESSION_ID, envelope: ownerOnlyEnvelope }];

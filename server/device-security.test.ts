@@ -39,6 +39,10 @@ const database = {
     if (sql.includes('SELECT is_owner FROM app_users')) {
       return { rows: [{ is_owner: false }], rowCount: 1 };
     }
+    // #203 admission backfill at schema setup: no identity rows exist here.
+    if (sql.includes('UPDATE manager_identities mi')) {
+      return { rows: [], rowCount: 0 };
+    }
     if (sql.includes('FROM manager_identities')) {
       return { rows: [], rowCount: 0 };
     }
