@@ -4,6 +4,7 @@ import { getApps, initializeApp, cert } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { isOwnerProvisionFlag, provisionManager, revokeManager } from './manager-provisioning.js';
 import { ensureSecurityEventSchema, recordSecurityEvent } from './security-events.js';
+import { MANAGER_IDENTITY_SCHEMA_SQL } from './manager-identities.js';
 import {
   attachOwnerMasterRecoveryEnvelope,
   ensureOwnerRecoverySchema,
@@ -43,6 +44,9 @@ try {
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`);
   await ensureSecurityEventSchema(database);
+  // Identity schema (including the #203 `admitted` column) so CLI identity
+  // reads work on a database the web app has not ensured yet since deploy.
+  for (const sql of MANAGER_IDENTITY_SCHEMA_SQL) await database.query(sql);
   const recordEvent = (event: Parameters<typeof recordSecurityEvent>[1]) => recordSecurityEvent(database, event);
   await database.query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS is_owner BOOLEAN NOT NULL DEFAULT FALSE');
   await database.query('CREATE UNIQUE INDEX IF NOT EXISTS app_users_single_owner_uidx ON app_users (is_owner) WHERE is_owner');
