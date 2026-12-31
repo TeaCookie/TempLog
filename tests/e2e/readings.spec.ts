@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { constants, createHash, createPublicKey, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import pg from 'pg';
 
 const { Pool } = pg;
@@ -6,9 +7,10 @@ const database = new Pool({ connectionString: process.env.DATABASE_URL ?? 'postg
 
 test('recorder uploads one fixed-size encrypted session and admin decrypts it', async ({ page, browser }) => {
   // Heavyweight crypto flow (two admin-key generations, repeated 87 KB
-  // envelope operations, recovery rotation): 60 s proved marginal on
-  // loaded 2-worker CI runners, so allow 120 s like the web server.
-  test.setTimeout(120_000);
+  // envelope operations, recovery rotation, plus the #203 recorder-device
+  // segment below): 60 s proved marginal on loaded 2-worker CI runners,
+  // so allow 180 s like the web server.
+  test.setTimeout(180_000);
   let sessionId: string | undefined;
   let recoveryKey = '';
   let freshContext: Awaited<ReturnType<typeof browser.newContext>> | undefined;
@@ -36,6 +38,14 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     expect(vault.rowCount).toBe(1);
     expect(vault.rows[0].public_key_pem).toContain('BEGIN PUBLIC KEY');
     expect(vault.rows[0].encrypted_private_key).not.toContain('BEGIN PRIVATE KEY');
+    // #203: this manager is not the designated owner, so their new identity
+    // starts unadmitted and recorders would not be offered it. Admit it
+    // directly (the signed-directory-publish equivalent for this fixture)
+    // so the recorder offered set below contains the manager, as before.
+    const admitted = await database.query(
+      "UPDATE manager_identities SET admitted = TRUE WHERE status = 'current' RETURNING id",
+    );
+    expect(admitted.rowCount).toBe(1);
     await page.getByRole('button', { name: "I've stored my recovery key" }).click();
     await expect(page.getByRole('button', { name: 'Lock admin key' })).toBeVisible();
     // The fingerprint a recorder must enter comes from the manager's own
@@ -340,6 +350,178 @@ test('recorder uploads one fixed-size encrypted session and admin decrypts it', 
     const productDetails = freshPage.getByRole('dialog', { name: 'Reading details' });
     await expect(productDetails.getByText('Reading history')).toBeVisible();
     await expect(productDetails.locator('.manager-grid-history p')).toHaveCount(1);
+
+    // #203 recorder-device state: a fresh recorder device pins the owner
+    // signing root once against directory v1 and records; the owner then
+    // publishes v2 admitting a second manager, and the same device reloads
+    // straight to trusted (no fingerprint entry) and records to the new
+    // admitted set. This is the "existing recorders require no action after
+    // admission" criterion, exercised through the real recorder UI.
+    const segmentRecorderEmail = 'recorder3@example.test';
+    let segmentContext: Awaited<ReturnType<typeof browser.newContext>> | undefined;
+    try {
+      const fingerprintOf = (pem: string) => createHash('sha256')
+        .update(createPublicKey(pem).export({ format: 'der', type: 'spki' }))
+        .digest('hex').toUpperCase();
+      // Canonical directory form mirroring server/owner-directory.ts.
+      const canonicalDirectory = (version: number, managers: Array<{ managerIdentityId: string; keyId: string }>) => JSON.stringify({
+        version,
+        managers: [...managers]
+          .map(manager => ({ managerIdentityId: manager.managerIdentityId, keyId: manager.keyId.toUpperCase() }))
+          .sort((a, b) => (a.managerIdentityId < b.managerIdentityId ? -1 : a.managerIdentityId > b.managerIdentityId ? 1 : 0)),
+      });
+
+      // Designate the existing manager as owner, then arrange signing +
+      // directories entirely through the real API.
+      await database.query("UPDATE app_users SET is_owner = TRUE WHERE email = 'manager@example.test'");
+      const ownerLogin = await page.request.post('/api/auth/login', {
+        data: { email: 'manager@example.test', password: 'manager-test-password' },
+      });
+      expect(ownerLogin.ok()).toBe(true);
+      const ownerToken = (await ownerLogin.json()).token as string;
+      const ownerHeaders = { Authorization: `Bearer ${ownerToken}`, 'Content-Type': 'application/json' };
+      const ownerIdentity = (await database.query<{ id: string; key_id: string }>(
+        "SELECT id, key_id FROM manager_identities WHERE status = 'current' ORDER BY created_at ASC LIMIT 1",
+      )).rows[0];
+      expect(ownerIdentity).toBeTruthy();
+
+      const signingKeys = generateKeyPairSync('rsa', {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: 'spki', format: 'pem' },
+        privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+      });
+      const signingPublicKeyPem = signingKeys.publicKey;
+      const signingKeyId = fingerprintOf(signingPublicKeyPem);
+      const signingPut = await page.request.put('/api/readings/owner-signing-key', {
+        headers: ownerHeaders,
+        data: {
+          publicKeyPem: signingPublicKeyPem,
+          keyId: signingKeyId,
+          encryptedPrivateKey: 'A'.repeat(200),
+          salt: 'A'.repeat(22),
+          iv: 'A'.repeat(16),
+          kdfIterations: 600_000,
+        },
+      });
+      expect(signingPut.status(), await signingPut.text()).toBe(201);
+
+      const publishDirectory = async (version: number, managers: Array<{ managerIdentityId: string; keyId: string }>) => {
+        const canonical = canonicalDirectory(version, managers);
+        const signature = sign('RSA-SHA256', Buffer.from(canonical, 'utf8'), {
+          key: signingKeys.privateKey,
+          padding: constants.RSA_PKCS1_PSS_PADDING,
+          saltLength: constants.RSA_PSS_SALTLEN_DIGEST,
+        }).toString('base64url');
+        const put = await page.request.put('/api/readings/manager-directory', {
+          headers: ownerHeaders,
+          data: { version, directory: canonical, signature },
+        });
+        expect(put.status(), await put.text()).toBe(201);
+      };
+
+      // Second manager identity straight in the DB (unadmitted until v2).
+      const secondKeys = generateKeyPairSync('rsa', {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: 'spki', format: 'pem' },
+        privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+      });
+      const secondIdentityId = randomUUID();
+      const secondKeyId = fingerprintOf(secondKeys.publicKey);
+      await database.query(
+        "INSERT INTO app_users (firebase_uid, email, role, active) VALUES ('second-manager-e2e', 'second-manager@example.test', 'manager', TRUE)",
+      );
+      await database.query(
+        `INSERT INTO manager_identities
+           (id, firebase_uid, public_key_pem, key_id, is_owner, status, encrypted_private_key, salt, iv, kdf_iterations,
+            recovery_encrypted_private_key, recovery_salt, recovery_iv, recovery_kdf_iterations)
+         VALUES ($1, 'second-manager-e2e', $2, $3, FALSE, 'current', $4, $5, $6, 600000, $7, $8, $9, 600000)`,
+        [
+          secondIdentityId, secondKeys.publicKey, secondKeyId,
+          'B'.repeat(1600), 'B'.repeat(22), 'B'.repeat(16),
+          'b'.repeat(1600), 'b'.repeat(22), 'b'.repeat(16),
+        ],
+      );
+
+      const createdRecorder = await page.request.post('/api/recorders', {
+        headers: ownerHeaders,
+        data: { email: segmentRecorderEmail, password: 'recorder3-test-password', phoneNumber: '+14155550198' },
+      });
+      expect([200, 201, 409]).toContain(createdRecorder.status());
+
+      // Directory v1 lists only the owner; the recorder device pins the
+      // signing root against it and records a first session.
+      await publishDirectory(1, [{ managerIdentityId: ownerIdentity.id, keyId: ownerIdentity.key_id }]);
+
+      segmentContext = await browser.newContext();
+      const recorderPage = await segmentContext.newPage();
+      await recorderPage.goto('/');
+      await recorderPage.getByLabel('Email').fill(segmentRecorderEmail);
+      await recorderPage.getByLabel('Password').fill('recorder3-test-password');
+      await recorderPage.getByRole('button', { name: 'Sign in' }).click();
+      await recorderPage.getByLabel('Owner signing fingerprint from the owner').fill(signingKeyId);
+      await recorderPage.getByRole('button', { name: 'Verify owner fingerprint' }).click();
+      await expect(recorderPage.getByText('Owner signing fingerprint verified and saved on this device. Future manager changes are verified against the owner-signed directory automatically.')).toBeVisible();
+      await expect(recorderPage.getByRole('heading', { name: 'Record a session' })).toBeVisible();
+
+      const recordDigits = async (digits: string[]) => {
+        for (const digit of digits) await recorderPage.getByRole('button', { name: digit, exact: true }).click();
+        const upload = recorderPage.waitForResponse(response =>
+          response.url().includes('/api/readings/sessions/') && response.request().method() === 'PUT', { timeout: 15_000 });
+        await recorderPage.getByRole('button', { name: 'Save & next' }).click();
+        expect((await upload).ok()).toBe(true);
+      };
+      const latestWrapIds = async (): Promise<string[]> => {
+        const { rows } = await database.query<{ key_wraps: unknown }>(
+          'SELECT key_wraps FROM sessions WHERE account_uid = $1 ORDER BY uploaded_at DESC LIMIT 1',
+          [segmentRecorderEmail],
+        );
+        expect(rows[0]).toBeTruthy();
+        const wraps = (typeof rows[0].key_wraps === 'string' ? JSON.parse(rows[0].key_wraps) : rows[0].key_wraps) as Array<{ managerIdentityId: string }>;
+        return wraps.map(wrap => wrap.managerIdentityId);
+      };
+
+      await recorderPage.getByRole('button', { name: 'Use previous hour' }).click();
+      await recordDigits(['1', '6', '.', '4']);
+      expect(await latestWrapIds()).toEqual([ownerIdentity.id]);
+
+      // Publish v2 admitting the second manager (admission flips with it).
+      const admittedBefore = await database.query<{ admitted: boolean }>(
+        'SELECT admitted FROM manager_identities WHERE id = $1', [secondIdentityId],
+      );
+      expect(admittedBefore.rows[0]?.admitted).toBe(false);
+      await publishDirectory(2, [
+        { managerIdentityId: ownerIdentity.id, keyId: ownerIdentity.key_id },
+        { managerIdentityId: secondIdentityId, keyId: secondKeyId },
+      ]);
+      const admittedAfter = await database.query<{ admitted: boolean }>(
+        'SELECT admitted FROM manager_identities WHERE id = $1', [secondIdentityId],
+      );
+      expect(admittedAfter.rows[0]?.admitted).toBe(true);
+
+      // The same device reloads straight to trusted: no fingerprint entry,
+      // directory version pin advanced to v2.
+      await recorderPage.reload();
+      await expect(recorderPage.getByRole('heading', { name: 'Resume session' })).toBeVisible({ timeout: 15_000 });
+      await expect(recorderPage.getByText('This device verified the owner-signed manager directory.')).toBeVisible();
+      await expect(recorderPage.getByLabel('Owner signing fingerprint from the owner')).toHaveCount(0);
+      expect(await recorderPage.evaluate(() => localStorage.getItem('templog.owner-directory-version.v1'))).toBe('2');
+      expect(await recorderPage.evaluate(() => localStorage.getItem('templog.owner-signing-fingerprint.v1'))).toBe(signingKeyId);
+
+      // Editing the resumed draft re-encrypts to the new admitted set.
+      await recorderPage.getByRole('button', { name: /Row 1 temperature:/ }).click();
+      await recorderPage.getByRole('button', { name: 'Clear' }).click();
+      await recordDigits(['7', '.', '5']);
+      expect((await latestWrapIds()).sort()).toEqual([ownerIdentity.id, secondIdentityId].sort());
+    } finally {
+      if (segmentContext) await segmentContext.close().catch(() => {});
+      try {
+        await database.query('DELETE FROM sessions WHERE account_uid = $1', [segmentRecorderEmail]);
+        await database.query("DELETE FROM app_users WHERE email IN ('second-manager@example.test', $1)", [segmentRecorderEmail]);
+        await database.query('DELETE FROM manager_directories');
+        await database.query('DELETE FROM owner_signing_keys');
+        await database.query("UPDATE app_users SET is_owner = FALSE WHERE email = 'manager@example.test'");
+      } catch { /* pool already ended on the timeout path */ }
+    }
   } finally {
     if (freshContext) await freshContext.close().catch(() => {});
     // Best-effort cleanup: on test timeout, afterAll may already have

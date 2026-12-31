@@ -36,7 +36,11 @@ the owner Firebase account exists (email/password plus phone for SMS MFA).
    creates the RSA-2048 identity plus passphrase and personal recovery
    envelopes, and the owner prints and stores the personal recovery key.
    The setup form shows the advance recovery agreement disclosure to the
-   designated owner before creation.
+   designated owner before creation. The owner's identity is admitted
+   immediately (the #203 owner invariant), and creating the owner signing
+   key during this setup automatically publishes directory v1 containing
+   only the owner — recorders can encrypt to {owner} from this point, even
+   before v1 exists.
 
 3. Master recovery handoff (operator present): the operator generates the
    per-company master recovery key offline and keeps it in offline custody.
@@ -61,12 +65,44 @@ the owner Firebase account exists (email/password plus phone for SMS MFA).
 5. Confirm the recorder account is untouched (still an active recorder). It
    keeps its ordinary flow: sign in with SMS MFA, fetch
    `GET /api/readings/public-key` (Bearer token, `Cache-Control: no-store`,
-   complete current manager set including the designated owner), and
+   the admitted manager set including the designated owner), and
    verify/pin the manager fingerprints through its separate trusted channel:
 
    ```bash
    npm run manager:access -- verify-recorder <recorder-firebase-uid>
    ```
+
+## Admitting a new manager (issue #203)
+
+Identity creation alone never changes what recorders encrypt to: a new
+manager's identity starts **unadmitted**, so recorders keep recording
+against the last signed directory while onboarding completes. Admission
+happens only at the owner's signed-directory publish:
+
+1. The joiner is provisioned and completes identity setup. Their identity
+   exists and unlocks normally; `GET /api/readings/public-key` is unchanged.
+2. The owner publishes a signed manager directory listing the joiner
+   (automatically on owner unlock when the manager set changed, or via
+   the **Publish signed manager directory** button). In the same
+   transaction the joiner becomes admitted — sessions recorded from then
+   on wrap to them — and each admission/unadmission flip is recorded as a
+   significant `manager.admission` security event. The publish must list
+   the publishing owner (the owner is always admitted), and every listed
+   entry must be a current identity of an active manager with a matching
+   key fingerprint.
+3. The owner runs the onboarding rewrap to give the joiner retained
+   history. The server enforces this order: preparing an onboarding
+   rewrap for an unadmitted identity is rejected with 409 (publish first),
+   so no session can fall between the rewrap snapshot and post-admission
+   encryption. Other rewrap kinds are unaffected (a reset manager's new
+   identity is rewrapped while still unadmitted).
+
+Removal still fails closed: deactivating the account drops the identity
+from the offered set immediately, and a later publish excluding them
+clears `admitted`. Multiple joiners can be batched into one publish or
+admitted incrementally — neither blocks recorders. Existing recorders
+need no action after a publish: the signing root is unchanged and they
+pick up the new directory version automatically at their next key load.
 
 The master recovery key is only for exceptional owner recovery after loss
 of both the cryptographic passphrase and the personal recovery key (spec
@@ -88,7 +124,8 @@ For a company whose manager account and identity predate the owner model:
    ```
 
 2. Reconcile the existing identity with that designation. This fixes a
-   stale `is_owner` flag on the existing current identity in place and
+   stale `is_owner` flag on the existing current identity in place (and
+   marks it admitted, per the #203 owner invariant) and
    captures the advance agreement if missing. It never creates a duplicate
    identity and never decrypts, re-encrypts, or rewraps session payloads,
    so retained session access is preserved; any wrap changes later go
@@ -110,8 +147,11 @@ For a company whose manager account and identity predate the owner model:
   agreement version, and any missing pieces) and records a significant
   `owner.bootstrapped` completion event only when everything is present.
 - `GET /api/readings/public-key` with any authenticated Bearer token returns
-  the complete current manager set with `isOwner: true` on exactly the
-  designated owner, and no envelope material.
+  the admitted manager set with `isOwner: true` on exactly the designated
+  owner, and no envelope material. The owner-only
+  `GET /api/readings/public-key/all` returns the full current-of-active
+  set (including unadmitted identities, each flagged `admitted`);
+  non-owners receive 403.
 - `GET /api/auth/me` for the owner returns `isOwner: true`; for the
   recorder it returns the recorder role unchanged.
 - Security events (`owner.bootstrapped`, `owner.master-recovery`,
@@ -124,5 +164,7 @@ For a company whose manager account and identity predate the owner model:
 `npm test` covers fresh owner provisioning (completion gate, agreement
 gating, master envelope attach), legacy reconciliation (stale flag fix, no
 duplicates, sessions untouched, duplicate-current blocking), recorder
-state preservation, security-event classification, and the client-side
-initial-owner/master-envelope key material.
+state preservation, security-event classification, #203 admission
+(directory-publish subset validation and atomic admission flips, the
+owner-only full-set listing, and the publish-before-rewrap gate), and the
+client-side initial-owner/master-envelope key material.

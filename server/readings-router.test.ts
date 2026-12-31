@@ -25,6 +25,16 @@ const database = {
       return { rows: [], rowCount: 0 };
     }
     if (sql.includes('FROM admin_key_vault')) return { rows: [], rowCount: 0 };
+    // #203 startup backfill: recomputes admitted from the latest directory
+    // + owner invariant against persistent rows; this fake's rows carry
+    // their admitted flag from insert/publish, so the backfill is a no-op.
+    if (sql.includes('UPDATE manager_identities mi')) return { rows: [], rowCount: 0 };
+    if (sql.includes('SET admitted = $1')) {
+      const row = identities.find(item => item.id === values[1] && item.status === 'current');
+      if (!row) return { rows: [], rowCount: 0 };
+      row.admitted = values[0] === true;
+      return { rows: [{ id: row.id }], rowCount: 1 };
+    }
     if (sql.includes('INSERT INTO security_events')) {
       const [actor_uid, , action, outcome] = values as string[];
       securityEvents.push({ actor_uid, action, outcome, created_at: new Date() });
@@ -123,6 +133,7 @@ const database = {
       const [id, firebase_uid, public_key_pem, key_id, is_owner, encrypted, salt, iv, kdf, rEnc, rSalt, rIv, rKdf] = values;
       const row: Record<string, unknown> = {
         id, firebase_uid, public_key_pem, key_id, is_owner, status: 'current',
+        admitted: is_owner === true,
         encrypted_private_key: encrypted, salt, iv, kdf_iterations: kdf,
         recovery_encrypted_private_key: rEnc, recovery_salt: rSalt, recovery_iv: rIv, recovery_kdf_iterations: rKdf,
         created_at: new Date(), retired_at: null,
@@ -178,6 +189,7 @@ const database = {
 const auth = createFakeAuthService({ accounts: [
   { email: 'owner@example.test', password: 'owner-password', role: 'manager' },
   { email: 'second@example.test', password: 'second-password', role: 'manager' },
+  { email: 'third@example.test', password: 'third-password', role: 'manager' },
 ] });
 const app = createApp(auth, database as unknown as Pool);
 let server: Server;
@@ -221,12 +233,24 @@ function makeIdentityBody(character: string) {
 const authed = (token: string) => ({ Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' });
 const SESSION_1 = '11111111-2222-4333-8444-555555555555';
 
+// Shared owner signing keypair for the directory tests (#138/#203).
+const signingKeyPair = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const signingPublicKeyPem = signingKeyPair.publicKey.export({ type: 'spki', format: 'pem' }) as string;
+const signingPrivateKeyPem = signingKeyPair.privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+const signingKeyId = computeKeyId(signingPublicKeyPem);
+function signDirectoryText(text: string): string {
+  return sign(
+    'RSA-SHA256', Buffer.from(text, 'utf8'),
+    { key: signingPrivateKeyPem, padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: constants.RSA_PSS_SALTLEN_DIGEST },
+  ).toString('base64url');
+}
+
 let ownerToken = '';
 let secondToken = '';
 let ownerIdentityId = '';
 let secondIdentityId = '';
 
-test('managers create their own identity records and public-key lists every current manager', async () => {
+test('managers create their own identity records; public-key offers only admitted managers (#203)', async () => {
   ownerToken = await login('owner@example.test', 'owner-password');
   secondToken = await login('second@example.test', 'second-password');
   // Provisioning flagged the first manager as the designated owner.
@@ -247,7 +271,7 @@ test('managers create their own identity records and public-key lists every curr
     method: 'PUT', headers: authed(secondToken), body: JSON.stringify(secondBody),
   });
   assert.equal(secondCreated.status, 201);
-  const secondJson = await secondCreated.json() as { identity: { managerIdentityId: string; keyId: string; isOwner: boolean } };
+  const secondJson = await secondCreated.json() as { identity: { managerIdentityId: string; keyId: string; isOwner: boolean; admitted: boolean } };
   secondIdentityId = secondJson.identity.managerIdentityId;
   assert.equal(secondJson.identity.isOwner, false);
 
@@ -262,16 +286,20 @@ test('managers create their own identity records and public-key lists every curr
   assert.equal(own.status, 200);
   assert.equal(((await own.json()) as { identity: { managerIdentityId: string } }).identity.managerIdentityId, secondIdentityId);
 
-  // Public-key endpoint returns all current managers with fingerprints and no envelopes.
+  // #203: identity creation alone does not change the offered set. The
+  // owner identity is admitted from creation (genesis invariant); the
+  // second manager's fresh identity is unadmitted until a signed-directory
+  // publish lists it, so recorders keep seeing exactly {owner}.
+  assert.equal(secondJson.identity.admitted, false);
   const publicKeys = await fetch(`${baseUrl}/api/readings/public-key`, { headers: authed(secondToken) });
   assert.equal(publicKeys.status, 200);
   const publicJson = await publicKeys.json() as {
     managers: Array<{ managerIdentityId: string; publicKeyPem: string; keyId: string; isOwner: boolean }>;
   };
-  assert.equal(publicJson.managers.length, 2);
+  assert.equal(publicJson.managers.length, 1);
   assert.deepEqual(
-    publicJson.managers.map(manager => manager.keyId).sort(),
-    [computeKeyId(ownerBody.publicKeyPem), computeKeyId(secondBody.publicKeyPem)].sort(),
+    publicJson.managers.map(manager => manager.keyId),
+    [computeKeyId(ownerBody.publicKeyPem)],
   );
   assert.equal(JSON.stringify(publicJson).includes('encryptedPrivateKey'), false);
 });
@@ -290,10 +318,8 @@ test('public-key list excludes identities whose manager account is inactive (#13
 });
 
 test('owner signing key and signed manager directory (#138)', async () => {
-  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-  const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }) as string;
-  const privateKeyPem = privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
-  const keyId = computeKeyId(publicKeyPem);
+  const publicKeyPem = signingPublicKeyPem;
+  const keyId = signingKeyId;
   const envelope = {
     encryptedPrivateKey: 'A'.repeat(200),
     salt: 'A'.repeat(22),
@@ -325,37 +351,75 @@ test('owner signing key and signed manager directory (#138)', async () => {
   // No directory published yet.
   assert.equal((await fetch(`${baseUrl}/api/readings/manager-directory`, { headers: authed(ownerToken) })).status, 404);
 
-  const pubkeys = await (await fetch(`${baseUrl}/api/readings/public-key`, { headers: authed(ownerToken) })).json() as {
-    managers: Array<{ managerIdentityId: string; keyId: string }>;
+  // #203 owner-only full-set listing: the owner sees the unadmitted joiner
+  // (flagged admitted:false); the main manager gets 403.
+  const fullSet = await (await fetch(`${baseUrl}/api/readings/public-key/all`, { headers: authed(ownerToken) })).json() as {
+    managers: Array<{ managerIdentityId: string; keyId: string; isOwner: boolean; admitted: boolean }>;
   };
-  const canonical = canonicalManagerDirectory(1, pubkeys.managers);
-  const signDirectory = (text: string) => sign(
-    'RSA-SHA256', Buffer.from(text, 'utf8'),
-    { key: privateKeyPem, padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: constants.RSA_PSS_SALTLEN_DIGEST },
-  ).toString('base64url');
+  assert.equal(fullSet.managers.length, 2);
+  const ownerEntry = fullSet.managers.find(manager => manager.isOwner)!;
+  const secondEntry = fullSet.managers.find(manager => !manager.isOwner)!;
+  assert.equal(ownerEntry.admitted, true);
+  assert.equal(secondEntry.admitted, false);
+  assert.equal((await fetch(`${baseUrl}/api/readings/public-key/all`, { headers: authed(secondToken) })).status, 403);
+
+  const signDirectory = signDirectoryText;
   const putDirectory = (token: string, version: number, directory: string, signature: string) => fetch(
     `${baseUrl}/api/readings/manager-directory`, {
       method: 'PUT', headers: authed(token), body: JSON.stringify({ version, directory, signature }),
     },
   );
+  const bothCanonical = (version: number) => canonicalManagerDirectory(version, [ownerEntry, secondEntry]);
 
-  // Only the owner publishes; bad signature and stale sets are rejected.
-  assert.equal((await putDirectory(secondToken, 1, canonical, signDirectory(canonical))).status, 403);
-  assert.equal((await putDirectory(ownerToken, 1, canonical, signDirectory('tampered'))).status, 400);
-  const staleCanonical = canonicalManagerDirectory(1, pubkeys.managers.slice(0, 1));
-  assert.equal((await putDirectory(ownerToken, 1, staleCanonical, signDirectory(staleCanonical))).status, 400);
+  // Only the owner publishes (the main manager still gets 403); bad
+  // signatures, wrong-key entries, owner-excluding directories, and
+  // duplicate entries are rejected.
+  assert.equal((await putDirectory(secondToken, 1, bothCanonical(1), signDirectory(bothCanonical(1)))).status, 403);
+  assert.equal((await putDirectory(ownerToken, 1, bothCanonical(1), signDirectory('tampered'))).status, 400);
+  const wrongKey = canonicalManagerDirectory(1, [{ managerIdentityId: ownerEntry.managerIdentityId, keyId: 'F'.repeat(64) }]);
+  assert.equal((await putDirectory(ownerToken, 1, wrongKey, signDirectory(wrongKey))).status, 400);
+  const excludingOwner = canonicalManagerDirectory(1, [secondEntry]);
+  const excludingOwnerResponse = await putDirectory(ownerToken, 1, excludingOwner, signDirectory(excludingOwner));
+  assert.equal(excludingOwnerResponse.status, 400);
+  assert.match(((await excludingOwnerResponse.json()) as { error: string }).error, /must include the publishing owner/);
+  const duplicate = canonicalManagerDirectory(1, [ownerEntry, ownerEntry]);
+  assert.equal((await putDirectory(ownerToken, 1, duplicate, signDirectory(duplicate))).status, 400);
 
-  assert.equal((await putDirectory(ownerToken, 1, canonical, signDirectory(canonical))).status, 201);
+  // A subset publish is now valid: v1 = {owner} admits nobody new, and the
+  // offered set is unchanged (the joiner stays unadmitted).
+  const v1 = canonicalManagerDirectory(1, [ownerEntry]);
+  assert.equal((await putDirectory(ownerToken, 1, v1, signDirectory(v1))).status, 201);
   // Version must advance monotonically.
-  assert.equal((await putDirectory(ownerToken, 1, canonical, signDirectory(canonical))).status, 409);
+  assert.equal((await putDirectory(ownerToken, 1, v1, signDirectory(v1))).status, 409);
+  const offeredAfterV1 = await (await fetch(`${baseUrl}/api/readings/public-key`, { headers: authed(ownerToken) })).json() as {
+    managers: Array<{ managerIdentityId: string }>;
+  };
+  assert.deepEqual(offeredAfterV1.managers.map(manager => manager.managerIdentityId), [ownerEntry.managerIdentityId]);
+
+  // Publishing v2 listing the joiner admits them atomically (audited):
+  // the offered set flips to exactly the directory contents.
+  const admittedEventsBefore = securityEvents.filter(event => event.action === 'manager.admission' && event.outcome === 'admitted').length;
+  const v2 = bothCanonical(2);
+  assert.equal((await putDirectory(ownerToken, 2, v2, signDirectory(v2))).status, 201);
+  const offeredAfterV2 = await (await fetch(`${baseUrl}/api/readings/public-key`, { headers: authed(ownerToken) })).json() as {
+    managers: Array<{ managerIdentityId: string }>;
+  };
+  assert.deepEqual(
+    offeredAfterV2.managers.map(manager => manager.managerIdentityId).sort(),
+    [ownerEntry.managerIdentityId, secondEntry.managerIdentityId].sort(),
+  );
+  assert.equal(
+    securityEvents.filter(event => event.action === 'manager.admission' && event.outcome === 'admitted').length,
+    admittedEventsBefore + 1,
+  );
 
   const directory = await fetch(`${baseUrl}/api/readings/manager-directory`, { headers: authed(secondToken) });
   assert.equal(directory.status, 200);
   const directoryBody = await directory.json() as {
     version: number; directory: string; signature: string; signingKeyId: string; signingPublicKeyPem: string;
   };
-  assert.equal(directoryBody.version, 1);
-  assert.equal(directoryBody.directory, canonical);
+  assert.equal(directoryBody.version, 2);
+  assert.equal(directoryBody.directory, v2);
   assert.equal(directoryBody.signingKeyId, keyId);
   assert.equal(directoryBody.signingPublicKeyPem, publicKeyPem);
 });
@@ -445,4 +509,73 @@ test('recovery rotation replaces both envelopes atomically over HTTP (issue #74)
     body: JSON.stringify({ passphraseEnvelope: { encryptedPrivateKey: 'short' }, recoveryEnvelope: {} }),
   });
   assert.equal(invalid.status, 400);
+});
+
+test('a new joiner does not change the offered set until publish admits them, and onboarding prepare is gated (#203)', async () => {
+  const thirdToken = await login('third@example.test', 'third-password');
+  const offeredIds = async (token: string) => {
+    const response = await fetch(`${baseUrl}/api/readings/public-key`, { headers: authed(token) });
+    assert.equal(response.status, 200);
+    return ((await response.json()) as { managers: Array<{ managerIdentityId: string }> }).managers
+      .map(manager => manager.managerIdentityId).sort();
+  };
+
+  // The offered set after directory v2 is {owner, second}.
+  const beforeJoiner = await offeredIds(thirdToken);
+  assert.deepEqual(beforeJoiner, [ownerIdentityId, secondIdentityId].sort());
+
+  // The joiner creates their identity: it exists and unlocks normally, but
+  // the recorder-visible set does not change (recorders keep recording).
+  const thirdBody = makeIdentityBody('G');
+  const thirdCreated = await fetch(`${baseUrl}/api/readings/manager-identity`, {
+    method: 'PUT', headers: authed(thirdToken), body: JSON.stringify(thirdBody),
+  });
+  assert.equal(thirdCreated.status, 201);
+  const thirdJson = await thirdCreated.json() as { identity: { managerIdentityId: string; keyId: string; admitted: boolean } };
+  const thirdIdentityId = thirdJson.identity.managerIdentityId;
+  assert.equal(thirdJson.identity.admitted, false);
+  assert.deepEqual(await offeredIds(thirdToken), beforeJoiner);
+
+  // The owner full set shows the joiner unadmitted; non-owners cannot read it.
+  const fullSetResponse = await fetch(`${baseUrl}/api/readings/public-key/all`, { headers: authed(ownerToken) });
+  assert.equal(fullSetResponse.status, 200);
+  const fullSet = await fullSetResponse.json() as {
+    managers: Array<{ managerIdentityId: string; keyId: string; isOwner: boolean; admitted: boolean }>;
+  };
+  assert.equal(fullSet.managers.find(manager => manager.managerIdentityId === thirdIdentityId)?.admitted, false);
+  assert.equal((await fetch(`${baseUrl}/api/readings/public-key/all`, { headers: authed(thirdToken) })).status, 403);
+
+  // Publish-before-rewrap gate: onboarding targeting the unadmitted joiner
+  // is rejected with 409 directing the owner to publish first.
+  const gatedBody = JSON.stringify({
+    kind: 'onboarding',
+    targetManagerIdentityIds: [ownerIdentityId, secondIdentityId, thirdIdentityId],
+    sessionIds: [SESSION_1],
+  });
+  const gated = await fetch(`${baseUrl}/api/readings/rewrap/operations`, {
+    method: 'POST', headers: authed(ownerToken), body: gatedBody,
+  });
+  assert.equal(gated.status, 409);
+  assert.match(((await gated.json()) as { error: string }).error, /not admitted yet.*Publish a signed manager directory/s);
+
+  // Publishing v3 listing the joiner admits them atomically (audited) and
+  // the offered set flips to exactly the directory contents.
+  const admissionEventsBefore = securityEvents.filter(event => event.action === 'manager.admission').length;
+  const v3 = canonicalManagerDirectory(3, fullSet.managers);
+  const published = await fetch(`${baseUrl}/api/readings/manager-directory`, {
+    method: 'PUT', headers: authed(ownerToken),
+    body: JSON.stringify({ version: 3, directory: v3, signature: signDirectoryText(v3) }),
+  });
+  assert.equal(published.status, 201);
+  assert.equal(
+    securityEvents.filter(event => event.action === 'manager.admission').length,
+    admissionEventsBefore + 1,
+  );
+  assert.deepEqual(await offeredIds(thirdToken), [ownerIdentityId, secondIdentityId, thirdIdentityId].sort());
+
+  // Now the onboarding rewrap prepares.
+  const prepared = await fetch(`${baseUrl}/api/readings/rewrap/operations`, {
+    method: 'POST', headers: authed(ownerToken), body: gatedBody,
+  });
+  assert.equal(prepared.status, 201);
 });

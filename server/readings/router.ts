@@ -5,6 +5,7 @@ import type { RequestHandler } from 'express';
 import {
   IdentityServiceError,
   MANAGER_IDENTITY_SCHEMA_SQL,
+  applyDirectoryAdmission,
   authorizeEnvelopeFetch,
   commitRewrapOperation,
   computeKeyId,
@@ -65,6 +66,7 @@ function identityJson(identity: ManagerIdentityRecord) {
     publicKeyPem: identity.publicKeyPem,
     keyId: identity.keyId,
     isOwner: identity.isOwner,
+    admitted: identity.admitted,
     status: identity.status,
     ...identity.passphraseEnvelope,
     recoveryEncryptedPrivateKey: identity.recoveryEnvelope?.encryptedPrivateKey ?? null,
@@ -120,6 +122,18 @@ export function createReadingsRouter(
         signature TEXT NOT NULL, signing_key_id TEXT NOT NULL, created_by TEXT NOT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);
       await pool.query('ALTER TABLE app_users ADD COLUMN IF NOT EXISTS is_owner BOOLEAN NOT NULL DEFAULT FALSE');
+      // Issue #203 admission backfill (idempotent, safe to re-run each
+      // startup): a current identity is admitted iff it is the designated
+      // owner's or is listed in the latest published directory. On the
+      // pre-#203 production set this admits owner + main manager and
+      // leaves the spectator unadmitted.
+      await pool.query(`UPDATE manager_identities mi SET admitted = (
+        mi.is_owner = TRUE
+        OR EXISTS (SELECT 1 FROM app_users a WHERE a.firebase_uid = mi.firebase_uid AND a.is_owner = TRUE AND a.role = 'manager' AND a.active = TRUE)
+        OR EXISTS (SELECT 1 FROM manager_directories d
+          WHERE d.version = (SELECT COALESCE(MAX(version), 0) FROM manager_directories)
+            AND d.directory::jsonb @> jsonb_build_object('managers', jsonb_build_array(jsonb_build_object('managerIdentityId', mi.id::text))))
+      ), updated_at = NOW() WHERE mi.status = 'current'`);
       // One-time migration of the retired singleton vault into the designated
       // owner's identity record. The vault table itself is left in place but is
       // never read by request handlers again.
@@ -149,8 +163,8 @@ export function createReadingsRouter(
           const recoveryValid = !recovery || isValidKeyEnvelope(recovery);
           if (passphraseValid && recoveryValid) {
             await pool.query(
-              `INSERT INTO manager_identities (id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations)
-               VALUES ($1,$2,$3,$4,TRUE,'current',$5,$6,$7,$8,$9,$10,$11,$12)
+              `INSERT INTO manager_identities (id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations,admitted)
+               VALUES ($1,$2,$3,$4,TRUE,'current',$5,$6,$7,$8,$9,$10,$11,$12,TRUE)
                ON CONFLICT (firebase_uid) WHERE status = 'current' DO NOTHING`,
               [
                 randomUUID(), ownerUid, vaultRow.public_key_pem, computeKeyId(vaultRow.public_key_pem),
@@ -167,10 +181,20 @@ export function createReadingsRouter(
   };
 
   // Identities eligible to be offered to recorders: current status AND an
-  // active manager account (#138 key stacking). Leftover identities from
-  // deleted/fake accounts and revoked managers drop out here even while
-  // their identity row still says 'current'.
+  // active manager account (#138 key stacking) AND admitted (#203).
+  // Leftover identities from deleted/fake accounts and revoked managers
+  // drop out here even while their identity row still says 'current', and
+  // a freshly created identity stays invisible until a signed-directory
+  // publish admits it. The owner identity is always admitted, so the
+  // pre-v1 offered set after owner setup is exactly {owner}.
   const offerableManagers = async (): Promise<ManagerIdentityRecord[]> => {
+    return (await fullSetManagers()).filter(manager => manager.admitted);
+  };
+
+  // Owner-view full set (#203): every current identity of an active
+  // manager account, admitted or not. Used to build signed directories
+  // and rewrap target lists; never served to recorders/non-owners.
+  const fullSetManagers = async (): Promise<ManagerIdentityRecord[]> => {
     const activeManagers = await pool.query("SELECT firebase_uid FROM app_users WHERE role = 'manager' AND active = TRUE");
     const activeUids = new Set(activeManagers.rows.map(row => String(row.firebase_uid)));
     return (await listCurrentManagerIdentities(pool)).filter(manager => activeUids.has(manager.firebaseUid));
@@ -185,6 +209,26 @@ export function createReadingsRouter(
       }
       response.set('Cache-Control', 'no-store').json({ managers: managers.map(publicManagerJson) });
     } catch { response.status(503).json({ error: 'Could not load the encryption public keys' }); }
+  });
+
+  // Owner-only full-set listing (#203): current identities of active
+  // managers including unadmitted ones, each flagged with `admitted`.
+  // The owner uses this opposite view to build signed directories (the
+  // publish is the admission decision) and rewrap target lists (e.g. a
+  // reset manager's new, still-unadmitted identity). Non-owners — main
+  // manager and recorders alike — get 403 and keep the admitted-only
+  // listing above.
+  router.get('/public-key/all', requireUser, ensureSchema, async (request, response) => {
+    if (!request.authUser?.isOwner) {
+      response.status(403).json({ error: 'Only the designated owner can list all manager identities' });
+      return;
+    }
+    try {
+      const managers = await fullSetManagers();
+      response.set('Cache-Control', 'no-store').json({
+        managers: managers.map(manager => ({ ...publicManagerJson(manager), admitted: manager.admitted })),
+      });
+    } catch { response.status(503).json({ error: 'Could not load the manager identities' }); }
   });
 
   // Owner signing key + signed manager directory (#138): recorders pin
@@ -271,6 +315,10 @@ export function createReadingsRouter(
     if (!parsed || parsed.version !== body.version) { response.status(400).json({ error: 'Manager directory is invalid' }); return; }
     const canonical = canonicalManagerDirectory(parsed.version, parsed.managers);
     if (canonical !== body.directory) { response.status(400).json({ error: 'Manager directory must be in canonical form' }); return; }
+    const listedIds = parsed.managers.map(manager => manager.managerIdentityId);
+    if (new Set(listedIds).size !== listedIds.length) {
+      response.status(400).json({ error: 'Manager directory lists a manager more than once' }); return;
+    }
     try {
       const signing = await pool.query<{ public_key_pem: string; key_id: string }>(
         'SELECT public_key_pem, key_id FROM owner_signing_keys WHERE firebase_uid = $1', [request.authUser.uid],
@@ -280,17 +328,46 @@ export function createReadingsRouter(
       if (!verifyManagerDirectorySignature(signingRow.public_key_pem, canonical, body.signature)) {
         response.status(400).json({ error: 'Manager directory signature is invalid' }); return;
       }
-      const offerable = await offerableManagers();
-      const expected = canonicalManagerDirectory(parsed.version, offerable.map(manager => ({ managerIdentityId: manager.managerIdentityId, keyId: manager.keyId })));
-      if (expected !== canonical) { response.status(400).json({ error: 'Manager directory does not match the current managers' }); return; }
+      // Admission validation (#203): the directory may list any subset of
+      // the full current-of-active set — every entry must be a current
+      // identity of an active manager account with a matching keyId. It
+      // no longer has to equal the offered (admitted) set, and it must
+      // include the publishing owner's own identity (owner invariant:
+      // the owner can never be published out of the admitted set).
+      const fullSet = await fullSetManagers();
+      const byIdentityId = new Map(fullSet.map(manager => [manager.managerIdentityId, manager]));
+      for (const entry of parsed.managers) {
+        const identity = byIdentityId.get(entry.managerIdentityId);
+        if (!identity || identity.keyId !== entry.keyId) {
+          response.status(400).json({ error: 'Manager directory entry does not match a current identity of an active manager' }); return;
+        }
+      }
+      const ownerIdentity = await getCurrentIdentityForUser(pool, request.authUser.uid);
+      if (!ownerIdentity || !listedIds.includes(ownerIdentity.managerIdentityId)) {
+        response.status(400).json({ error: 'Manager directory must include the publishing owner' }); return;
+      }
       const latest = await pool.query<{ v: number | string }>('SELECT COALESCE(MAX(version), 0) AS v FROM manager_directories');
       if (parsed.version !== Number(latest.rows[0]?.v ?? 0) + 1) {
         response.status(409).json({ error: 'Manager directory version must be the next version' }); return;
       }
-      await pool.query(
-        'INSERT INTO manager_directories (id, version, directory, signature, signing_key_id, created_by) VALUES ($1,$2,$3,$4,$5,$6)',
-        [randomUUID(), parsed.version, canonical, body.signature, signingRow.key_id, request.authUser.uid],
-      );
+      // Publish = admission, atomically: insert the directory row, flip
+      // `admitted` to exactly the listed set (owner invariant aside),
+      // and audit each flip in the same transaction.
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query(
+          'INSERT INTO manager_directories (id, version, directory, signature, signing_key_id, created_by) VALUES ($1,$2,$3,$4,$5,$6)',
+          [randomUUID(), parsed.version, canonical, body.signature, signingRow.key_id, request.authUser.uid],
+        );
+        await applyDirectoryAdmission(client, request.authUser.uid, listedIds);
+        await client.query('COMMIT');
+      } catch (error) {
+        try { await client.query('ROLLBACK'); } catch { /* Nothing to roll back after a failed BEGIN. */ }
+        throw error;
+      } finally {
+        client.release();
+      }
       response.status(201).json({ version: parsed.version });
     } catch { response.status(503).json({ error: 'Could not publish the manager directory' }); }
   });

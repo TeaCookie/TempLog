@@ -55,6 +55,12 @@ export type ManagerIdentityRecord = {
   // republication and recorder encryption stop offering it immediately,
   // while retained sessions keep their old wraps until the recovery rewrap.
   status: 'current' | 'retired' | 'pending' | 'displaced';
+  // Issue #203: recorder-visible admission. Only admitted current identities
+  // are offered to recorders (and must match the owner-signed directory).
+  // Identity creation alone never admits a non-owner manager; the owner's
+  // signed-directory publish is the admission point. The designated owner's
+  // identity is always admitted, so genesis (pre-v1) offers exactly {owner}.
+  admitted: boolean;
   passphraseEnvelope: KeyEnvelope;
   recoveryEnvelope: KeyEnvelope | null;
   // Offline master-recovery envelope protecting this private key under the
@@ -107,7 +113,7 @@ export class IdentityServiceError extends Error {
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const KEY_ID_PATTERN = /^[A-F0-9]{64}$/;
-const IDENTITY_COLUMNS = 'id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations,master_recovery_encrypted_private_key,master_recovery_salt,master_recovery_iv,master_recovery_kdf_iterations,created_at,retired_at';
+const IDENTITY_COLUMNS = 'id,firebase_uid,public_key_pem,key_id,is_owner,status,admitted,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations,master_recovery_encrypted_private_key,master_recovery_salt,master_recovery_iv,master_recovery_kdf_iterations,created_at,retired_at';
 const OPERATION_COLUMNS = 'id,kind,state,initiated_by,target_manager_identity_ids,session_ids,retire_manager_identity_id,session_key_hashes,created_at,committed_at';
 const RESET_COLUMNS = 'id,firebase_uid,displaced_manager_identity_id,status,requested_by,rewrap_operation_id,created_at,updated_at,completed_at';
 
@@ -120,6 +126,7 @@ export const MANAGER_IDENTITY_SCHEMA_SQL = [
     key_id TEXT NOT NULL,
     is_owner BOOLEAN NOT NULL DEFAULT FALSE,
     status TEXT NOT NULL DEFAULT 'current' CHECK (status IN ('current', 'retired', 'pending', 'displaced')),
+    admitted BOOLEAN NOT NULL DEFAULT FALSE,
     encrypted_private_key TEXT NOT NULL,
     salt TEXT NOT NULL,
     iv TEXT NOT NULL,
@@ -195,6 +202,7 @@ export const MANAGER_IDENTITY_SCHEMA_SQL = [
   'ALTER TABLE security_events DROP CONSTRAINT IF EXISTS security_events_outcome_check',
   'ALTER TABLE security_events DROP CONSTRAINT IF EXISTS security_events_event_class_check',
   // Issue #70: master-recovery envelope columns and the 'pending' successor status.
+  'ALTER TABLE manager_identities ADD COLUMN IF NOT EXISTS admitted BOOLEAN NOT NULL DEFAULT FALSE',
   'ALTER TABLE manager_identities ADD COLUMN IF NOT EXISTS master_recovery_encrypted_private_key TEXT',
   'ALTER TABLE manager_identities ADD COLUMN IF NOT EXISTS master_recovery_salt TEXT',
   'ALTER TABLE manager_identities ADD COLUMN IF NOT EXISTS master_recovery_iv TEXT',
@@ -265,6 +273,9 @@ function identityRecordFromRow(row: Record<string, unknown>): ManagerIdentityRec
     keyId: String(row.key_id),
     isOwner: row.is_owner === true,
     status: row.status === 'retired' ? 'retired' : row.status === 'pending' ? 'pending' : row.status === 'displaced' ? 'displaced' : 'current',
+    // Rows predating the admitted column (or built by test fakes) fall back
+    // to the owner invariant: an owner-flagged identity is admitted.
+    admitted: row.admitted === undefined ? row.is_owner === true : row.admitted === true,
     passphraseEnvelope: {
       encryptedPrivateKey: String(row.encrypted_private_key ?? ''),
       salt: String(row.salt ?? ''),
@@ -402,6 +413,42 @@ export async function listCurrentIdentitiesForUser(database: IdentityDatabase, u
 }
 
 /**
+ * Apply directory-publish admission (issue #203): every listed current
+ * identity becomes admitted and every other current identity becomes
+ * unadmitted, except that an owner-flagged identity can never be
+ * unadmitted (the owner invariant). Each actual flip is audited as a
+ * significant `manager.admission` security event. Run inside the publish
+ * transaction by the readings router so the directory row, the admission
+ * flips, and their audit events commit atomically.
+ */
+export async function applyDirectoryAdmission(
+  database: IdentityDatabase,
+  actorUid: string,
+  admittedIdentityIds: string[],
+): Promise<{ admitted: string[]; unadmitted: string[] }> {
+  const listed = new Set(admittedIdentityIds);
+  const admitted: string[] = [];
+  const unadmitted: string[] = [];
+  for (const identity of await listCurrentManagerIdentities(database)) {
+    const desired = identity.isOwner || listed.has(identity.managerIdentityId);
+    if (desired === identity.admitted) continue;
+    const updated = await database.query(
+      "UPDATE manager_identities SET admitted = $1, updated_at = NOW() WHERE id = $2 AND status = 'current' RETURNING id",
+      [desired, identity.managerIdentityId],
+    );
+    if (!updated.rowCount) continue;
+    (desired ? admitted : unadmitted).push(identity.managerIdentityId);
+    await writeSecurityEvent(database, {
+      actorUid,
+      target: identity.firebaseUid,
+      action: 'manager.admission',
+      outcome: desired ? 'admitted' : 'unadmitted',
+    });
+  }
+  return { admitted, unadmitted };
+}
+
+/**
  * Reconcile a legacy manager identity with a later provider-provisioned owner
  * designation (issue #123). Identities created before the account was flagged
  * `is_owner` in `app_users` carry a stale `is_owner = FALSE` on the identity
@@ -426,12 +473,14 @@ export async function reconcileLegacyOwnerIdentity(
   const identity = currents[0] ?? null;
   if (!identity) return { identity: null, flagFixed: false, needsIdentity: true };
   let flagFixed = false;
-  if (!identity.isOwner) {
+  if (!identity.isOwner || !identity.admitted) {
+    // Owner invariant (#203): the designated owner's identity is always
+    // admitted, including when reconciled after the fact.
     await database.query(
-      "UPDATE manager_identities SET is_owner = TRUE, updated_at = NOW() WHERE id = $1 AND status = 'current'",
+      "UPDATE manager_identities SET is_owner = TRUE, admitted = TRUE, updated_at = NOW() WHERE id = $1 AND status = 'current'",
       [identity.managerIdentityId],
     );
-    flagFixed = true;
+    flagFixed = !identity.isOwner;
   }
   await writeSecurityEvent(database, {
     actorUid, target: uid, action: 'owner.bootstrapped', outcome: 'reconciled',
@@ -460,13 +509,17 @@ export async function createManagerIdentity(
   const recovery = isValidKeyEnvelope(input.recoveryEnvelope) ? input.recoveryEnvelope : null;
   const master = isValidKeyEnvelope(input.masterEnvelope) ? input.masterEnvelope : null;
   const result = await database.query(
-    `INSERT INTO manager_identities (id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations,master_recovery_encrypted_private_key,master_recovery_salt,master_recovery_iv,master_recovery_kdf_iterations)
-     VALUES ($1,$2,$3,$4,$5,'current',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING ${IDENTITY_COLUMNS}`,
+    `INSERT INTO manager_identities (id,firebase_uid,public_key_pem,key_id,is_owner,status,encrypted_private_key,salt,iv,kdf_iterations,recovery_encrypted_private_key,recovery_salt,recovery_iv,recovery_kdf_iterations,master_recovery_encrypted_private_key,master_recovery_salt,master_recovery_iv,master_recovery_kdf_iterations,admitted)
+     VALUES ($1,$2,$3,$4,$5,'current',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING ${IDENTITY_COLUMNS}`,
     [
       randomUUID(), uid, input.publicKeyPem, keyId, isOwner,
       input.passphraseEnvelope.encryptedPrivateKey, input.passphraseEnvelope.salt, input.passphraseEnvelope.iv, input.passphraseEnvelope.kdfIterations,
       recovery?.encryptedPrivateKey ?? null, recovery?.salt ?? null, recovery?.iv ?? null, recovery?.kdfIterations ?? null,
       master?.encryptedPrivateKey ?? null, master?.salt ?? null, master?.iv ?? null, master?.kdfIterations ?? null,
+      // #203: only the designated owner's identity starts admitted (the
+      // genesis invariant); every later manager starts unadmitted and is
+      // admitted by an owner-signed directory publish listing them.
+      isOwner,
     ],
   );
   if (!result.rows[0]) throw new IdentityServiceError('Could not create the manager identity', 503);
@@ -844,9 +897,28 @@ export async function prepareRewrapOperation(
     }
   }
   const expectedKeyHashes = validateExpectedKeyHashes(input.expectedKeyHashes, sessionIds);
+  const targets: ManagerIdentityRecord[] = [];
   for (const targetId of targetManagerIdentityIds) {
     const target = await getIdentityById(database, targetId);
     if (!target || target.status !== 'current') throw new IdentityServiceError(`Target manager identity is not current: ${targetId}`, 400);
+    targets.push(target);
+  }
+  // Publish-before-rewrap gate (issue #203): an onboarding rewrap may only
+  // target identities already admitted by a signed-directory publish.
+  // Sessions recorded after admission encrypt to the joiner; this rewrap's
+  // prepare-time snapshot covers everything recorded before, so no session
+  // can fall between the two mechanisms. Other kinds are deliberately
+  // ungated: recovery successors are still 'pending' (cannot be published
+  // first), reset-key is gap-safe either order, and migration targets the
+  // admitted set from the UI.
+  if (input.kind === 'onboarding') {
+    const unadmitted = targets.filter(target => !target.admitted);
+    if (unadmitted.length) {
+      throw new IdentityServiceError(
+        `Onboarding rewrap targets are not admitted yet: ${unadmitted.map(target => target.managerIdentityId).join(', ')}. Publish a signed manager directory listing them first`,
+        409,
+      );
+    }
   }
   let retireRecord: ManagerIdentityRecord | null = null;
   if (retireManagerIdentityId) {
@@ -1116,7 +1188,9 @@ export async function commitRewrapOperation(
           if (!target || target.status !== 'pending') continue;
           if (retiring && target.firebaseUid !== retiring.firebaseUid) continue;
           const promoted = await client.query(
-            "UPDATE manager_identities SET status = 'current', retired_at = NULL, updated_at = NOW() WHERE id = $1 AND status = 'pending' RETURNING id",
+            // #203 owner invariant: the promoted successor owner identity
+            // is admitted at promotion.
+            "UPDATE manager_identities SET status = 'current', admitted = TRUE, retired_at = NULL, updated_at = NOW() WHERE id = $1 AND status = 'pending' RETURNING id",
             [targetId],
           );
           if (!promoted.rowCount) throw new IdentityServiceError('Pending successor owner identity could not be promoted', 409);
