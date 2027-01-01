@@ -40,6 +40,27 @@ type SessionRow = {
   envelope_version?: number | null; key_wraps?: SessionKeyWrap[] | string | null;
   uploaded_at: Date | string; updated_at: Date | string;
 };
+
+/**
+ * Finalize expired recording drafts and purge expired session rows.
+ * Shared by the standalone compatibility endpoint and the combined scheduled
+ * endpoint so both paths retain identical deadline and retention semantics.
+ */
+export async function runSessionSweep(pool: Pool, nowDate: Date): Promise<{
+  finalizedCount: number;
+  expiredDeletedCount: number;
+  sweptAt: string;
+}> {
+  const expiredDeletedCount = await purgeExpiredSessions(pool, nowDate);
+  const result = await pool.query<SessionRow>(`
+    UPDATE sessions /* sweep */
+    SET recording_status = 'finalized', finalization_reason = 'deadline', finalized_at = $1, updated_at = $1
+    WHERE recording_status = 'draft' AND (hour_slot + INTERVAL '2 hours') <= $1
+    RETURNING id
+  `, [nowDate.toISOString()]);
+  return { finalizedCount: result.rows.length, expiredDeletedCount, sweptAt: nowDate.toISOString() };
+}
+
 type NormalizedSnapshot = {
   snapshotVersion: number; ciphertext: string; iv: string; wrappedKey: string | null;
   wraps: SessionKeyWrap[] | null; envelopeVersion: number | null;
@@ -443,11 +464,8 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     };
   }
 
-  // Finalization sweep (Vercel Schedule invokes GET; see vercel.json
-  // `schedules`, migrated from legacy `crons` which the Hobby plan limits to
-  // once per day while Schedules allow every 15 minutes). Protected by the
-  // CRON_SECRET bearer token; fails closed with 503 when unset. Idempotent:
-  // only drafts past their deadline transition, so re-runs finalize zero rows.
+  // Finalization sweep (Vercel Schedule invokes GET; see vercel.json).
+  // CRON_SECRET authentication is fail-closed; the operation is idempotent.
   const handleSweep: RequestHandler = async (request, response) => {
     const secret = process.env.CRON_SECRET;
     if (!secret) {
@@ -464,16 +482,8 @@ export function createSessionsRouter(pool: Pool, requireManager: RequestHandler,
     }
     const nowDate = now();
     try {
-      const expiredDeleted = await purgeExpiredSessions(pool, nowDate);
-      const result = await pool.query<SessionRow>(`
-        UPDATE sessions /* sweep */
-        SET recording_status = 'finalized', finalization_reason = 'deadline', finalized_at = $1, updated_at = $1
-        WHERE recording_status = 'draft' AND (hour_slot + INTERVAL '2 hours') <= $1
-        RETURNING id
-      `, [nowDate.toISOString()]);
-      response.set('Cache-Control', 'no-store').json({
-        ok: true, ack: 'sweep', finalizedCount: result.rows.length, expiredDeletedCount: expiredDeleted, sweptAt: nowDate.toISOString(),
-      });
+      const summary = await runSessionSweep(pool, nowDate);
+      response.set('Cache-Control', 'no-store').json({ ok: true, ack: 'sweep', ...summary });
     } catch { response.status(503).json({ error: 'Finalization sweep failed' }); }
   };
   router.get('/sweep', handleSweep);
