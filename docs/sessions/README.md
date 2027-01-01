@@ -1,8 +1,8 @@
-# Session summaries
+# Engineering session summaries
 
-Archived summaries of overnight agent sessions, oldest first. Naming:
-the bare date is the day's first session; `-2`, `-3` are later
-same-day sessions.
+Archived summaries of engineering sessions, listed oldest first. These documents preserve implementation context, decisions, verification evidence, and follow-up notes; they are not customer-facing documentation or product release notes.
+
+Naming: the bare date is the day's first session; `-2`, `-3` are later same-day sessions.
 
 - [session-2026-12-12-summary.md](session-2026-12-12-summary.md) — (1) Overnight parallel implementation; PRs #78–#89 merged.
 - [session-2026-12-12-2-summary.md](session-2026-12-12-2-summary.md) — (2) Overnight workflow run; PRs #91–#98 merged.
