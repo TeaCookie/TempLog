@@ -242,6 +242,14 @@ const database = {
       const rows = [...sessions.values()].filter(row => row.ciphertext !== null);
       return { rows, rowCount: rows.length };
     }
+    if (sql.trim() === 'DELETE FROM sessions WHERE hour_slot < $1') {
+      const cutoff = Date.parse(String(values[0]));
+      let removed = 0;
+      for (const [id, row] of [...sessions.entries()]) {
+        if (Date.parse(row.hour_slot) < cutoff) { sessions.delete(id); removed++; }
+      }
+      return { rows: [], rowCount: removed };
+    }
     if (sql.includes('CREATE TABLE') || sql.includes('CREATE UNIQUE INDEX') || sql.includes('CREATE INDEX') ||
       sql.includes('ALTER TABLE') || sql.includes('DO $$') || sql.includes('security_events') ||
       sql.includes('UPDATE sessions SET sync_completed_at = finalized_at') ||
@@ -455,6 +463,28 @@ async function sweep(token = 'test-cron-secret') {
     headers: { Authorization: `Bearer ${token}` },
   });
 }
+
+test('combined scheduled sweep authenticates and runs session and reminder maintenance in one request', async () => {
+  const unauthorized = await fetch(`${baseUrl}/api/push/sweep`);
+  assert.equal(unauthorized.status, 401);
+
+  const response = await fetch(`${baseUrl}/api/push/sweep`, {
+    headers: { Authorization: 'Bearer test-cron-secret' },
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json() as {
+    ok: boolean;
+    session: { ok: boolean; finalizedCount: number; expiredDeletedCount: number; sweptAt: string };
+    reminders: { ok: boolean; sent: number };
+  };
+  assert.equal(body.ok, true);
+  assert.equal(body.session.ok, true);
+  assert.equal(body.session.finalizedCount, 0);
+  assert.equal(body.session.expiredDeletedCount, 0);
+  assert.equal(body.session.sweptAt, new Date(fakeNowMs).toISOString());
+  assert.equal(body.reminders.ok, true);
+  assert.equal(body.reminders.sent, 0);
+});
 
 test('reminder sweep sends hourly plus one follow-up, suppressing uploaded and signed-out hours', async () => {
   // 12:00 slot already uploaded (draft above): suppressed.
