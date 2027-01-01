@@ -1,19 +1,28 @@
 # Documentation
 
-| Location | Contents |
-| --- | --- |
-| [templog-encrypted-hourly-session-spec/](templog-encrypted-hourly-session-spec/README.md) | Canonical encrypted hourly session lifecycle specification, Sections 1–13. Start at its README. |
-| [runbooks/](runbooks/) | Operator procedures and operational references (see below). |
-| [sessions/](sessions/README.md) | Archived overnight agent session summaries, oldest first. |
-| [agents/](agents/) | Agent-facing docs: issue tracker, triage labels, domain docs, workflows. Referenced from `AGENTS.md`. |
+This directory contains engineering and operational documentation for the TempLog project. It is not a customer-facing product manual or a self-hosting guide.
 
-Runbooks:
+For the product overview and capabilities, start with the [repository README](../README.md).
 
-- [runbooks/neon-backup-restore.md](runbooks/neon-backup-restore.md) — Neon backup and restore procedure. Dated restore evidence lives in `runbooks/restore-tests/`.
-- [runbooks/owner-bootstrap-runbook.md](runbooks/owner-bootstrap-runbook.md) — First-owner bootstrap procedure (#123).
-- [runbooks/push-proof.md](runbooks/push-proof.md) — Closed-app push proof and new-upload alerts (#33): configuration and real-device validation.
-- [runbooks/device-registration-security-events.md](runbooks/device-registration-security-events.md) — Manager device registration, SMS enrollment, and the security-event taxonomy (#71).
+## Engineering reference
 
-`templog-encrypted-hourly-session-spec-updated.md` at this level is a
-redirect stub kept at the old single-file spec path. It holds no
-requirements; start at the spec folder instead.
+- [Encrypted hourly session lifecycle specification](templog-encrypted-hourly-session-spec/README.md) — canonical design for session recording, encryption, synchronization, manager identities, recovery, retention, and security decisions.
+- [Agent and repository workflow guidance](agents/) — conventions and context for contributors and automated engineering workflows.
+
+## Operations
+
+- [Runbooks](runbooks/) — provider-operated procedures for owner bootstrap, manager device registration, push validation, and database backup/restore.
+- [Neon backup and restore](runbooks/neon-backup-restore.md) — backup configuration, restore procedure, and restore-test evidence.
+- [Owner bootstrap](runbooks/owner-bootstrap-runbook.md) — initial owner provisioning and manager-admission procedures.
+- [Device registration and security events](runbooks/device-registration-security-events.md) — manager device registration, SMS enrollment, and security-event taxonomy.
+- [Push proof](runbooks/push-proof.md) — closed-app push validation and new-upload alert operations.
+
+## Development history and research
+
+- [Session summaries](sessions/README.md) — archived engineering-session records. These are historical notes, not release notes.
+- [Speech recognition proof](../proofs/README.md) — internal device-validation checklist and current limitations.
+- [Speech model benchmark](../proofs/speech-bench/README.md) — internal synthetic benchmark and research notes.
+
+## Specification maintenance
+
+The [encrypted hourly session specification](templog-encrypted-hourly-session-spec/README.md) is the canonical source for its domain decisions. Edit the category file that owns a section and preserve the established section numbering. The old single-file path, `templog-encrypted-hourly-session-spec-updated.md`, is retained only as a redirect stub.
