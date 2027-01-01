@@ -1,6 +1,8 @@
 # Internal validation: speech recognition proof
 
-This is an engineering validation checklist, not a user guide or a claim of broad device compatibility. The physical-device results below remain pending.\n\nOpen `/proofs/on-device-number-recognition.html` on the deployed app (the file is in
+This is an engineering validation checklist, not a user guide or a claim of broad device compatibility. The physical-device results below remain pending.
+
+Open `/proofs/on-device-number-recognition.html` on the deployed app (the file is in
 `public/proofs/`) on a physical iPhone and Android phone. The page requires `SpeechRecognition.processLocally`
 and never switches to a remote recognizer. If local recognition or the English (`en-US`) language
 pack is unavailable, the page reports that and leaves the microphone stopped.
