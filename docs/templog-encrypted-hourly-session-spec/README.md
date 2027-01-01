@@ -1,6 +1,6 @@
-# TempLog: Encrypted Hourly Session Lifecycle Specification
+# Internal engineering specification: encrypted hourly session lifecycle
 
-**Status:** Updated decision record / implementation specification (Section 12 decisions consolidated)\
+**Status:** Canonical internal design and implementation specification (Section 12 decisions consolidated)\
 **Scope:** Issue #20, parent specification #2, encrypted session storage
 from #64, and the recovery/synchronization work tracked by #67\
 **Purpose:** Consolidate the agreed TempLog architecture and lifecycle decisions, including the December 11, 2026 decisions on RSA key wrapping, passphrase protection, significant-event rewrapping, and provider-managed disaster recovery. Confirmed decisions are requirements; remaining implementation-level details are explicitly identified.

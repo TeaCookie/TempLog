@@ -1,4 +1,6 @@
-# Local speech model comparison (issue #39)
+# Internal research: local speech model comparison (issue #39)
+
+These results are from a synthetic benchmark. They are research evidence only, not a production compatibility certification; physical-device testing remains a separate requirement.
 
 ## Result
 

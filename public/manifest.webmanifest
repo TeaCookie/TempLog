@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "TempLog Cooler Temperature Log",
+  "name": "TempLog Temperature Log",
   "short_name": "TempLog",
-  "description": "Record and review cooler temperatures.",
+  "description": "Record and review cooler and freezer temperatures.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

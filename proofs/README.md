@@ -1,4 +1,6 @@
-# Speech recognition proof
+# Internal validation: speech recognition proof
+
+This is an engineering validation checklist, not a user guide or a claim of broad device compatibility. The physical-device results below remain pending.
 
 Open `/proofs/on-device-number-recognition.html` on the deployed app (the file is in
 `public/proofs/`) on a physical iPhone and Android phone. The page requires `SpeechRecognition.processLocally`
