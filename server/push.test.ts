@@ -31,6 +31,8 @@ const reminderSends = new Set<string>();
 const reminderInsertSql: string[] = [];
 const reminderSchemaSql: string[] = [];
 let fakeNowMs = Date.parse('2026-12-07T12:34:56.000Z');
+let failSessionSweep = false;
+let failReminderSweep = false;
 
 const database = {
   async query(sql: string, values: unknown[] = []) {
@@ -134,6 +136,7 @@ const database = {
       return { rows: [], rowCount: removed ? 1 : 0 };
     }
     if (sql.includes('SELECT recorder_uid FROM hourly_assignments')) {
+      if (failReminderSweep) throw new Error('Injected reminder sweep failure');
       const recorderUid = hourlyAssignments.get(`${String(values[0])}|${String(values[1])}|${String(values[2])}`);
       return { rows: recorderUid ? [{ recorder_uid: recorderUid }] : [], rowCount: recorderUid ? 1 : 0 };
     }
@@ -243,6 +246,7 @@ const database = {
       return { rows, rowCount: rows.length };
     }
     if (sql.trim() === 'DELETE FROM sessions WHERE hour_slot < $1') {
+      if (failSessionSweep) throw new Error('Injected session sweep failure');
       const cutoff = Date.parse(String(values[0]));
       let removed = 0;
       for (const [id, row] of [...sessions.entries()]) {
@@ -484,6 +488,40 @@ test('combined scheduled sweep authenticates and runs session and reminder maint
   assert.equal(body.session.sweptAt, new Date(fakeNowMs).toISOString());
   assert.equal(body.reminders.ok, true);
   assert.equal(body.reminders.sent, 0);
+});
+
+test('combined scheduled sweep attempts both operations when either operation fails', async () => {
+  failReminderSweep = true;
+  try {
+    const response = await fetch(`${baseUrl}/api/push/sweep`, {
+      headers: { Authorization: 'Bearer test-cron-secret' },
+    });
+    assert.equal(response.status, 503);
+    const body = await response.json() as {
+      session: { ok: boolean };
+      reminders: { ok: boolean };
+    };
+    assert.equal(body.session.ok, true);
+    assert.equal(body.reminders.ok, false);
+  } finally {
+    failReminderSweep = false;
+  }
+
+  failSessionSweep = true;
+  try {
+    const response = await fetch(`${baseUrl}/api/push/sweep`, {
+      headers: { Authorization: 'Bearer test-cron-secret' },
+    });
+    assert.equal(response.status, 503);
+    const body = await response.json() as {
+      session: { ok: boolean };
+      reminders: { ok: boolean };
+    };
+    assert.equal(body.session.ok, false);
+    assert.equal(body.reminders.ok, true);
+  } finally {
+    failSessionSweep = false;
+  }
 });
 
 test('reminder sweep sends hourly plus one follow-up, suppressing uploaded and signed-out hours', async () => {
