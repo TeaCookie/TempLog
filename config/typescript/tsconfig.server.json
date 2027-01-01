@@ -1,0 +1,18 @@
+{
+  "compilerOptions": {
+    "tsBuildInfoFile": "../../node_modules/.tmp/tsconfig.server.tsbuildinfo",
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "skipLibCheck": true,
+    "strict": true,
+    "noEmit": true,
+    "types": ["node"]
+  },
+  "include": ["../../server", "../../api"],
+  // The onboarding mock harness intentionally imports browser crypto modules
+  // (src/readings/session-crypto) that are outside this program's NodeNext/
+  // no-DOM settings; it runs under tsx via npm test / mock:onboarding.
+  "exclude": ["../../server/onboarding-rewrap.mock.test.ts", "../../server/reset-key.mock.test.ts"]
+}
