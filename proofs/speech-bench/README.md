@@ -1,6 +1,8 @@
 # Internal research: local speech model comparison (issue #39)
 
-These results are from a synthetic benchmark. They are research evidence only, not a production compatibility certification; physical-device testing remains a separate requirement.\n\n## Result
+These results are from a synthetic benchmark. They are research evidence only, not a production compatibility certification; physical-device testing remains a separate requirement.
+
+## Result
 
 Test **Vosk small en-US limited to number words** on real phones next. It had the best accuracy and
 the smallest complete download of the candidates measured. This is not yet a go for recording:
