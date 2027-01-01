@@ -4,7 +4,7 @@ import type { Request, Response, NextFunction, RequestHandler } from 'express';
 import { createPushRouter, notifyManagerNewUpload, type PushSend } from './push/router.js';
 import { createReadingsRouter } from './readings/router.js';
 import { createLayoutsRouter } from './layouts/router.js';
-import { createSessionsRouter } from './sessions/router.js';
+import { createSessionsRouter, runSessionSweep } from './sessions/router.js';
 import { createSecurityRouter } from './security/router.js';
 import { createAuthService, type AuthService, type AuthUser, type UserRole } from './auth.js';
 import { createMailProviderFromEnv, type MailProvider } from './mail.js';
@@ -152,7 +152,13 @@ export function createApp(auth: AuthService, database: pg.Pool = pool, options: 
   // routing. Handlers still enforce their exact field sizes.
   app.use(express.json({ limit: '16mb' }));
   app.use(ensureRoleSchema(database));
-  const pushDeps = { requireUser: requireAuthenticatedUser, requireManager: requireManagerUser, now, sendPush: options.pushSend };
+  const pushDeps = {
+    requireUser: requireAuthenticatedUser,
+    requireManager: requireManagerUser,
+    now,
+    sendPush: options.pushSend,
+    runSessionSweep: (nowDate: Date) => runSessionSweep(database, nowDate),
+  };
   app.use('/api/push', createPushRouter(database, pushDeps));
   app.use('/api/readings', createReadingsRouter(database, requireManagerUser, requireAuthenticatedUser, async (actor, outcome) => {
     await recordEvent({ actorUid: actor.uid, actorEmail: actor.email, targetUid: actor.uid, action: 'envelope.fetch', outcome });

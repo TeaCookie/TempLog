@@ -54,6 +54,12 @@ export type PushRouterDeps = {
   /** IANA store timezone for per-hour assignments; defaults to STORE_TIMEZONE env, then UTC. */
   storeTimeZone?: string;
   companyId?: string;
+  /** Session finalization operation supplied by the app composition root. */
+  runSessionSweep?: (nowDate: Date) => Promise<{
+    finalizedCount: number;
+    expiredDeletedCount: number;
+    sweptAt: string;
+  }>;
 };
 
 export type ReminderKind = 'hourly' | 'follow-up';
@@ -831,6 +837,41 @@ export function createPushRouter(pool: Pool, deps: PushRouterDeps = {}): Router 
   };
   router.get('/reminders/sweep', handleReminderSweep);
   router.post('/reminders/sweep', handleReminderSweep);
+
+  // One scheduled invocation runs both independent maintenance operations.
+  // Each operation is attempted even when the other rejects; partial failure
+  // is surfaced as 503 with per-operation status in the response.
+  const handleCombinedSweep: RequestHandler = async (request, response) => {
+    if (!process.env.CRON_SECRET) {
+      response.status(503).json({ error: 'Cron secret is not configured' });
+      return;
+    }
+    if (!cronAuthorized(request)) {
+      response.status(401).json({ error: 'Unauthorized' });
+      return;
+    }
+    if (!deps.runSessionSweep) {
+      response.status(503).json({ error: 'Session sweep is not configured' });
+      return;
+    }
+    const nowDate = now();
+    const [sessionResult, reminderResult] = await Promise.allSettled([
+      deps.runSessionSweep(nowDate),
+      runReminderSweep(pool, nowDate, deps),
+    ]);
+    const session = sessionResult.status === 'fulfilled'
+      ? { ok: true, ...sessionResult.value }
+      : { ok: false, error: 'Session finalization sweep failed' };
+    const reminders = reminderResult.status === 'fulfilled'
+      ? { ok: true, ...reminderResult.value }
+      : { ok: false, error: 'Reminder sweep failed' };
+    const ok = sessionResult.status === 'fulfilled' && reminderResult.status === 'fulfilled';
+    response.set('Cache-Control', 'no-store').status(ok ? 200 : 503).json({
+      ok, session, reminders, at: nowDate.toISOString(),
+    });
+  };
+  router.get('/sweep', handleCombinedSweep);
+  router.post('/sweep', handleCombinedSweep);
 
   router.post('/test', async (request, response) => {
     if (!hasTestToken(request.get('x-push-test-token'))) {
